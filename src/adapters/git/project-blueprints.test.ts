@@ -57,7 +57,7 @@ function setup(t: TestContext) {
   }
   const project = { name: 'Tea', path: projectPath, remoteUrl: repoUrl }
   const input = { projectPath, repoUrl, runner, baseRef: 'main', botSlug: 'otto' }
-  return { run, add, commit, project, input, runner }
+  return { run, add, commit, project, input, runner, git, root, bare }
 }
 
 function snapshot(path: string) {
@@ -66,6 +66,24 @@ function snapshot(path: string) {
     .map(file => join(file.parentPath, file.name)).sort()
     .map(file => [file, readFileSync(file)])
 }
+
+test('discovery and reading leave missing blobs and pack files alone in a partial clone', async t => {
+  const { add, commit, project, input, runner, git, root, bare } = setup(t)
+  add('otto')
+  commit()
+  git(bare, 'config', 'uploadpack.allowFilter', 'true')
+  const path = join(root, 'partial')
+  git(root, 'clone', '--no-local', '--filter=blob:none', '--no-checkout', repoUrl, path)
+  const missing = () => git(path, 'rev-list', '--objects', '--missing=print', 'HEAD')
+  const original = missing()
+  assert.match(original, /^\?[0-9a-f]+$/m)
+  const before = snapshot(path)
+  assert.deepEqual(await listProjectBlueprints({ projects: [{ ...project, path }], runner }), [])
+  assert.deepEqual(snapshot(path), before)
+  await assert.rejects(readProjectBlueprint({ ...input, projectPath: path }))
+  assert.equal(missing(), original)
+  assert.deepEqual(snapshot(path), before)
+})
 
 test('lists committed bots in order and reads the requested branch without touching the checkout', async t => {
   const { run, add, commit, project, input, runner } = setup(t)

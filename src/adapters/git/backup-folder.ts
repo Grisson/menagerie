@@ -18,8 +18,10 @@ const settings = [
 ].flatMap(value => ['-c', value])
 
 function git(runner: GitRunner, cwd: string, ...args: string[]) {
+  // Even local reads can download missing objects in a partial clone.
+  const transport = ['clone', 'fetch', 'ls-remote'].includes(args[0]!) ? [] : ['-c', 'protocol.allow=never']
   return runner.run({
-    cwd, args: ['--no-optional-locks', '--no-replace-objects', ...settings, ...args], timeoutMs: 300_000
+    cwd, args: ['--no-optional-locks', '--no-replace-objects', ...settings, ...transport, ...args], timeoutMs: 300_000
   }, UNTRACKED)
 }
 

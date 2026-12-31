@@ -32,7 +32,7 @@ const maxBlueprintFiles = 200
 async function git(runner: GitRunner, cwd: string, ...args: string[]) {
   const result = await runner.run({
     cwd, timeoutMs: 60_000,
-    args: ['--no-optional-locks', '--no-replace-objects',
+    args: ['--no-optional-locks', '--no-replace-objects', '-c', 'protocol.allow=never',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', ...args]
   }, UNTRACKED)
   if (result.exitCode === 1 && args[0] === 'rev-parse' && args.includes('--quiet')) return ''

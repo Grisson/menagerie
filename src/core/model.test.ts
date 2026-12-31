@@ -468,10 +468,80 @@ test('validates plan requests from the panel', () => {
   rejects(model.parsePlanRequest({ kind: 'delete' }), '$.kind')
 })
 
+test('accepts optional draft purposes while keeping version 1 bot files strict', () => {
+  const manifest = fern()
+  for (const purpose of [null, '', '  ', 'Care for plants']) {
+    const draft = { ...manifest, purpose }
+    const expected = { ...manifest, purpose: purpose?.trim() || null }
+    assert.deepEqual(value(model.parseBotManifestDraft(draft)), expected)
+    const bot = { orcaBotId: 'bot-1', slug: 'fern', source: { kind: 'private' }, manifest: draft }
+    const save = { kind: 'save', projects: [], bots: [bot] }
+    assert.deepEqual(value(model.parsePlanRequest(save)), {
+      ...save, bots: [{ ...bot, manifest: expected }]
+    })
+    if (!expected.purpose) rejects(model.parseBotManifest(draft), '$.purpose')
+  }
+  assert.equal(model.SCHEMA_VERSION, 1)
+  assert.ok(model.parseBotManifest({ ...manifest, purpose: '-legacy' }).ok)
+})
+
+test('rejects unsafe draft purposes in save requests', () => {
+  for (const purpose of ['-x', ' --offer', 'two\nlines', 'x'.repeat(2001), 1, undefined]) {
+    const manifest = { ...fern(), purpose }
+    const bot = { orcaBotId: 'bot-1', slug: 'fern', source: { kind: 'private' }, manifest }
+    rejects(model.parsePlanRequest({ kind: 'save', projects: [], bots: [bot] }), '$.bots[0].manifest.purpose')
+  }
+})
+
+test('validates project blueprint imports without private repository settings', () => {
+  const request = {
+    kind: 'import-blueprint', repoUrl: 'https://example.com/team/project.git',
+    baseRef: 'release/v2', botSlug: 'fern'
+  }
+  assert.deepEqual(value(model.parsePlanRequest(request)), request)
+  const job = { ...runningJob(), kind: request.kind }
+  assert.deepEqual(value(model.parseJob(job)), job)
+  for (const [key, invalid] of Object.entries({
+    repoUrl: ['https://token@example.com/repo', '/tmp/project', 'ext::cmd'],
+    baseRef: ['HEAD', '-main', '../main'],
+    botSlug: ['../fern', 'CON', '']
+  })) {
+    for (const input of [...invalid, null, undefined]) {
+      rejects(model.parsePlanRequest({ ...request, [key]: input }), '$.' + key)
+    }
+  }
+  rejects(model.parsePlanRequest({ ...request, path: '/tmp' }), '$.path')
+})
+
+test('backup folder updates are included in plan approval', async () => {
+  const plan: Plan = {
+    schemaVersion: 1, request: { kind: 'connect' }, baseCommit: null, localDigest: DIGEST,
+    workspacePublications: [], conflicts: [], warnings: [],
+    actions: [{
+      id: 'backup', kind: 'update-backup-folder', projectSlug: null, botSlug: null,
+      paths: ['/home/me/backup'], summary: 'Update backup folder', needsUser: false
+    }]
+  }
+  assert.notEqual(await model.planDigest(plan), await model.planDigest({ ...plan, actions: [] }))
+})
+
+test('validates and trims the optional backup parent folder', () => {
+  for (const backupParentDir of [null, '', '   ']) {
+    assert.equal(value(model.parseSettings({ backupParentDir })).backupParentDir, null)
+  }
+  for (const path of ['/home/me', '~/Backups', 'C:\\Backups']) {
+    assert.equal(value(model.parseSettings({ backupParentDir: ' ' + path + ' ' })).backupParentDir, path)
+  }
+  for (const backupParentDir of ['relative', '/two\nlines', 5]) {
+    rejects(model.parseSettings({ backupParentDir }), '$.backupParentDir')
+  }
+})
+
 test('reads settings, treating blanks as unset', () => {
   assert.deepEqual(value(model.parseSettings({ privateRepoUrl: ' ', projectsRoot: '~/src' })), {
     privateRepoUrl: null,
     projectsRoot: '~/src',
+    backupParentDir: null,
     orcaCliPath: null
   })
   assert.ok(model.parseSettings({ projectsRoot: 'C:\\src', orcaCliPath: '/opt/orca' }).ok)

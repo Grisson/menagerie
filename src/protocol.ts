@@ -33,7 +33,23 @@ export type ItemStatus = {
   detail: string | null
 }
 
+export type BackupFolderState = 'not_created' | 'up_to_date' | 'behind' | 'dirty' | 'diverged' | 'conflict'
+export type BackupFolderStatus = { path: string; state: BackupFolderState; detail: string }
+
+export type ProjectBlueprintSummary = {
+  projectName: string
+  projectPath: string
+  repoUrl: string
+  baseRef: string
+  botSlug: string
+  botName: string
+  botAgent: string
+  installedLocally: boolean
+}
+
 export type StatusSnapshot = {
+  backupFolder: BackupFolderStatus | null
+  projectBlueprints: readonly ProjectBlueprintSummary[]
   /** Problems with the plugin's settings. */
   settingsIssues: ValidationIssue[]
   /** null until a private repository is connected. */

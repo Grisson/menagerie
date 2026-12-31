@@ -39,6 +39,7 @@ export function Paged<T>({ id, items, render, size = 6 }: {
 
 const labels: Record<string, string> = {
   privateRepoUrl: 'Private repository URL', projectsRoot: 'Projects folder',
+  backupParentDir: 'Backup folder location',
   orcaCliPath: 'Orca command-line tool path', repoUrl: 'Repository URL',
   projects: 'Projects', bots: 'Bots', slug: 'Short name', tools: 'Tools',
   directory: 'Project folder', baseRef: 'Starting branch'

@@ -32,6 +32,7 @@ function actionName(action: PlanAction) {
     'connect-repo': 'Connect', 'write-config': 'Update', 'publish-workspace-blueprint': 'Publish',
     'commit-and-push': 'Upload', 'clone-project': 'Create', 'register-project': 'Add',
     'offer-bot': 'Create', 'configure-bot': 'Update', 'write-bot-files': 'Update',
+    'update-backup-folder': 'Update backup folder',
     'add-bot-tool': 'Add tool'
   }[action.kind]
 }

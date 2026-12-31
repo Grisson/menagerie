@@ -9,6 +9,7 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
   const { url, store, settingsIssues, cli, host } = r
   const { localState } = host
   const snapshot: StatusSnapshot = {
+    backupFolder: null, projectBlueprints: [],
     repo: null, settingsIssues, job, configIssues: [], projects: [], bots: [],
     lastSyncedAt: localState.lastSyncedAt
   }

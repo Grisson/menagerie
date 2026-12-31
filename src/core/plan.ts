@@ -2,6 +2,7 @@
 // Runs on both Node and Bun: no `orca` or `node:*` imports here.
 // All returned DTOs are strict JSON: absent values are always `null`, never `undefined`.
 import {
+  MenagerieError,
   SCHEMA_VERSION,
   canonicalJson,
   digestOf,
@@ -648,7 +649,11 @@ async function buildSavePlan(
       const wsSnapshot = input.workspaceSources[selection.slug] ?? null
 
       // Resolve BotManifest. Never treat OrcaBot.choices === null as defaults or overwrite saved choices.
-      let manifest: BotManifest | null = selection.manifest
+      const draft = selection.manifest
+      if (draft?.purpose === null) {
+        throw new MenagerieError('invalid_input', 'Saving without a purpose is not yet supported.')
+      }
+      let manifest: BotManifest | null = draft && { ...draft, purpose: draft.purpose }
       if (manifest === null) {
         if (existingBot?.blueprint !== null && existingBot?.blueprint !== undefined) {
           manifest = existingBot.blueprint.manifest
@@ -1552,6 +1557,8 @@ export async function createPlan(input: PlanInput): Promise<PlanBuildResult> {
       return buildConnectPlan(input, digestFn)
     case 'save':
       return buildSavePlan(input, request, digestFn)
+    case 'import-blueprint':
+      throw new MenagerieError('invalid_input', 'Bot blueprint import is not yet supported.')
     case 'restore':
       return buildRestorePlan(input, request, digestFn)
   }

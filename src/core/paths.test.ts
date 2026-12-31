@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { MenagerieError } from './model.ts'
 import type { LocalState } from './model.ts'
 import {
+  checkBackupFolderCollision,
   findPathCollisions,
   isContainedWithin,
   normalizeAbsolutePath,
   pathsEqual,
   relativePathWithin,
+  resolvePrivateRepoPath,
   resolveProjectPath,
   resolveProjectPaths,
   resolveWithinRoot,
@@ -203,4 +206,162 @@ test('detects case-folded duplicate and nested path collisions across all platfo
   assert.equal(collisions[0]!.reason, 'duplicate')
   assert.equal(collisions[0]!.key, 'b')
   assert.equal(collisions[0]!.collidesWith, 'a')
+})
+
+test('resolvePrivateRepoPath derives safe backup folder paths for HTTPS, SSH, .git, POSIX, and Windows', () => {
+  assert.equal(
+    resolvePrivateRepoPath('/home/alice/Backups/', 'https://github.com/alice/orca-backup.git', 'linux'),
+    '/home/alice/Backups/orca-backup'
+  )
+  assert.equal(
+    resolvePrivateRepoPath('/Users/alice/Backups', 'git@github.com:alice/my-bots.git', 'darwin'),
+    '/Users/alice/Backups/my-bots'
+  )
+  assert.equal(
+    resolvePrivateRepoPath('/home/alice/Backups', 'ssh://git@gitlab.example.com:2222/team/menagerie-backup/', 'linux'),
+    '/home/alice/Backups/menagerie-backup'
+  )
+  assert.equal(
+    resolvePrivateRepoPath('C:\\Users\\Alice\\Backups\\', 'https://github.com/alice/orca-backup.git', 'win32'),
+    'C:\\Users\\Alice\\Backups\\orca-backup'
+  )
+  // Infers Windows vs POSIX platform when platform argument is omitted.
+  assert.equal(
+    resolvePrivateRepoPath('C:/Users/Alice/Backups/', 'git@github.com:alice/orca-backup'),
+    'C:\\Users\\Alice\\Backups\\orca-backup'
+  )
+  assert.equal(
+    resolvePrivateRepoPath('/home/alice/Backups', 'https://github.com/alice/orca-backup'),
+    '/home/alice/Backups/orca-backup'
+  )
+  // Expands ~ when homeDir is provided.
+  assert.equal(
+    resolvePrivateRepoPath('~/Backups', 'https://github.com/alice/orca-backup.git', 'darwin', '/Users/alice'),
+    '/Users/alice/Backups/orca-backup'
+  )
+
+  // Rejects reserved Windows names, traversal, invalid URLs, credentials, and bad parent dirs.
+  for (const [parent, url, platform] of [
+    ['/home/alice/Backups', 'https://github.com/alice/con.git', 'linux'],
+    ['/home/alice/Backups', 'https://github.com/alice/NUL', 'linux'],
+    ['C:\\Backups', 'https://github.com/alice/com1.git', 'win32'],
+    ['/home/alice/Backups', 'https://github.com/alice/..', 'linux'],
+    ['/home/alice/Backups', 'https://github.com/alice/repo..git', 'linux'],
+    ['/home/alice/Backups', 'https://token:secret@github.com/alice/repo.git', 'linux'],
+    ['/home/alice/Backups', 'not-a-url', 'linux'],
+    ['relative/backups', 'https://github.com/alice/orca-backup.git', 'linux'],
+    ['/home/alice/../etc', 'https://github.com/alice/orca-backup.git', 'linux']
+  ] as const) {
+    assert.throws(
+      () => resolvePrivateRepoPath(parent, url, platform),
+      (err: unknown) => err instanceof MenagerieError && err.code === 'invalid_input',
+      `expected invalid_input for (${parent}, ${url})`
+    )
+  }
+})
+
+test('checkBackupFolderCollision allows sibling repo under projectsRoot but blocks overlaps with projectsRoot, projects, and appDataDir', () => {
+  // Sibling repo inside projectsRoot (no project checkout at that path) IS allowed.
+  assert.deepEqual(
+    checkBackupFolderCollision({
+      targetPath: '/home/u/code/orca-backup',
+      projectsRoot: '/home/u/code',
+      projectPaths: ['/home/u/code/teapot', '/home/u/code/orca'],
+      appDataDir: '/home/u/.config/orca/plugins/menagerie',
+      platform: 'linux'
+    }),
+    { ok: true }
+  )
+
+  // Exact match on projectsRoot is blocked (even with trailing slash).
+  const eqRoot = checkBackupFolderCollision({
+    targetPath: '/home/u/code/',
+    projectsRoot: '/home/u/code',
+    projectPaths: [],
+    appDataDir: '/home/u/.config/orca/plugins/menagerie',
+    platform: 'linux'
+  })
+  assert.equal(eqRoot.ok, false)
+  if (!eqRoot.ok) assert.match(eqRoot.reason, /Projects folder/)
+
+  // Ancestor of projectsRoot is blocked.
+  const ancestorRoot = checkBackupFolderCollision({
+    targetPath: '/home/u',
+    projectsRoot: '/home/u/code',
+    projectPaths: [],
+    appDataDir: null,
+    platform: 'linux'
+  })
+  assert.equal(ancestorRoot.ok, false)
+
+  // Exact, descendant, and ancestor of known project checkouts are blocked.
+  for (const targetPath of [
+    '/home/u/code/teapot',
+    '/home/u/code/teapot/nested-backup',
+    '/home/u/code/games'
+  ]) {
+    const res = checkBackupFolderCollision({
+      targetPath,
+      projectsRoot: '/home/u/other-root',
+      projectPaths: ['/home/u/code/teapot', '/home/u/code/games/moon-garden'],
+      appDataDir: '/home/u/.menagerie',
+      platform: 'linux'
+    })
+    assert.equal(res.ok, false, `expected collision for ${targetPath}`)
+  }
+
+  // Exact, inside, and containing appDataDir are blocked.
+  for (const targetPath of [
+    '/home/u/.config/orca/plugins/menagerie',
+    '/home/u/.config/orca/plugins/menagerie/backup',
+    '/home/u/.config/orca/plugins'
+  ]) {
+    const res = checkBackupFolderCollision({
+      targetPath,
+      projectsRoot: '/home/u/code',
+      projectPaths: [],
+      appDataDir: '/home/u/.config/orca/plugins/menagerie',
+      platform: 'linux'
+    })
+    assert.equal(res.ok, false, `expected appDataDir collision for ${targetPath}`)
+    if (!res.ok) assert.match(res.reason, /data folder/)
+  }
+
+  // Case-insensitive comparisons and separator normalization on Windows and macOS.
+  const winCollision = checkBackupFolderCollision({
+    targetPath: 'c:/Users/Alice/Code/Teapot/',
+    projectsRoot: 'C:\\Users\\Alice\\Code',
+    projectPaths: ['C:\\Users\\Alice\\Code\\teapot'],
+    appDataDir: 'C:\\Users\\Alice\\AppData\\Roaming\\Orca\\menagerie',
+    platform: 'win32'
+  })
+  assert.equal(winCollision.ok, false)
+
+  const winSiblingAllowed = checkBackupFolderCollision({
+    targetPath: 'c:/Users/Alice/Code/Orca-Backup/',
+    projectsRoot: 'C:\\Users\\Alice\\Code',
+    projectPaths: ['C:\\Users\\Alice\\Code\\Orca'],
+    appDataDir: 'C:\\Users\\Alice\\AppData\\Roaming\\Orca\\menagerie',
+    platform: 'win32'
+  })
+  assert.deepEqual(winSiblingAllowed, { ok: true })
+
+  const macCollision = checkBackupFolderCollision({
+    targetPath: '/Users/Alice/Code/TEAPOT/Sub',
+    projectsRoot: '/Users/alice/code',
+    projectPaths: ['/Users/alice/code/teapot'],
+    appDataDir: '/Users/alice/Library/Application Support/Orca/menagerie',
+    platform: 'darwin'
+  })
+  assert.equal(macCollision.ok, false)
+
+  // Linux remains case-sensitive for distinct sibling folders.
+  const linuxDifferentCase = checkBackupFolderCollision({
+    targetPath: '/home/alice/code/Teapot',
+    projectsRoot: '/home/alice/code',
+    projectPaths: ['/home/alice/code/teapot'],
+    appDataDir: '/home/alice/.menagerie',
+    platform: 'linux'
+  })
+  assert.deepEqual(linuxDifferentCase, { ok: true })
 })

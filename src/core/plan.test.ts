@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  MenagerieError,
   SCHEMA_VERSION,
   canonicalJson,
   digestOf,
+  parseBotManifest,
   parseWorkspacePublication,
   planDigest,
   publicationBranch
@@ -780,6 +782,9 @@ test('restore adds missing bot tools, switches agent with model/effort, and dete
   assert.deepEqual(update.toolsToAdd, [
     { name: 'watering-can', target: 'npx -y @example/watering-can' }
   ])
+  const addToolAction = res.plan.actions.find((a) => a.kind === 'add-bot-tool')!
+  assert.match(addToolAction.summary, /watering-can/)
+  assert.match(addToolAction.summary, /command: npx -y @example\/watering-can/)
 })
 
 // --- Regression tests for B1-B10, N1, and N2 ---
@@ -1579,4 +1584,941 @@ test('R1: per-bot baseBotManifests enables strict zero-action idempotency withou
   })
   assert.equal(recreatedFern.plan.actions[1]!.summary,
     'In Bot Settings for "Fern", turn on "Use worker agents" and turn on "Track tasks and questions".')
+})
+
+// --- Menagerie v0.2.0 tests: optional purpose, visible backup folder, direct blueprint import ---
+
+test('v0.2.0: save with purpose: null produces a valid v0.1.0 BotManifest and restores cleanly on a second machine with zero SOUL.md conflict', async () => {
+  const piperBot: OrcaBot = {
+    id: 'bot-piper',
+    name: 'Piper',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const piperSoul = '# Piper\n\nHelps triage pull requests and review docs.\n\nKeep answers brief.\n'
+  const piperFiles: LocalBotFiles = {
+    soul: piperSoul,
+    skills: [
+      {
+        path: 'skills/triage/SKILL.md',
+        encoding: 'utf8',
+        content: 'Label issues by area.\n',
+        executable: false
+      }
+    ],
+    memory: { index: null, files: [] }
+  }
+
+  // 1) Save a brand-new bot with purpose: null -> resolves from SOUL.md into valid v1 BotManifest.
+  const savePrivate = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-piper',
+            slug: 'piper',
+            source: { kind: 'private' },
+            manifest: {
+              schemaVersion: SCHEMA_VERSION,
+              slug: 'piper',
+              name: 'Piper',
+              purpose: null,
+              agent: 'claude',
+              model: null,
+              effort: null,
+              codeWork: null,
+              questions: null,
+              tools: []
+            }
+          }
+        ]
+      },
+      remoteConfig: samplePrivateConfig({ bots: [] }),
+      orcaBots: [piperBot],
+      localBotFiles: { 'bot-piper': piperFiles }
+    })
+  )
+  assert.equal(savePrivate.plan.conflicts.length, 0)
+  const savedPiper = savePrivate.effects.nextPrivateConfig!.bots.find(
+    (b) => b.binding.slug === 'piper'
+  )!
+  assert.ok(savedPiper.blueprint)
+  assert.equal(savedPiper.blueprint.manifest.purpose, 'Helps triage pull requests and review docs.')
+  assert.equal(parseBotManifest(savedPiper.blueprint.manifest).ok, true)
+
+  // 2) Restore onto a second machine where Orca initialized SOUL.md from that purpose or default placeholder -> zero SOUL.md conflict!
+  for (const secondMachineSoul of [
+    '',
+    '# Piper\n\nDescribe Piper here.\n',
+    '# Piper\n\nHelps triage pull requests and review docs.\n',
+    'Helps triage pull requests and review docs.\n'
+  ]) {
+    const restoreRes = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: ['piper'] },
+        remoteConfig: savePrivate.effects.nextPrivateConfig!,
+        orcaBots: [{ ...piperBot, id: 'bot-piper-mac2' }],
+        localBotFiles: {
+          'bot-piper-mac2': {
+            soul: secondMachineSoul,
+            skills: [],
+            memory: { index: null, files: [] }
+          }
+        },
+        baseBotFiles: {}
+      })
+    )
+    assert.equal(
+      restoreRes.plan.conflicts.length,
+      0,
+      `expected clean restore for initial SOUL ${JSON.stringify(secondMachineSoul)}`
+    )
+    assert.equal(restoreRes.effects.botUpdates[0]!.filesToWrite?.soul, piperSoul)
+  }
+
+  // 2b) Repeat restore on the second machine with updated LocalState + baseBotManifests is strictly idempotent (0 actions).
+  const repeatRestore = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['piper'] },
+      remoteConfig: savePrivate.effects.nextPrivateConfig!,
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 2000,
+        projects: [],
+        bots: [
+          {
+            slug: 'piper',
+            orcaBotId: 'bot-piper-mac2',
+            syncedDigest: await botFilesDigest(piperFiles)
+          }
+        ]
+      },
+      orcaBots: [{ ...piperBot, id: 'bot-piper-mac2' }],
+      localBotFiles: { 'bot-piper-mac2': piperFiles },
+      baseBotFiles: { piper: piperFiles },
+      baseBotManifests: { piper: savedPiper.blueprint.manifest }
+    })
+  )
+  assert.equal(repeatRestore.plan.conflicts.length, 0)
+  assert.equal(repeatRestore.plan.actions.length, 0)
+  assert.equal(repeatRestore.effects.botUpdates.length, 0)
+
+  // 3) Publishing a shared bot blueprint with purpose: null uses plain-English "bot blueprint" wording and falls back to "Help with Piper." when SOUL.md is a placeholder.
+  const saveWorkspace = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-piper',
+            slug: 'piper',
+            source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/piper' },
+            manifest: {
+              schemaVersion: SCHEMA_VERSION,
+              slug: 'piper',
+              name: 'Piper',
+              purpose: null,
+              agent: 'claude',
+              model: null,
+              effort: null,
+              codeWork: null,
+              questions: null,
+              tools: []
+            }
+          }
+        ]
+      },
+      orcaBots: [piperBot],
+      localBotFiles: {
+        'bot-piper': {
+          soul: '# Piper\n\nDescribe Piper here.\n',
+          skills: [],
+          memory: { index: null, files: [] }
+        }
+      },
+      workspaceSources: {
+        piper: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: null,
+          shortId: 'abc123'
+        }
+      }
+    })
+  )
+  assert.equal(saveWorkspace.plan.conflicts.length, 0)
+  assert.equal(
+    saveWorkspace.effects.workspaceBlueprints[0]!.blueprint.manifest.purpose,
+    'Help with Piper.'
+  )
+  const publishAction = saveWorkspace.plan.actions.find(
+    (a) => a.kind === 'publish-workspace-blueprint'
+  )!
+  assert.match(publishAction.summary, /Publish bot blueprint for "piper"/)
+
+  // 4) Updating an existing saved bot with purpose: null preserves its existing saved purpose.
+  const preservePurpose = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: { ...fernManifest(), purpose: null }
+          }
+        ]
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern', syncedDigest: null }]
+      },
+      orcaBots: [
+        { id: 'bot-fern', name: 'Fern', agent: 'claude', paused: false, choices: null }
+      ],
+      localBotFiles: {
+        'bot-fern': {
+          soul: '# Fern\n\nCompletely different SOUL line.\n',
+          skills: fernBlueprint().skills,
+          memory: samplePrivateConfig().bots[0]!.memory
+        }
+      },
+      baseBotFiles: {
+        fern: {
+          soul: fernBlueprint().soul,
+          skills: fernBlueprint().skills,
+          memory: samplePrivateConfig().bots[0]!.memory
+        }
+      }
+    })
+  )
+  assert.equal(preservePurpose.plan.conflicts.length, 0)
+  const preservedFern = preservePurpose.effects.nextPrivateConfig!.bots.find(
+    (b) => b.binding.slug === 'fern'
+  )!
+  assert.equal(preservedFern.blueprint!.manifest.purpose, 'Waters the imaginary plants.')
+})
+
+test('v0.2.0: visible backup folder plans update-backup-folder for not_created/behind on connect, save, and restore with distinct digests', async () => {
+  const backupPath = '/home/alice/Backups/menagerie-private'
+  const withBackupSettings: MenagerieSettings = {
+    privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
+    projectsRoot: '/home/alice/src',
+    backupParentDir: '/home/alice/Backups',
+    orcaCliPath: null
+  }
+
+  for (const state of ['not_created', 'behind'] as const) {
+    const expectedMode = state === 'behind' ? 'fast-forward' : 'clone'
+
+    // Connected repo + connect request (panel "Preview folder setup" / "Preview folder update").
+    const connectPlan = await createPlan(
+      baseInput({
+        request: { kind: 'connect' },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: '' }
+      })
+    )
+    assert.equal(connectPlan.plan.conflicts.length, 0)
+    assert.equal(connectPlan.plan.warnings.length, 0)
+    const connectAction = connectPlan.plan.actions.find((a) => a.kind === 'update-backup-folder')
+    assert.ok(connectAction, `expected update-backup-folder on connect for state=${state}`)
+    assert.deepEqual(connectAction.paths, [backupPath])
+    assert.equal(connectAction.needsUser, false)
+    assert.deepEqual(connectPlan.effects.backupFolderUpdate, {
+      path: backupPath,
+      mode: expectedMode
+    })
+
+    const savePlan = await createPlan(
+      baseInput({
+        request: { kind: 'save', projects: [], bots: [] },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: '' }
+      })
+    )
+    assert.equal(savePlan.plan.conflicts.length, 0)
+    assert.equal(savePlan.plan.warnings.length, 0)
+    const action = savePlan.plan.actions.find((a) => a.kind === 'update-backup-folder')
+    assert.ok(action, `expected update-backup-folder on save for state=${state}`)
+    assert.deepEqual(action.paths, [backupPath])
+    assert.equal(action.needsUser, false)
+    assert.deepEqual(savePlan.effects.backupFolderUpdate, {
+      path: backupPath,
+      mode: expectedMode
+    })
+
+    const restorePlan = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: '' }
+      })
+    )
+    assert.equal(restorePlan.plan.conflicts.length, 0)
+    const restoreAction = restorePlan.plan.actions.find((a) => a.kind === 'update-backup-folder')
+    assert.ok(restoreAction, `expected update-backup-folder on restore for state=${state}`)
+    assert.deepEqual(restoreAction.paths, [backupPath])
+    assert.deepEqual(restorePlan.effects.backupFolderUpdate, {
+      path: backupPath,
+      mode: expectedMode
+    })
+  }
+
+  // Connected connect plans produce strictly distinct digests across not_created, behind, dirty, and up_to_date.
+  const connectNotCreated = await createPlan(
+    baseInput({
+      request: { kind: 'connect' },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'not_created', detail: '' }
+    })
+  )
+  const connectBehind = await createPlan(
+    baseInput({
+      request: { kind: 'connect' },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'behind', detail: '' }
+    })
+  )
+  const connectDirty = await createPlan(
+    baseInput({
+      request: { kind: 'connect' },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'dirty', detail: '' }
+    })
+  )
+  const connectUpToDate = await createPlan(
+    baseInput({
+      request: { kind: 'connect' },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'up_to_date', detail: '' }
+    })
+  )
+  assert.equal(connectDirty.plan.conflicts.length, 0)
+  assert.equal(connectDirty.plan.actions.length, 0)
+  assert.equal(connectDirty.effects.backupFolderUpdate, null)
+  assert.equal(connectDirty.plan.warnings.length, 1)
+  assert.match(connectDirty.plan.warnings[0]!, /git commit.*git push/)
+  assert.equal(connectUpToDate.plan.actions.length, 0)
+  assert.equal(connectUpToDate.effects.backupFolderUpdate, null)
+  assert.equal(
+    new Set([
+      connectNotCreated.digest,
+      connectBehind.digest,
+      connectDirty.digest,
+      connectUpToDate.digest
+    ]).size,
+    4
+  )
+
+  // Approval digest changes when backup folder path or state changes on restore.
+  const planNotCreated = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'not_created', detail: '' }
+    })
+  )
+  const planBehind = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'behind', detail: '' }
+    })
+  )
+  const planOtherPath = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+      settings: withBackupSettings,
+      backupFolder: { path: '/home/alice/Backups/other-name', state: 'not_created', detail: '' }
+    })
+  )
+  assert.notEqual(planNotCreated.digest, planBehind.digest)
+  assert.notEqual(planNotCreated.digest, planOtherPath.digest)
+
+  // Up-to-date on restore (or no-op save) emits zero actions; save with new commits fast-forwards
+  // an up_to_date visible backup folder; disabled backupParentDir ignores backupFolder.
+  const upToDateRestore = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'up_to_date', detail: '' }
+    })
+  )
+  assert.equal(upToDateRestore.plan.actions.length, 0)
+  assert.equal(upToDateRestore.effects.backupFolderUpdate, null)
+
+  const upToDateNoopSave = await createPlan(
+    baseInput({
+      request: { kind: 'save', projects: [], bots: [] },
+      settings: withBackupSettings,
+      backupFolder: { path: backupPath, state: 'up_to_date', detail: '' }
+    })
+  )
+  assert.equal(upToDateNoopSave.plan.actions.length, 0)
+  assert.equal(upToDateNoopSave.effects.backupFolderUpdate, null)
+
+  const upToDateChangingSave = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [{ orcaRepoId: 'repo-mg', slug: 'moon-garden' }],
+        bots: []
+      },
+      settings: withBackupSettings,
+      orcaRepos: [
+        {
+          id: 'repo-mg',
+          name: 'Moon Garden',
+          path: '/home/alice/src/moon-garden',
+          kind: 'git',
+          remoteUrl: 'https://github.com/acme/moon-garden.git'
+        }
+      ],
+      backupFolder: { path: backupPath, state: 'up_to_date', detail: '' }
+    })
+  )
+  assert.equal(upToDateChangingSave.plan.conflicts.length, 0)
+  assert.deepEqual(
+    upToDateChangingSave.plan.actions.map((a) => a.kind),
+    ['write-config', 'commit-and-push', 'update-backup-folder']
+  )
+  assert.deepEqual(upToDateChangingSave.effects.backupFolderUpdate, {
+    path: backupPath,
+    mode: 'fast-forward'
+  })
+
+  const disabledBackup = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+      backupFolder: { path: backupPath, state: 'not_created', detail: '' }
+    })
+  )
+  assert.equal(disabledBackup.plan.actions.length, 0)
+  assert.equal(disabledBackup.effects.backupFolderUpdate, null)
+})
+
+test('v0.2.0: visible backup folder emits non-blocking warnings for dirty/diverged/conflict on connect, save, and restore', async () => {
+  const backupPath = '/home/alice/Backups/menagerie-private'
+  const withBackupSettings: MenagerieSettings = {
+    privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
+    projectsRoot: '/home/alice/src',
+    backupParentDir: '/home/alice/Backups',
+    orcaCliPath: null
+  }
+
+  for (const state of ['dirty', 'diverged', 'conflict'] as const) {
+    const savePlan = await createPlan(
+      baseInput({
+        request: { kind: 'save', projects: [], bots: [] },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: '' }
+      })
+    )
+    assert.equal(savePlan.plan.conflicts.length, 0, `save should not be blocked for ${state}`)
+    assert.equal(
+      savePlan.plan.actions.some((a) => a.kind === 'update-backup-folder'),
+      false,
+      `should not emit update-backup-folder for ${state}`
+    )
+    assert.equal(savePlan.effects.backupFolderUpdate, null)
+    assert.equal(savePlan.plan.warnings.length, 1)
+    assert.match(savePlan.plan.warnings[0]!, /left untouched/)
+    if (state === 'dirty' || state === 'diverged') {
+      assert.match(savePlan.plan.warnings[0]!, /git commit.*git push/)
+    }
+
+    const restorePlan = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: [] },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: `Custom detail for ${state}` }
+      })
+    )
+    assert.equal(restorePlan.plan.conflicts.length, 0, `restore should not be blocked for ${state}`)
+    assert.equal(restorePlan.effects.backupFolderUpdate, null)
+    assert.deepEqual(restorePlan.plan.warnings, [`Custom detail for ${state}`])
+
+    const connectPlan = await createPlan(
+      baseInput({
+        request: { kind: 'connect' },
+        settings: withBackupSettings,
+        backupFolder: { path: backupPath, state, detail: `Connect detail for ${state}` }
+      })
+    )
+    assert.equal(connectPlan.plan.conflicts.length, 0, `connect should not be blocked for ${state}`)
+    assert.equal(connectPlan.effects.backupFolderUpdate, null)
+    assert.deepEqual(connectPlan.plan.warnings, [`Connect detail for ${state}`])
+  }
+})
+
+test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matching repo/ref/slug, surfaces files/MCP tools/local-memory note, and never imports memory', async () => {
+  const sharedBp: BotBlueprint = {
+    manifest: ottoManifest({
+      model: 'gpt-5-codex',
+      effort: 'high',
+      codeWork: 'workers',
+      questions: 'needs-you',
+      tools: [
+        { kind: 'command', name: 'teapot-lint', command: 'npx -y @acme/teapot-lint' },
+        { kind: 'url', name: 'docs-mcp', url: 'https://mcp.example.com/docs' }
+      ]
+    }),
+    soul: '# Otto\n\nReviews teapot PRs carefully.\n',
+    skills: ottoBlueprint().skills
+  }
+
+  const noPrivateRepoSettings: MenagerieSettings = {
+    privateRepoUrl: null,
+    projectsRoot: '/home/alice/src',
+    backupParentDir: null,
+    orcaCliPath: null
+  }
+
+  // 1) Missing local bot -> succeeds with privateRepoUrl: null and canonicalized SSH/HTTPS URL match.
+  const offerImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [],
+      projectBlueprint: {
+        repoUrl: 'git@github.com:ACME/Teapot',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: sharedBp
+      }
+    })
+  )
+  assert.equal(offerImport.plan.conflicts.length, 0)
+  assert.equal(offerImport.plan.baseCommit, null)
+  assert.equal(offerImport.plan.actions.length, 1)
+  assert.equal(offerImport.plan.actions[0]!.kind, 'offer-bot')
+  assert.equal(offerImport.plan.actions[0]!.needsUser, true)
+  assert.equal(offerImport.effects.botOffers[0]!.hasMemory, false)
+  assert.equal(offerImport.effects.botOffers[0]!.skillCount, 1)
+  assert.equal(offerImport.digest, await planDigest(offerImport.plan))
+
+  // Warnings clearly list files, MCP tool command/URL, and local-memory guarantee.
+  const joinedWarnings = offerImport.plan.warnings.join('\n')
+  assert.match(joinedWarnings, /bot\.json/)
+  assert.match(joinedWarnings, /SOUL\.md/)
+  assert.match(joinedWarnings, /skills\/review\/SKILL\.md/)
+  assert.match(joinedWarnings, /teapot-lint \(command: npx -y @acme\/teapot-lint\)/)
+  assert.match(joinedWarnings, /docs-mcp \(url: https:\/\/mcp\.example\.com\/docs\)/)
+  assert.match(joinedWarnings, /MEMORY\.md.*stays local/i)
+
+  // 2) Existing local bot with initial SOUL.md and existing local memory -> updates files/settings/tools while leaving memory completely untouched!
+  const existingOtto: OrcaBot = {
+    id: 'bot-otto-local',
+    name: 'Otto',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+  const existingLocalFiles: LocalBotFiles = {
+    soul: '# Otto\n\nDescribe Otto here.\n',
+    skills: [],
+    memory: {
+      index: '- Private local laptop note\n',
+      files: [
+        {
+          path: 'memory/local.md',
+          encoding: 'utf8',
+          content: 'Never overwrite or delete this.\n',
+          executable: false
+        }
+      ]
+    }
+  }
+  const existingImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [existingOtto],
+      localBotFiles: { 'bot-otto-local': existingLocalFiles },
+      localBotTools: { 'bot-otto-local': ['docs-mcp'] },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: sharedBp
+      }
+    })
+  )
+  assert.equal(existingImport.plan.conflicts.length, 0)
+  assert.deepEqual(
+    existingImport.plan.actions.map((a) => [a.kind, a.id, a.needsUser]),
+    [
+      ['configure-bot', 'configure-bot:otto', false],
+      ['configure-bot', 'work-choices:otto', true],
+      ['add-bot-tool', 'add-bot-tool:otto:teapot-lint', false],
+      ['write-bot-files', 'write-bot-files:otto', false]
+    ]
+  )
+  const importAddToolAction = existingImport.plan.actions.find((a) => a.kind === 'add-bot-tool')!
+  assert.match(importAddToolAction.summary, /teapot-lint/)
+  assert.match(importAddToolAction.summary, /command: npx -y @acme\/teapot-lint/)
+  const update = existingImport.effects.botUpdates[0]!
+  assert.equal(update.expectedLocalDigest, await digestOf(existingLocalFiles))
+  assert.deepEqual(update.forgetFacts, [])
+  assert.equal(update.filesToWrite?.memory, null)
+  assert.equal(update.filesToWrite?.soul, sharedBp.soul)
+  assert.deepEqual(update.filesToWrite?.skills, sharedBp.skills)
+  assert.deepEqual(update.changedLocalPaths, ['SOUL.md', 'skills/review/SKILL.md'])
+
+  // 2b) Digest changes when revision or tool command changes, and repeat import once synced is 0 actions.
+  const differentRevImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [existingOtto],
+      localBotFiles: { 'bot-otto-local': existingLocalFiles },
+      localBotTools: { 'bot-otto-local': ['docs-mcp'] },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_B,
+        blueprint: sharedBp
+      }
+    })
+  )
+  assert.notEqual(differentRevImport.digest, existingImport.digest)
+
+  const syncedLocalFiles: LocalBotFiles = {
+    soul: sharedBp.soul,
+    skills: sharedBp.skills,
+    memory: existingLocalFiles.memory
+  }
+  const idempotentImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: samplePrivateConfig(),
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: null,
+        lastSyncedAt: null,
+        projects: [],
+        bots: [{ slug: 'otto', orcaBotId: 'bot-otto-local', syncedDigest: null }]
+      },
+      orcaBots: [existingOtto],
+      localBotFiles: { 'bot-otto-local': syncedLocalFiles },
+      localBotTools: { 'bot-otto-local': ['docs-mcp', 'teapot-lint'] },
+      baseBotFiles: { otto: syncedLocalFiles },
+      baseBotManifests: { otto: sharedBp.manifest },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: sharedBp
+      }
+    })
+  )
+  assert.equal(idempotentImport.plan.conflicts.length, 0)
+  assert.equal(idempotentImport.plan.actions.length, 0)
+  assert.equal(idempotentImport.effects.botUpdates.length, 0)
+
+  // 2c) Unrelated private bot with the same slug is NEVER hijacked by import-blueprint!
+  const privateBotSameSlugDifferentName: OrcaBot = {
+    id: 'bot-private-fern',
+    name: 'My Private Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const externalFernBp: BotBlueprint = {
+    manifest: fernManifest({ name: 'Project Fern' }),
+    soul: '# Project Fern\n\nShared repo bot.\n',
+    skills: []
+  }
+  const noHijackDifferentName = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern'
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-private-fern', syncedDigest: null }]
+      },
+      orcaBots: [privateBotSameSlugDifferentName],
+      localBotFiles: {
+        'bot-private-fern': {
+          soul: 'My private fern instructions.\n',
+          skills: [],
+          memory: { index: '- Private fact\n', files: [] }
+        }
+      },
+      baseBotFiles: {
+        fern: {
+          soul: 'My private fern instructions.\n',
+          skills: [],
+          memory: { index: '- Private fact\n', files: [] }
+        }
+      },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern',
+        revision: COMMIT_WS,
+        blueprint: externalFernBp
+      }
+    })
+  )
+  assert.equal(noHijackDifferentName.plan.conflicts.length, 0)
+  assert.equal(noHijackDifferentName.effects.botUpdates.length, 0)
+  assert.deepEqual(
+    noHijackDifferentName.plan.actions.map((a) => a.kind),
+    ['offer-bot']
+  )
+  assert.equal(noHijackDifferentName.effects.botOffers[0]!.name, 'Project Fern')
+
+  // Even if the local private bot also shares the same name ("Fern"), its private merge base
+  // is NOT reused to silently overwrite its SOUL.md — a both_added conflict is raised instead!
+  const privateBotSameName: OrcaBot = {
+    id: 'bot-private-fern',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const privateFernLocalFiles: LocalBotFiles = {
+    soul: 'My private fern instructions.\n',
+    skills: [],
+    memory: { index: '- Private fact\n', files: [] }
+  }
+  const noBaseHijackSameName = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern'
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-private-fern', syncedDigest: null }]
+      },
+      orcaBots: [privateBotSameName],
+      localBotFiles: { 'bot-private-fern': privateFernLocalFiles },
+      baseBotFiles: { fern: privateFernLocalFiles },
+      baseBotManifests: { fern: fernManifest() },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern',
+        revision: COMMIT_WS,
+        blueprint: {
+          ...externalFernBp,
+          manifest: fernManifest({ name: 'Fern' })
+        }
+      }
+    })
+  )
+  assert.ok(
+    noBaseHijackSameName.plan.conflicts.some(
+      (c) => c.path === 'bots/fern/SOUL.md' && /both_added/.test(c.message)
+    )
+  )
+  assert.equal(
+    noBaseHijackSameName.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
+  const urlToolAction = noBaseHijackSameName.plan.actions.find(
+    (a) => a.id === 'add-bot-tool:fern:almanac'
+  )!
+  assert.match(urlToolAction.summary, /url: https:\/\/mcp\.example\.com\/almanac/)
+  const cmdToolAction = noBaseHijackSameName.plan.actions.find(
+    (a) => a.id === 'add-bot-tool:fern:watering-can'
+  )!
+  assert.match(cmdToolAction.summary, /command: npx -y @example\/watering-can/)
+
+  // When remoteConfig is null (no positive source provenance), an existing local Fern with
+  // localState.bots.fern and baseBotFiles.fern MUST NOT reuse that unverified base to
+  // silently overwrite SOUL.md — it must raise a both_added conflict instead!
+  const noBaseHijackWhenRemoteConfigNull = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-private-fern', syncedDigest: null }]
+      },
+      orcaBots: [privateBotSameName],
+      localBotFiles: { 'bot-private-fern': privateFernLocalFiles },
+      baseBotFiles: { fern: privateFernLocalFiles },
+      baseBotManifests: { fern: fernManifest() },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern',
+        revision: COMMIT_WS,
+        blueprint: {
+          ...externalFernBp,
+          manifest: fernManifest({ name: 'Fern' })
+        }
+      }
+    })
+  )
+  assert.ok(
+    noBaseHijackWhenRemoteConfigNull.plan.conflicts.some(
+      (c) => c.path === 'bots/fern/SOUL.md' && /both_added/.test(c.message)
+    )
+  )
+  assert.equal(
+    noBaseHijackWhenRemoteConfigNull.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
+
+  // 3) Existing local bot with real local SOUL.md edits -> raises conflict and blocks write-bot-files!
+  const conflictImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [existingOtto],
+      localBotFiles: {
+        'bot-otto-local': {
+          ...existingLocalFiles,
+          soul: '# Otto\n\nMy custom local prompt instructions.\n'
+        }
+      },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: sharedBp
+      }
+    })
+  )
+  assert.equal(conflictImport.plan.conflicts.length, 1)
+  assert.equal(conflictImport.plan.conflicts[0]!.path, 'bots/otto/SOUL.md')
+  assert.equal(
+    conflictImport.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
+
+  // 4) Rejects missing or mismatched projectBlueprint with MenagerieError('invalid_input').
+  for (const badProjectBlueprint of [
+    null,
+    {
+      repoUrl: 'https://github.com/other/teapot.git',
+      baseRef: 'main',
+      botSlug: 'otto',
+      blueprint: sharedBp
+    },
+    {
+      repoUrl: 'https://github.com/acme/teapot.git',
+      baseRef: 'develop',
+      botSlug: 'otto',
+      blueprint: sharedBp
+    },
+    {
+      repoUrl: 'https://github.com/acme/teapot.git',
+      baseRef: 'main',
+      botSlug: 'fern',
+      blueprint: sharedBp
+    },
+    {
+      repoUrl: 'https://github.com/acme/teapot.git',
+      baseRef: 'main',
+      botSlug: 'otto',
+      blueprint: {
+        ...sharedBp,
+        skills: [
+          {
+            path: 'skills/MEMORY.md',
+            encoding: 'utf8' as const,
+            content: 'sneaky memory',
+            executable: false
+          }
+        ]
+      }
+    }
+  ]) {
+    await assert.rejects(
+      () =>
+        createPlan(
+          baseInput({
+            request: {
+              kind: 'import-blueprint',
+              repoUrl: 'https://github.com/acme/teapot.git',
+              baseRef: 'main',
+              botSlug: 'otto'
+            },
+            settings: noPrivateRepoSettings,
+            repoStatus: null,
+            remoteConfig: null,
+            projectBlueprint: badProjectBlueprint
+          })
+        ),
+      (err: unknown) => err instanceof MenagerieError && err.code === 'invalid_input'
+    )
+  }
 })

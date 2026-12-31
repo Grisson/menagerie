@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # The example files must keep their exact bytes on Windows.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check the manifest and imports
+        run: |
+          node --input-type=module - <<'EOF'
+          import assert from 'node:assert/strict'
+          import { existsSync, readdirSync, readFileSync } from 'node:fs'
+          import { join } from 'node:path'
+
+          const manifest = JSON.parse(readFileSync('orca-plugin.json', 'utf8'))
+          for (const key of ['id', 'name', 'version', 'description', 'license', 'repository', 'main']) {
+            assert.ok(typeof manifest[key] === 'string' && manifest[key], `orca-plugin.json: ${key} is missing`)
+          }
+          assert.equal(manifest.manifestVersion, 2)
+          assert.equal(manifest.pluginApi, 1)
+          assert.equal(manifest.execution, 'trusted-worker')
+          assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
+          assert.ok(manifest.engines?.orca, 'orca-plugin.json: engines.orca is missing')
+          assert.ok(Array.isArray(manifest.capabilities), 'orca-plugin.json: capabilities is missing')
+          const panels = manifest.contributes?.panels ?? []
+          assert.ok(panels.length > 0, 'orca-plugin.json: there is no panel')
+          for (const file of [manifest.main, ...panels.map(panel => panel.entry)]) {
+            assert.ok(existsSync(file), `${file} does not exist`)
+          }
+
+          const files = readdirSync('src', { recursive: true }).filter(file => /\.tsx?$/.test(file))
+          assert.ok(files.length > 0)
+          const imports = /(?<![.\w])(?:(?:from|import)\s+|(?:import|require)\s*\(\s*)['"]([^'"]+)['"]/g
+          for (const file of files) {
+            const text = readFileSync(join('src', file), 'utf8')
+            assert.doesNotMatch(text, /\bDatabaseSync\b|\bnew\s+Database\b|(?:node|bun):sqlite/i, `${file} uses a database`)
+            for (const [, name] of text.matchAll(imports)) {
+              assert.match(name, /^(?:\.{1,2}\/|node:(?!sqlite)|orca(?:\/worker|\/testing)?$)/, `${file} imports ${name}`)
+            }
+          }
+          console.log(`The manifest and ${files.length} source files are fine.`)
+          EOF
+
+      # Tests that need `orca/testing` only run inside Orca: `orca plugin test .`
+      - name: Run the tests that do not need Orca
+        run: node --test "src/core/*.test.ts" "src/security/*.test.ts" "src/adapters/**/*.test.ts"

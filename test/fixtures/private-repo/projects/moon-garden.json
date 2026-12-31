@@ -1,0 +1,8 @@
+{
+  "baseRef": null,
+  "directory": "games/moon-garden",
+  "name": "Moon Garden ☾",
+  "repoUrl": "git@git.example.com:acme/moon-garden.git",
+  "schemaVersion": 1,
+  "slug": "moon-garden"
+}

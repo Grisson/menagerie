@@ -1,0 +1,59 @@
+{
+  "manifestVersion": 2,
+  "id": "menagerie",
+  "name": "Menagerie",
+  "version": "0.1.0",
+  "description": "Sync and restore your Orca bots and projects across Linux, macOS and Windows.",
+  "license": "MIT",
+  "repository": "https://github.com/Grisson/menagerie",
+  "engines": {
+    "orca": ">=1.4.328"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "menagerie",
+        "title": "Menagerie",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "status", "title": "Menagerie: Show Status" },
+      { "id": "doctor", "title": "Menagerie: Run Doctor" }
+    ],
+    "settings": [
+      {
+        "key": "privateRepoUrl",
+        "type": "string",
+        "title": "Private repository URL",
+        "description": "HTTPS or SSH URL of the private Git repository that stores your bots and projects. Never include a password or token.",
+        "default": ""
+      },
+      {
+        "key": "projectsRoot",
+        "type": "string",
+        "title": "Projects folder",
+        "description": "Folder on this computer where restored projects are cloned.",
+        "default": ""
+      },
+      {
+        "key": "orcaCliPath",
+        "type": "string",
+        "title": "Orca CLI path",
+        "description": "Full path to the Orca command-line tool. Leave empty to find it automatically.",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}

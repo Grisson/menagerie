@@ -1,0 +1,126 @@
+import { join } from 'node:path'
+import { ManagedRepo } from '../adapters/git/repo.ts'
+import { homedir } from 'node:os'
+import { inspectCheckout } from '../adapters/git/projects.ts'
+import { allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
+  scanRepoFiles, type RepoFile } from '../adapters/git/files.ts'
+import { MenagerieError, planDigest, type BotSource, type PlanRequest, type PrivateBot } from '../core/model.ts'
+import { resolveProjectPath, type Platform } from '../core/paths.ts'
+import { createPlan, type ExistingFolderInfo, type WorkspaceSourceSnapshot } from '../core/plan.ts'
+import type { LocalBotFiles, OrcaBot } from '../core/ports.ts'
+import type { AllowlistTarget } from '../security/allowlist.ts'
+import type { SecretFinding } from '../security/scanner.ts'
+import { valid, type Runtime } from './runtime.ts'
+
+const platform = process.platform as Platform
+const homeDir = homedir()
+
+export function matchBot(bot: PrivateBot, bots: readonly OrcaBot[], r: Runtime, name = bot.blueprint?.manifest.name) {
+  const id = r.host.localState.bots.find(item => item.slug === bot.binding.slug)?.orcaBotId
+  const matches = bots.filter(item => item.name.toLowerCase() === name?.toLowerCase())
+  return bots.find(item => item.id === id) ?? (matches.length === 1 ? matches[0] : null)
+}
+
+// A failed push can leave a staged tree. Only HEAD represents a published snapshot.
+// An unborn HEAD has just the empty configuration, even after a cancelled first save.
+export async function configuration(r: Runtime, head: string | null) {
+  if (head) return r.store.readAt(head, r.options)
+  return { ok: true as const, value: {
+    manifest: { schemaVersion: 1 as const, kind: 'menagerie' as const }, projects: [], bots: []
+  } }
+}
+
+export async function prepare(r: Runtime, request: PlanRequest, shortId: string) {
+  const { settings, url, cli, store, options, host } = r
+  if (!url) throw new MenagerieError('not_configured', 'Check the private repository URL and settings.')
+  const confirm = await r.privacy(url)
+  let repoStatus = await store.status()
+  if (!repoStatus && request.kind !== 'connect') throw new MenagerieError('not_configured', 'Connect first.')
+  if (repoStatus && request.kind !== 'connect') {
+    repoStatus = await store.pull(options)
+    // Ignore only Menagerie's staged changes. Refuse edits outside the index.
+    if (repoStatus.dirty) {
+      const repo = new ManagedRepo(r.runner, join(repoStatus.path, '.git'), repoStatus.path)
+      const diff = await repo.try(['status', '--porcelain', '-z', '--no-renames'], options)
+      if (!diff.exitCode && diff.stdout.toString().split('\0').every(row => !row || row[1] === ' ')) {
+        repoStatus = { ...repoStatus, dirty: false }
+      }
+    }
+  }
+  const remoteConfig = repoStatus ? valid(await configuration(r, repoStatus.headCommit)) : null
+  const orcaRepos = request.kind === 'connect' ? [] : await cli.listRepos()
+  const orcaBots = request.kind === 'connect' ? [] : await cli.listBots()
+  const localBotFiles: Record<string, LocalBotFiles | null> = Object.create(null)
+  const localBotTools: Record<string, string[]> = Object.create(null)
+  const workspaceSources: Record<string, WorkspaceSourceSnapshot> = Object.create(null)
+  const existingFolders: Record<string, ExistingFolderInfo> = Object.create(null)
+  const targets = new Map<string, string>()
+  const botIds = new Map<string, string>()
+
+  async function workspace(slug: string, source: BotSource) {
+    if (source.kind !== 'workspace') return
+    const project = remoteConfig?.projects.find(item => item.slug === source.projectSlug)
+    const selected = request.kind === 'save' && request.projects.find(item => item.slug === source.projectSlug)
+    const repoUrl = project?.repoUrl ?? (selected && orcaRepos.find(item => item.id === selected.orcaRepoId)?.remoteUrl)
+    if (!repoUrl) return
+    const snapshot = await store.readWorkspaceBlueprint({ repoUrl, baseRef: project?.baseRef ?? null,
+      path: source.path }, options)
+    workspaceSources[slug] = { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
+  }
+
+  if (request.kind === 'save') {
+    for (const bot of request.bots) {
+      await workspace(bot.slug, bot.source)
+      botIds.set(bot.slug, bot.orcaBotId)
+    }
+  } else if (request.kind === 'restore' && remoteConfig) {
+    for (const project of remoteConfig.projects) {
+      if (!request.projectSlugs.includes(project.slug)) continue
+      const path = resolveProjectPath({ project, projectsRoot: settings.projectsRoot,
+        localState: host.localState, platform, homeDir })
+      if (!path.ok) continue
+      targets.set(project.slug, path.value.path)
+      const info = await inspectCheckout(r.runner, path.value.path, options)
+      existingFolders[path.value.path] = {
+        exists: info.kind !== 'absent', isEmpty: false, isGitRepo: info.kind === 'checkout',
+        remoteUrl: info.kind === 'checkout' ? info.originUrl : null
+      }
+    }
+    for (const bot of remoteConfig.bots) {
+      const { slug, source } = bot.binding
+      if (!request.botSlugs.includes(slug)) continue
+      await workspace(slug, source)
+      const local = matchBot(bot, orcaBots, r, workspaceSources[slug]?.blueprint?.manifest.name)
+      if (local) {
+        botIds.set(slug, local.id)
+        localBotTools[local.id] = await cli.listBotToolNames(local.name)
+      }
+    }
+  }
+  for (const [slug, id] of botIds) {
+    localBotFiles[id] = await r.files.read(id)
+    await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint)
+  }
+  const input = { request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
+    localBotFiles, localBotTools, workspaceSources, existingFolders, ...host, baseBotFiles: r.baseBotFiles }
+  const { plan, effects } = await createPlan(input)
+  if (confirm) plan.warnings.unshift(`By applying this plan you confirm that ${url} is private. Verify its access settings first.`)
+
+  function scan(files: RepoFile[], target: AllowlistTarget, extra: SecretFinding[]) {
+    const entries = files.map(({ path }) => ({ path, type: 'file' as const }))
+    plan.conflicts.push(...allowedPaths(entries, target).issues)
+    for (const issue of [...scanRepoFiles(files), ...extra]) {
+      plan.conflicts.push({ path: issue.path, message: 'secret_detected ' + issue.message +
+        (issue.line ? ' Line ' + issue.line : '') })
+    }
+  }
+  const config = effects.nextPrivateConfig
+  if (config) scan(privateFiles(config), { kind: 'private-repo' }, scanPrivateAddresses(config))
+  for (const { publication: pub, blueprint } of effects.workspaceBlueprints) {
+    scan(blueprintFiles(pub.path, blueprint), { kind: 'workspace-blueprint', botSlug: pub.botSlug },
+      scanBlueprintTools(pub.path, blueprint))
+  }
+  return { plan, effects, digest: await planDigest(plan), input, targets, botIds, confirm, url }
+}
+
+export type Prepared = Awaited<ReturnType<typeof prepare>>

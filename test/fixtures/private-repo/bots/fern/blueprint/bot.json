@@ -1,0 +1,23 @@
+{
+  "agent": "claude",
+  "codeWork": "workers",
+  "effort": "high",
+  "model": "example-model-1",
+  "name": "Fern",
+  "purpose": "Waters the imaginary plants.",
+  "questions": "needs-you",
+  "schemaVersion": 1,
+  "slug": "fern",
+  "tools": [
+    {
+      "kind": "url",
+      "name": "almanac",
+      "url": "https://mcp.example.com/almanac"
+    },
+    {
+      "command": "npx -y @example/watering-can",
+      "kind": "command",
+      "name": "watering-can"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "baseRef": "main",
+  "directory": "teapot",
+  "name": "Teapot",
+  "repoUrl": "https://git.example.com/acme/teapot.git",
+  "schemaVersion": 1,
+  "slug": "teapot"
+}

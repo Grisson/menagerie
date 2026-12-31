@@ -1,0 +1,114 @@
+import { cloneProject } from '../adapters/git/projects.ts'
+import { digestOf, MenagerieError, type JobRecord } from '../core/model.ts'
+import { botFilesDigest } from '../core/plan.ts'
+import { pathsEqual } from '../core/paths.ts'
+import { checkCancelled, type Runtime } from './runtime.ts'
+import type { Prepared } from './plan.ts'
+
+export async function execute(r: Runtime, prepared: Prepared,
+  published: (result: JobRecord['publications'][number]) => Promise<void>) {
+  const { input, effects, url, confirm, botIds, targets } = prepared
+  const { request, remoteConfig, workspaceSources } = input
+  const { options, store, cli, host, baseBotFiles } = r
+  const { localState, baseBotManifests, pendingBlueprints } = host
+  checkCancelled(options)
+  if (confirm) await r.confirm(url)
+  if (request.kind === 'connect') {
+    if (effects.connectRepoUrl) await store.connect(url, options)
+    return
+  }
+
+  let commit = prepared.plan.baseCommit
+  function project(slug: string, orcaRepoId: string, path: string) {
+    localState.projects = localState.projects.filter(item => item.slug !== slug)
+    localState.projects.push({ slug, orcaRepoId, path })
+  }
+  if (request.kind === 'save') {
+    for (const { publication, blueprint } of effects.workspaceBlueprints) {
+      checkCancelled(options)
+      const result = await store.publishWorkspaceBlueprint(publication, blueprint, options)
+      await published({ ...result, botSlug: publication.botSlug })
+      pendingBlueprints[publication.botSlug] = await digestOf(blueprint)
+      await r.save()
+    }
+    if (effects.nextPrivateConfig) {
+      checkCancelled(options)
+      await store.write(effects.nextPrivateConfig)
+      checkCancelled(options)
+      commit = (await store.publish('Save Menagerie configuration', options)).commit
+    }
+    for (const { slug, orcaRepoId } of request.projects) {
+      project(slug, orcaRepoId, input.orcaRepos.find(repo => repo.id === orcaRepoId)!.path)
+    }
+  } else {
+    for (const [slug, path] of targets) {
+      checkCancelled(options)
+      const clone = effects.projectClones.find(item => item.slug === slug)
+      if (clone) await cloneProject(r.runner, { repoUrl: clone.repoUrl, destination: path }, options)
+      const registration = effects.projectRegistrations.find(item => item.slug === slug)
+      const repo = registration ? await cli.addRepo(path)
+        : input.orcaRepos.find(item => pathsEqual(item.path, path, input.platform, input.homeDir))!
+      if (registration?.baseRef) await cli.setBaseRef(repo.id, registration.baseRef)
+      project(slug, repo.id, path)
+      await r.save()
+    }
+    for (const offer of effects.botOffers) {
+      checkCancelled(options)
+      try { await cli.offerBot(offer) } catch (error) {
+        if (!(error instanceof MenagerieError && error.code === 'orca_cli_failed')) throw error
+        throw new MenagerieError('orca_cli_failed', 'Create the bot in Orca using the checklist, then restore again.')
+      }
+    }
+  }
+
+  for (const [slug, orcaBotId] of botIds) {
+    checkCancelled(options)
+    const update = effects.botUpdates.find(item => item.botSlug === slug)
+    if (update) {
+      const { botName, orcaBotId, launch, filesToWrite, forgetFacts } = update
+      if (filesToWrite || forgetFacts.length) {
+        if (await cli.isBotBusy(botName)) {
+          throw new MenagerieError('conflict', 'Wait until the bot is idle, then restore again.', true)
+        }
+        checkCancelled(options)
+        if (filesToWrite) await r.files.write(orcaBotId, filesToWrite, update.expectedLocalDigest)
+        for (const line of forgetFacts) await cli.forgetBotMemory(botName, line.replace(/^\s*-\s+/, ''))
+      }
+      if (launch) await cli.setBotLaunch(botName, launch)
+      for (const tool of update.toolsToAdd) await cli.addBotTool(botName, tool)
+    }
+    const previous = localState.bots.find(item => item.slug === slug)
+    if (previous?.orcaBotId !== orcaBotId) {
+      delete baseBotManifests[slug]
+      delete baseBotFiles[slug]
+    }
+    const remote = remoteConfig?.bots.find(item => item.binding.slug === slug)
+    const local = input.localBotFiles[orcaBotId]!
+    if (request.kind === 'restore') {
+      const blueprint = remote!.blueprint ?? workspaceSources[slug].blueprint!
+      baseBotFiles[slug] = { soul: blueprint.soul, skills: blueprint.skills, memory: remote!.memory }
+      // Remember the checklist even when no launch settings needed changing.
+      baseBotManifests[slug] = blueprint.manifest
+    } else {
+      const source = request.bots.find(item => item.slug === slug)!.source
+      if (source.kind === 'private') {
+        delete pendingBlueprints[slug]
+        baseBotFiles[slug] = local
+      } else {
+        // The PR is pending. Only the existing target branch can supply a blueprint base.
+        const current = workspaceSources[slug].blueprint
+        baseBotFiles[slug] = {
+          soul: current?.soul ?? '', skills: current?.skills ?? [], memory: local.memory
+        }
+      }
+    }
+    localState.bots = localState.bots.filter(item => item.slug !== slug)
+    r.writeBase(slug, baseBotFiles[slug])
+    localState.bots.push({ slug, orcaBotId, syncedDigest: await botFilesDigest(baseBotFiles[slug]) })
+    if (request.kind === 'restore') await r.save()
+  }
+  checkCancelled(options)
+  localState.lastSyncedCommit = commit
+  localState.lastSyncedAt = Date.now()
+  await r.save()
+}

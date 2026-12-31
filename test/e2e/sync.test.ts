@@ -1,0 +1,752 @@
+// Whole-plugin tests: two computers, each with its own worker, bot files and projects folder, share
+// Git repositories on this disk. Only the Orca CLI, `gh` and the anonymous privacy check are fakes.
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, relative } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { mockHost, mountWorker } from 'orca/testing'
+import { createProcessRunner, type ExecRequest, type ProcessRunner } from '../../src/adapters/git/runner.ts'
+import { planDigest, type BotManifest, type JobRecord, type PlanRequest } from '../../src/core/model.ts'
+import type { Reply } from '../../src/protocol.ts'
+import activate, { register } from '../../src/worker.ts'
+
+const REPOSITORY = fileURLToPath(new URL('../../', import.meta.url))
+const PRIVATE = 'https://git.example.com/me/private.git'
+const TEAPOT = 'https://github.com/acme/teapot.git'
+const GARDEN = 'https://git.example.com/acme/moon-garden.git'
+// Orca's own words for a fact that is not in the file any more.
+const FORGOTTEN = 'No line in MEMORY.md states that fact. Pass its words as the line has them.'
+const PURPOSE = 'Waters the imaginary plants.'
+const SOUL = 'Waters the imaginary plants.\n\nAlways check the soil first.\n'
+const MEMORY = '- The cactus likes sun\n- The orchid likes shade\n'
+const CONNECT: PlanRequest = { kind: 'connect' }
+const RESTORE: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: [] }
+
+const manifest: BotManifest = {
+  schemaVersion: 1, slug: 'fern', name: 'Fern', purpose: PURPOSE, agent: 'claude', model: 'example-model-1',
+  effort: 'high', codeWork: 'workers', questions: 'needs-you',
+  tools: [{ kind: 'command', name: 'watering-can', command: 'npx -y @example/watering-can' }]
+}
+const saveBot = (bot: BotManifest | null = manifest): PlanRequest => ({
+  kind: 'save', projects: [], bots: [{ slug: 'fern', orcaBotId: 'fern-id', manifest: bot, source: { kind: 'private' } }]
+})
+const publishBot: PlanRequest = {
+  kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }],
+  bots: [{ slug: 'fern', orcaBotId: 'fern-id', manifest,
+    source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' } }]
+}
+
+function value<T>(result: Reply<T>): T {
+  assert.ok(result.ok, JSON.stringify(result))
+  return result.value
+}
+
+function write(folder: string, files: Record<string, string | Buffer>) {
+  for (const [path, data] of Object.entries(files)) {
+    mkdirSync(dirname(join(folder, path)), { recursive: true })
+    writeFileSync(join(folder, path), data)
+  }
+}
+
+/** Every file below `folder`, `.git` included, with its exact contents and mode. */
+function fingerprint(folder: string) {
+  const found: Record<string, string> = {}
+  function visit(dir: string) {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name)
+      const stat = lstatSync(path)
+      const key = relative(folder, path)
+      if (stat.isDirectory()) {
+        found[key] = 'folder'
+        visit(path)
+      } else {
+        const data = stat.isSymbolicLink() ? readlinkSync(path) : readFileSync(path)
+        found[key] = stat.mode + ' ' + createHash('sha256').update(data).digest('hex')
+      }
+    }
+  }
+  if (existsSync(folder)) visit(folder)
+  return found
+}
+
+type Bot = { id: string; name: string; agent: string; tools: string[]; settings: Record<string, string> }
+type Repo = { id: string; path: string; remoteUrl: string }
+
+function createWorld(t: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'menagerie-e2e-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const remotes = join(root, 'remotes')
+  const config = join(root, 'gitconfig')
+  // Git reads a backslash in this file as an escape, so Windows paths need forward slashes too.
+  const address = remotes.replaceAll('\\', '/')
+  writeFileSync(config, `[user]
+  name = Example Person
+  email = person@example.com
+[init]
+  defaultBranch = main
+[core]
+  autocrlf = false
+[url "${address}/git.example.com/"]
+  insteadOf = https://git.example.com/
+[url "${address}/github.com/"]
+  insteadOf = https://github.com/
+`)
+  // Windows needs its own variables. Inherited GIT_ ones could point these commands at a real repository.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name))),
+    HOME: root, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  const bare = (url: string) => join(remotes, url.replace('https://', ''))
+  for (const url of [PRIVATE, TEAPOT, GARDEN]) {
+    mkdirSync(bare(url), { recursive: true })
+    git(bare(url), 'init', '--quiet', '--bare')
+  }
+  function clone(url: string, folder: string) {
+    mkdirSync(dirname(folder), { recursive: true })
+    git(root, 'clone', '--quiet', url, folder)
+    return folder
+  }
+  function commit(folder: string, message: string) {
+    git(folder, 'add', '--all')
+    git(folder, 'commit', '--quiet', '-m', message)
+    git(folder, 'push', '--quiet', 'origin', 'HEAD:main')
+  }
+  for (const [url, name] of [[TEAPOT, 'teapot'], [GARDEN, 'moon-garden']]) {
+    const folder = clone(url, join(root, 'seed', name))
+    write(folder, { 'README.md': name + '\n' })
+    commit(folder, 'First commit')
+  }
+  return {
+    root, config, git, bare, clone, commit,
+    refs: (url: string) => git(bare(url), 'for-each-ref', '--format=%(refname) %(objectname)'),
+    files: (url: string, ref = 'main') => git(bare(url), 'ls-tree', '-r', '--name-only', ref).split('\n'),
+    show: (url: string, path: string, ref = 'main') => git(bare(url), 'show', ref + ':' + path) + '\n'
+  }
+}
+type World = ReturnType<typeof createWorld>
+
+type MachineOptions = {
+  /** Where this computer keeps projects, below its own folder. */
+  projects?: string
+  /** Settings and records left by an earlier worker on this computer. */
+  earlier?: { bots: Bot[]; repos: Repo[]; storage: Record<string, unknown>; data: string }
+}
+
+async function createMachine(t: TestContext, world: World, name: string, options: MachineOptions = {}) {
+  const home = join(world.root, name)
+  const projectsRoot = join(home, options.projects ?? 'projects')
+  const botsRoot = join(home, '.orca', 'bots')
+  const userData = options.earlier?.data ?? join(home, 'data')
+  mkdirSync(botsRoot, { recursive: true })
+  mkdirSync(userData, { recursive: true })
+  const orca = { bots: options.earlier?.bots ?? [] as Bot[], repos: options.earlier?.repos ?? [] as Repo[],
+    offers: [] as Record<string, string>[], calls: [] as string[][], forgetErrors: [] as string[] }
+  const state = {
+    visibility: 'private' as 'private' | 'public',
+    before: null as ((request: ExecRequest) => void) | null
+  }
+  const botFolder = (id: string) => join(botsRoot, 'local-' + id)
+
+  // --- The fake Orca: keeps bots and projects the way the real one reports them ---
+  async function cliRunner(_file: string, args: string[]) {
+    const reply = (result: unknown) => JSON.stringify({ ok: true, result })
+    if (args[0] === '--version') return '1.4.328'
+    if (args[0] === 'status') return reply({ app: { running: true }, target: { kind: 'local' } })
+    orca.calls.push(args)
+    const flags: Record<string, string> = {}
+    args.forEach((arg, i) => { if (arg.startsWith('--')) flags[arg.slice(2)] = args[i + 1] })
+    const bot = orca.bots.find(item => item.name === flags.bot)
+    const row = ({ id, path, remoteUrl }: Repo) =>
+      ({ id, path, displayName: basename(path), kind: 'git', gitRemoteIdentity: { remoteUrl } })
+    const command = args.slice(0, args[2] === 'add' || args[2] === 'forget' ? 3 : 2).join(' ')
+    switch (command) {
+      case 'repo list': return reply({ repos: orca.repos.map(row) })
+      case 'repo add': {
+        const repo = addRepo(flags.path)
+        return reply({ repo: row(repo) })
+      }
+      case 'worktree ps': return reply({ worktrees: [] })
+      case 'bot list': return reply({ bots: orca.bots.map(({ id, name, agent }) => ({ id, name, agent, paused: false })) })
+      case 'bot create': {
+        orca.offers.push(flags)
+        return reply({})
+      }
+    }
+    assert.ok(bot, 'Unexpected Orca command: ' + command)
+    switch (command) {
+      case 'bot chats': return reply({ chats: [{ id: 'chat', lastTurn: { state: 'done' } }] })
+      case 'bot tools': return reply({ own: bot.tools.map(tool => ({ name: tool })) })
+      case 'bot tools add': {
+        bot.tools.push(flags.name)
+        return reply({})
+      }
+      case 'bot set': {
+        for (const key of ['agent', 'model', 'effort', 'code-work', 'questions']) {
+          if (flags[key]) bot.settings[key] = flags[key]
+        }
+        bot.agent = flags.agent ?? bot.agent
+        return reply({})
+      }
+      case 'bot memory forget': {
+        const path = join(botFolder(bot.id), 'MEMORY.md')
+        const lines = readFileSync(path, 'utf8').split('\n')
+        const left = lines.filter(line => !line.includes(flags.fact))
+        if (left.length < lines.length) {
+          writeFileSync(path, left.join('\n'))
+          return reply({})
+        }
+        orca.forgetErrors.push(flags.fact)
+        return JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: FORGOTTEN } })
+      }
+    }
+    throw new Error('Unexpected Orca command: ' + command)
+  }
+  function addRepo(path: string) {
+    const existing = orca.repos.find(repo => repo.path === path)
+    assert.equal(existing, undefined, 'Added the same project twice')
+    const repo = { id: basename(path), path, remoteUrl: world.git(path, 'config', '--get', 'remote.origin.url') }
+    orca.repos.push(repo)
+    return repo
+  }
+  /** What Orca leaves on disk once the user has made a bot. */
+  function addBot(files: Record<string, string | Buffer> = { 'SOUL.md': PURPOSE + '\n' }) {
+    orca.bots.push({ id: 'fern-id', name: 'Fern', agent: 'claude', tools: [], settings: {} })
+    write(botFolder('fern-id'), { 'bot.json': '{"id":"fern-id"}', 'AGENTS.md': 'Made by Orca for ' + name,
+      'CLAUDE.md': 'Made by Orca for ' + name, ...files })
+  }
+
+  // --- Real Git, except for the questions that would go to the internet ---
+  const real = createProcessRunner()
+  const exec: ProcessRunner['exec'] = async (request, runOptions) => {
+    const answer = (exitCode: number, stdout: string, stderr = '') => ({ exitCode, stdout: Buffer.from(stdout), stderr })
+    if (request.command === 'gh') {
+      return request.args[0] === 'pr' ? answer(0, 'https://github.com/acme/teapot/pull/7\n') : answer(1, '')
+    }
+    if (request.args.includes('credential.helper=')) {
+      const host = request.args.find(arg => arg.startsWith('https://'))!.split('/')[2]
+      return state.visibility === 'public' ? answer(0, 'a'.repeat(40) + '\tHEAD\n')
+        : answer(128, '', `fatal: could not read Username for 'https://${host}': terminal prompts disabled\n`)
+    }
+    state.before?.(request)
+    return real.exec({ ...request, env: { ...request.env, HOME: world.root, GIT_CONFIG_GLOBAL: world.config,
+      GIT_CONFIG_NOSYSTEM: '1' } }, runOptions)
+  }
+  const runner: ProcessRunner = { exec, async run(request, runOptions) {
+    const result = await exec(request, runOptions)
+    return { ...result, stdout: result.stdout.toString() }
+  } }
+
+  const host = mockHost({ settings: { privateRepoUrl: PRIVATE, projectsRoot, orcaCliPath: process.execPath },
+    storage: options.earlier?.storage ?? {} })
+  const worker = await mountWorker({ default: orca => register(orca, { userData, botsRoot, runner, cliRunner }) }, { host })
+  t.after(async () => {
+    await worker.deactivate()
+    assert.deepEqual(worker.refusals, [])
+  })
+
+  const preview = async (request: PlanRequest) => value(await worker.request('plan.create', request))
+  const start = (digest: string) => worker.request('job.start', { planDigest: digest }) as Promise<Reply<JobRecord>>
+  async function finish(job: JobRecord) {
+    for (let i = 0; i < 3000; i++) {
+      const latest = value(await worker.request('job.get', { jobId: job.id }) as Reply<JobRecord>)
+      if (latest.status !== 'running' && worker.posts.some(post => post.event === 'status.changed' &&
+          (post.payload as { job: JobRecord }).job.id === job.id)) return latest
+      await delay(10)
+    }
+    assert.fail('The job did not finish: ' + JSON.stringify(worker.logs))
+  }
+  /** Reviews a plan and applies exactly that plan. */
+  async function apply(request: PlanRequest) {
+    const { plan, digest } = await preview(request)
+    assert.deepEqual(plan.conflicts, [])
+    assert.equal(await planDigest(plan), digest)
+    const job = await finish(value(await start(digest)))
+    assert.equal(job.status, 'succeeded', JSON.stringify(job))
+    return job
+  }
+  /** A plan with conflicts must not be startable, whatever the panel does. */
+  async function refused(request: PlanRequest) {
+    const { plan, digest } = await preview(request)
+    assert.notEqual(plan.conflicts.length, 0)
+    const reply = await start(digest)
+    assert.ok(!reply.ok && reply.error.code === 'plan_stale', JSON.stringify(reply))
+    return plan
+  }
+  const folder = botFolder('fern-id')
+  return { name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot, preview,
+    start, finish, apply, refused,
+    read: (path: string) => readFileSync(join(folder, path), 'utf8'),
+    write: (files: Record<string, string | Buffer>) => write(folder, files),
+    /** Everything Menagerie may only change in an approved job. */
+    snapshot: () => ({ bots: fingerprint(botsRoot), projects: fingerprint(projectsRoot),
+      orca: structuredClone({ bots: orca.bots, repos: orca.repos, offers: orca.offers }) }) }
+}
+
+/** Two computers with the same bot, both in step with the private repository. */
+async function createPair(t: TestContext) {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  b.addBot()
+  await a.apply(CONNECT)
+  await a.apply(saveBot())
+  await b.apply(CONNECT)
+  await b.apply(RESTORE)
+  assert.equal(b.read('SOUL.md'), SOUL)
+  assert.equal(b.read('MEMORY.md'), MEMORY)
+  return { world, a, b }
+}
+
+const lines = (text: string) => text.split('\n').filter(line => line !== '').sort()
+const mutating = (call: string[]) => /^(repo (add|set)|bot (create|set|memory|tools add))/.test(call.join(' '))
+
+test('a second computer is set up from the first one, and restoring again does nothing', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a', { projects: 'dev' })
+  const b = await createMachine(t, world, 'b', { projects: 'My Work/Orca Projects' })
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  a.addRepo(world.clone(GARDEN, join(a.projectsRoot, 'games', 'moon-garden')))
+  const binary = Buffer.from([0, 255, 13, 10, 128])
+  a.addBot({
+    // The first computer writes Windows line ends.
+    'SOUL.md': SOUL.replaceAll('\n', '\r\n'), 'MEMORY.md': MEMORY.replaceAll('\n', '\r\n'),
+    'memory/plants/cactus.md': 'Once a month.\n', 'skills/watering/SKILL.md': 'Water the driest plant first.\n',
+    'skills/watering/run.sh': '#!/bin/sh\necho drip\n', 'skills/watering/icon.bin': binary,
+    'notes.txt': 'Not part of the bot.\n'
+  })
+  chmodSync(join(a.folder, 'skills/watering/run.sh'), 0o755)
+
+  await a.apply(CONNECT)
+  await a.apply({ ...saveBot(), projects: [
+    { slug: 'teapot', orcaRepoId: 'teapot' }, { slug: 'moon-garden', orcaRepoId: 'moon-garden' }
+  ] } as PlanRequest)
+  // Exactly the portable files: nothing Orca made, and nothing Menagerie does not know.
+  assert.deepEqual(world.files(PRIVATE), [
+    '.gitattributes', '.gitignore', 'bots/fern/MEMORY.md', 'bots/fern/binding.json', 'bots/fern/blueprint/SOUL.md',
+    'bots/fern/blueprint/bot.json', 'bots/fern/blueprint/skills/watering/SKILL.md',
+    'bots/fern/blueprint/skills/watering/icon.bin', 'bots/fern/blueprint/skills/watering/run.sh',
+    'bots/fern/memory/plants/cactus.md', 'menagerie.json', 'projects/moon-garden.json', 'projects/teapot.json'
+  ])
+  assert.equal(JSON.parse(world.show(PRIVATE, 'projects/moon-garden.json')).directory, 'games/moon-garden')
+  const shared = world.files(PRIVATE).map(path => world.show(PRIVATE, path)).join('')
+  assert.equal(shared.includes(world.root) || shared.includes('Made by Orca'), false)
+  const before = world.refs(PRIVATE)
+
+  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'] }
+  await b.apply(CONNECT)
+  const first = (await b.preview(restore)).plan
+  assert.deepEqual(first.actions.map(({ id, needsUser }) => [id, needsUser]), [
+    ['clone-project:moon-garden', false], ['register-project:moon-garden', false],
+    ['clone-project:teapot', false], ['register-project:teapot', false], ['offer-bot:fern', true]
+  ])
+  await b.apply(restore)
+  assert.deepEqual(b.orca.offers.map(({ name, agent }) => [name, agent]), [['Fern', 'claude']])
+  assert.equal(readFileSync(join(b.projectsRoot, 'games', 'moon-garden', 'README.md'), 'utf8'), 'moon-garden\n')
+  assert.deepEqual(b.orca.repos.map(repo => repo.path).sort(),
+    [join(b.projectsRoot, 'games', 'moon-garden'), join(b.projectsRoot, 'teapot')])
+
+  // The user accepts the bot in Orca, then restores its files.
+  b.addBot()
+  const manual = (await b.preview(restore)).plan.actions.filter(action => action.needsUser)
+  assert.deepEqual(manual.map(action => action.summary),
+    ['In Bot Settings for "Fern", turn on "Use worker agents" and turn on "Track tasks and questions".'])
+  await b.apply(restore)
+  assert.equal(b.read('SOUL.md'), SOUL)
+  assert.equal(b.read('MEMORY.md'), MEMORY)
+  assert.equal(b.read('memory/plants/cactus.md'), 'Once a month.\n')
+  assert.equal(b.read('skills/watering/SKILL.md'), 'Water the driest plant first.\n')
+  assert.deepEqual(readFileSync(join(b.folder, 'skills/watering/icon.bin')), binary)
+  if (process.platform !== 'win32') assert.ok(statSync(join(b.folder, 'skills/watering/run.sh')).mode & 0o100)
+  assert.equal(b.read('AGENTS.md'), 'Made by Orca for b')
+  assert.equal(b.read('CLAUDE.md'), 'Made by Orca for b')
+  assert.equal(existsSync(join(b.folder, 'notes.txt')), false)
+  assert.deepEqual(b.orca.bots[0].tools, ['watering-can'])
+  assert.deepEqual(b.orca.bots[0].settings,
+    { model: 'example-model-1', effort: 'high' })
+
+  const again = (await b.preview(restore)).plan
+  assert.deepEqual([again.actions, again.conflicts], [[], []])
+  // Saving from here has nothing to say either: the other folders and line ends are not shared changes.
+  const save = (await b.preview({ ...saveBot(null), projects: [
+    { slug: 'teapot', orcaRepoId: 'teapot' }, { slug: 'moon-garden', orcaRepoId: 'moon-garden' }
+  ] } as PlanRequest)).plan
+  assert.deepEqual([save.actions, save.conflicts], [[], []])
+  assert.equal(world.refs(PRIVATE), before)
+})
+
+test('previewing changes nothing in Orca, bot files, project folders or the shared repositories', async t => {
+  const { world, a, b } = await createPair(t)
+  const c = await createMachine(t, world, 'c')
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  const previews: [typeof a, PlanRequest][] = [
+    [c, CONNECT], [a, saveBot()], [a, publishBot], [b, { ...RESTORE, projectSlugs: ['teapot'] } as PlanRequest]
+  ]
+  await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] })
+  a.write({ 'SOUL.md': 'A new soul.\n', 'MEMORY.md': '- Only this\n' })
+  await a.apply(saveBot())
+  a.write({ 'SOUL.md': 'An even newer soul.\n' })
+  const look = () => [a.snapshot(), b.snapshot(), c.snapshot(), world.refs(PRIVATE), world.refs(TEAPOT)]
+  const before = look()
+  a.orca.calls.length = b.orca.calls.length = 0
+  for (const [machine, request] of previews) {
+    const { plan } = await machine.preview(request)
+    assert.deepEqual(plan.conflicts, [])
+    assert.notEqual(plan.actions.length, 0)
+  }
+  assert.deepEqual(look(), before)
+  assert.deepEqual([...a.orca.calls, ...b.orca.calls, ...c.orca.calls].filter(mutating), [])
+})
+
+test('secrets stop a save wherever they are, and are never repeated', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  // Put together here so that no scanner takes this file for a leak.
+  const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  const clean = { 'SOUL.md': SOUL, 'MEMORY.md': MEMORY, 'skills/watering/SKILL.md': 'Water it.\n' }
+  a.addBot(clean)
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  await a.apply(CONNECT)
+  const withTool = (command: string) => saveBot({ ...manifest, tools: [{ kind: 'command', name: 'can', command }] })
+  const withProject: PlanRequest = { kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] }
+  const cases: [string, PlanRequest, () => void][] = [
+    ['SOUL.md', saveBot(), () => a.write({ 'SOUL.md': `Use ${secret} to sign in.\n` })],
+    ['MEMORY.md', saveBot(), () => a.write({ 'MEMORY.md': `- The token is ${secret}\n` })],
+    ['a skill', saveBot(), () => a.write({ 'skills/watering/SKILL.md': `export TOKEN=${secret}\n` })],
+    ['an MCP command flag', withTool(`npx -y @example/can --token ${secret}`), () => {}],
+    ['an MCP command argument', withTool(`npx -y @example/can ${secret}`), () => {}],
+    ['a remote address', withProject, () => {
+      a.orca.repos[0].remoteUrl = `https://person:${secret}@github.com/acme/teapot.git`
+    }]
+  ]
+  for (const [name, request, plant] of cases) {
+    a.write(clean)
+    a.orca.repos[0].remoteUrl = TEAPOT
+    plant()
+    const reply = await a.worker.request('plan.create', request)
+    assert.equal(JSON.stringify(reply).includes(secret), false, name + ' was repeated')
+    if (reply.ok) {
+      assert.notEqual(reply.value.plan.conflicts.length, 0, name + ' was not found')
+      assert.equal((await a.start(reply.value.digest)).ok, false, name)
+    }
+    assert.equal(world.refs(PRIVATE), '', name + ' was pushed')
+  }
+  // A secret that turns up after the review stops the job as well.
+  a.write(clean)
+  a.orca.repos[0].remoteUrl = TEAPOT
+  const { digest } = await a.preview(saveBot())
+  a.write({ 'SOUL.md': secret })
+  const job = await a.finish(value(await a.start(digest)))
+  assert.equal(job.status, 'failed')
+  assert.equal(world.refs(PRIVATE), '')
+  const records = JSON.stringify([job, a.worker.posts, a.worker.logs, a.host.data().storage])
+  assert.equal(records.includes(secret), false)
+  const kept = readdirSync(a.userData, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name))
+  assert.ok(kept.length > 0)
+  assert.deepEqual(kept.filter(path => readFileSync(path).includes(secret)), [])
+  // Git compresses what it stores, so ask it for the contents.
+  const clones = kept.filter(path => basename(path) === 'HEAD' && basename(dirname(path)) === '.git').map(dirname)
+  assert.equal(clones.length, 1)
+  assert.equal(world.git(clones[0], 'cat-file', '--batch-all-objects', '--batch').includes(secret), false)
+  // Without them the same bot can be saved.
+  a.write(clean)
+  await a.apply(saveBot())
+})
+
+test('a public repository is refused, also when it becomes public later', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  a.state.visibility = 'public'
+  const expectPublic = async (request: PlanRequest) => {
+    const reply = await a.worker.request('plan.create', request)
+    assert.ok(!reply.ok && reply.error.code === 'repo_public', JSON.stringify(reply))
+  }
+  await expectPublic(CONNECT)
+  a.state.visibility = 'private'
+  await a.apply(CONNECT)
+  const { digest } = await a.preview(saveBot())
+  a.state.visibility = 'public'
+  assert.equal((await a.finish(value(await a.start(digest)))).error?.code, 'repo_public')
+  await expectPublic(saveBot())
+  assert.equal(world.refs(PRIVATE), '')
+})
+
+test('a shared blueprint never holds memory', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY, 'memory/plants/cactus.md': 'Once a month.\n' })
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  await a.apply(CONNECT)
+  const before = world.refs(TEAPOT)
+  for (const path of ['skills/watering/MEMORY.md', 'skills/memory/plants.md']) {
+    a.write({ [path]: 'Remembered.\n' })
+    await a.refused(publishBot)
+    rmSync(join(a.folder, 'skills'), { recursive: true })
+  }
+  assert.equal(world.refs(TEAPOT), before)
+  const { branch } = (await a.apply(publishBot)).publications[0]
+  assert.deepEqual(world.files(TEAPOT, branch),
+    ['.menagerie/bots/fern/SOUL.md', '.menagerie/bots/fern/bot.json', 'README.md'])
+  assert.deepEqual(world.files(PRIVATE).filter(path => path.startsWith('bots/')),
+    ['bots/fern/MEMORY.md', 'bots/fern/binding.json', 'bots/fern/memory/plants/cactus.md'])
+
+  // Someone puts memory in the project by hand: Menagerie neither reads it nor builds on it.
+  const other = world.clone(TEAPOT, join(world.root, 'other'))
+  write(other, { '.menagerie/bots/fern/MEMORY.md': MEMORY })
+  world.commit(other, 'Add memory by hand')
+  const after = world.refs(TEAPOT)
+  const reply = await a.worker.request('plan.create', publishBot)
+  assert.ok(!reply.ok || reply.value.plan.conflicts.length > 0, JSON.stringify(reply))
+  assert.equal(world.refs(TEAPOT), after)
+})
+
+test('publishing a blueprint leaves a busy checkout alone, and works again after the merge', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  const checkout = world.clone(TEAPOT, join(a.projectsRoot, 'teapot'))
+  a.addRepo(checkout)
+  world.git(checkout, 'switch', '--quiet', '-c', 'feature/lid')
+  write(checkout, { 'lid.txt': 'Committed only here.\n' })
+  world.git(checkout, 'add', 'lid.txt')
+  world.git(checkout, 'commit', '--quiet', '-m', 'Start on the lid')
+  write(checkout, { 'staged.txt': 'Staged.\n' })
+  world.git(checkout, 'add', 'staged.txt')
+  write(checkout, { 'README.md': 'Not staged.\n', 'untracked.txt': 'New.\n' })
+  const untouched = fingerprint(checkout)
+
+  await a.apply(CONNECT)
+  const main = world.git(world.bare(TEAPOT), 'rev-parse', 'main')
+  const first = (await a.apply(publishBot)).publications[0]
+  assert.match(first.branch, /^menagerie\/fern-[a-z0-9]{6,12}$/)
+  assert.equal(first.prUrl, 'https://github.com/acme/teapot/pull/7')
+  assert.equal(world.git(world.bare(TEAPOT), 'rev-parse', 'main'), main)
+  assert.equal(world.git(world.bare(TEAPOT), 'rev-parse', first.branch + '^'), main)
+  assert.equal(world.show(TEAPOT, '.menagerie/bots/fern/SOUL.md', first.branch), SOUL)
+  assert.deepEqual(fingerprint(checkout), untouched)
+
+  // The pull request is merged on the server, and the project moves on.
+  const other = world.clone(TEAPOT, join(world.root, 'other'))
+  world.git(other, 'merge', '--quiet', '--no-ff', '-m', 'Merge the blueprint', 'origin/' + first.branch)
+  write(other, { 'spout.txt': 'Unrelated work.\n' })
+  world.commit(other, 'Add a spout')
+
+  const edited = SOUL + '\nNever water at noon.\n'
+  a.write({ 'SOUL.md': edited })
+  const second = (await a.apply(publishBot)).publications[0]
+  assert.notEqual(second.branch, first.branch)
+  assert.equal(world.show(TEAPOT, '.menagerie/bots/fern/SOUL.md', second.branch), edited)
+  assert.equal(world.git(world.bare(TEAPOT), 'diff', '--name-only', 'main', second.branch), '.menagerie/bots/fern/SOUL.md')
+  assert.deepEqual(fingerprint(checkout), untouched)
+})
+
+test('facts added on both computers survive, and a fact removed on one is forgotten on the other', async t => {
+  const { world, a, b } = await createPair(t)
+  const fromA = '- The fern likes rain'
+  const fromB = '- The ivy climbs fast'
+  a.write({ 'MEMORY.md': MEMORY + fromA + '\n' })
+  b.write({ 'MEMORY.md': MEMORY + fromB + '\n' })
+  await a.apply(saveBot())
+  await b.apply(RESTORE)
+  await b.apply(saveBot(null))
+  await a.apply(RESTORE)
+  const all = lines(MEMORY + fromA + '\n' + fromB)
+  for (const text of [a.read('MEMORY.md'), b.read('MEMORY.md'), world.show(PRIVATE, 'bots/fern/MEMORY.md')]) {
+    assert.deepEqual(lines(text), all)
+  }
+  assert.deepEqual([...a.orca.calls, ...b.orca.calls].filter(call => call.includes('forget')), [])
+
+  a.write({ 'MEMORY.md': a.read('MEMORY.md').replace('- The orchid likes shade\n', '') })
+  await a.apply(saveBot())
+  await b.apply(RESTORE)
+  const forgets = b.orca.calls.filter(call => call.includes('forget'))
+  assert.equal(forgets.length, 1)
+  assert.equal(forgets[0][forgets[0].indexOf('--fact') + 1], 'The orchid likes shade')
+  // Orca answered with its "no such fact" error, and the job still succeeded.
+  assert.deepEqual(b.orca.forgetErrors, ['The orchid likes shade'])
+  assert.deepEqual(lines(b.read('MEMORY.md')), all.filter(line => !line.includes('orchid')))
+  assert.deepEqual((await b.preview(RESTORE)).plan.actions, [])
+})
+
+test('different edits to SOUL.md stop the sync and keep both versions', async t => {
+  const { world, a, b } = await createPair(t)
+  a.write({ 'SOUL.md': 'Prefers mornings.\n' })
+  b.write({ 'SOUL.md': 'Prefers evenings.\n' })
+  await a.apply(saveBot())
+  const refs = world.refs(PRIVATE)
+  const before = b.snapshot()
+  for (const request of [RESTORE, saveBot(null)]) {
+    const { conflicts } = await b.refused(request)
+    assert.ok(conflicts.some(({ path }) => path.endsWith('SOUL.md')), JSON.stringify(conflicts))
+  }
+  assert.deepEqual(b.snapshot(), before)
+  assert.equal(b.read('SOUL.md'), 'Prefers evenings.\n')
+  assert.equal(world.refs(PRIVATE), refs)
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), 'Prefers mornings.\n')
+})
+
+test('without a record of the last sync nothing counts as removed', async t => {
+  const { a, b } = await createPair(t)
+  a.write({ 'MEMORY.md': '- The cactus likes sun\n- The fern likes rain\n' })
+  await a.apply(saveBot())
+  const bases = readdirSync(b.userData).filter(name => name.startsWith('bases-'))
+  assert.equal(bases.length, 1)
+  rmSync(join(b.userData, bases[0]), { recursive: true })
+  await b.apply(RESTORE)
+  assert.deepEqual(lines(b.read('MEMORY.md')), lines(MEMORY + '- The fern likes rain'))
+  assert.deepEqual(b.orca.calls.filter(call => call.includes('forget')), [])
+})
+
+test('a folder that holds something else is never taken over', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  await a.apply(CONNECT)
+  await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] })
+  await b.apply(CONNECT)
+  const restore: PlanRequest = { kind: 'restore', botSlugs: [], projectSlugs: ['teapot'] }
+  const folder = join(b.projectsRoot, 'teapot')
+  // First a clone of another repository, then a folder without Git.
+  for (const fill of [
+    () => {
+      world.clone(GARDEN, folder)
+      write(folder, { 'draft.txt': 'Unsaved work.\n' })
+    },
+    () => write(folder, { 'draft.txt': 'No Git here.\n' })
+  ]) {
+    fill()
+    const before = b.snapshot()
+    const { conflicts, actions } = await b.refused(restore)
+    assert.deepEqual(actions, [])
+    assert.ok(conflicts.some(({ path }) => path === folder), JSON.stringify(conflicts))
+    assert.deepEqual(b.snapshot(), before)
+    rmSync(folder, { recursive: true })
+  }
+  assert.deepEqual(b.orca.calls.filter(mutating), [])
+})
+
+test('a restore cut off by a crash is reported, and finishes without duplicates', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  a.addRepo(world.clone(GARDEN, join(a.projectsRoot, 'moon-garden')))
+  await a.apply(CONNECT)
+  await a.apply({ ...saveBot(), projects: [
+    { slug: 'teapot', orcaRepoId: 'teapot' }, { slug: 'moon-garden', orcaRepoId: 'moon-garden' }
+  ] } as PlanRequest)
+  await b.apply(CONNECT)
+  b.addBot()
+  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'] }
+  const { digest } = await b.preview(restore)
+
+  // Copy what is on disk at the second clone: the first project is done, the job is still running.
+  const data = join(b.home, 'data-after-crash')
+  let storage: Record<string, unknown> | null = null
+  b.state.before = request => {
+    if (request.args[0] !== 'clone' || request.args.at(-2) !== TEAPOT) return
+    cpSync(b.userData, data, { recursive: true })
+    storage = structuredClone(b.host.data().storage)
+    throw new Error('Crash')
+  }
+  const job = value(await b.start(digest))
+  await b.finish(job)
+  assert.ok(storage)
+  assert.deepEqual(b.orca.repos.map(repo => repo.id), ['moon-garden'])
+
+  // The process that held the lock is gone, and its last sign of life was a while ago.
+  const record = JSON.parse(readFileSync(join(data, 'job.json'), 'utf8'))
+  assert.deepEqual([record.id, record.status], [job.id, 'running'])
+  const past = 10 * 60_000
+  writeFileSync(join(data, 'job.json'), JSON.stringify({ ...record, startedAt: record.startedAt - past,
+    heartbeatAt: record.heartbeatAt - past }))
+  const [owner] = readdirSync(join(data, 'job.lock'))
+  const gone = spawnSync('git', ['--version']).pid
+  renameSync(join(data, 'job.lock', owner), join(data, 'job.lock', owner.replace(/^\d+/, String(gone))))
+
+  const restarted = await createMachine(t, world, 'b',
+    { earlier: { bots: b.orca.bots, repos: b.orca.repos, storage, data } })
+  const recovered = value(await restarted.worker.request('job.get', { jobId: job.id }) as Reply<JobRecord>)
+  assert.deepEqual([recovered.status, recovered.error?.code, recovered.childPid], ['interrupted', 'interrupted', null])
+  assert.deepEqual(restarted.host.data().storage.job, recovered)
+
+  const { plan } = await restarted.preview(restore)
+  assert.equal(plan.actions.some(action => action.projectSlug === 'moon-garden'), false)
+  await restarted.apply(restore)
+  assert.deepEqual(readdirSync(b.projectsRoot).sort(), ['moon-garden', 'teapot'])
+  assert.deepEqual(restarted.orca.repos.map(repo => repo.id), ['moon-garden', 'teapot'])
+  assert.equal(restarted.orca.bots.length, 1)
+  assert.deepEqual(restarted.orca.bots[0].tools, ['watering-can'])
+  assert.equal(restarted.read('MEMORY.md'), MEMORY)
+  assert.deepEqual((await restarted.preview(restore)).plan.actions, [])
+})
+
+test('the plugin starts with its own defaults inside an empty home folder', {
+  skip: process.platform === 'win32' && 'the stand-in Orca command is a shell script'
+}, async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'menagerie-e2e-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const command = join(home, 'orca-stand-in')
+  writeFileSync(command, `#!/bin/sh
+case "$1 $2" in
+  '--version '*) echo 1.4.328 ;;
+  'status '*) echo '{"ok":true,"result":{"app":{"running":true},"target":{"kind":"local"}}}' ;;
+  'repo list') echo '{"ok":true,"result":{"repos":[]}}' ;;
+  'bot list') echo '{"ok":true,"result":{"bots":[{"id":"fern-id","name":"Fern","agent":"claude","paused":false}]}}' ;;
+  *) exit 1 ;;
+esac
+`)
+  chmodSync(command, 0o755)
+  for (const [name, setting] of Object.entries({ HOME: home, XDG_DATA_HOME: join(home, 'share') })) {
+    const before = process.env[name]
+    process.env[name] = setting
+    t.after(() => {
+      if (before === undefined) delete process.env[name]
+      else process.env[name] = before
+    })
+  }
+  assert.equal(homedir(), home)
+  const worker = await mountWorker({ default: activate }, { host: mockHost({ settings: { orcaCliPath: command } }) })
+  t.after(() => worker.deactivate())
+  const status = value(await worker.request('status.get'))
+  assert.deepEqual([status.repo, status.configIssues], [null, []])
+  assert.deepEqual(status.bots.map(bot => [bot.name, bot.state]), [['Fern', 'not_saved']])
+  const checks = value(await worker.request('doctor.run')).checks
+  assert.deepEqual(checks.map(check => [check.id, check.result]), [['settings', 'warning'], ['orca', 'ok'], ['git', 'ok']])
+  assert.equal(existsSync(join(home, '.orca')), false)
+})
+
+test('the source has no database access and only known imports, and the examples are made up', () => {
+  const read = (folder: string) => readdirSync(join(REPOSITORY, folder), { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name))
+    .map(path => [relative(REPOSITORY, path), readFileSync(path, 'utf8')])
+  const source = read('src')
+  assert.ok(source.length > 40)
+  for (const [path, text] of source) {
+    assert.doesNotMatch(text, /\bDatabaseSync\b|\bnew\s+Database\b|(?:node|bun):sqlite/i, path)
+    for (const [, name] of text.matchAll(/(?<![.\w])(?:(?:from|import)\s+|(?:import|require)\s*\(\s*)['"]([^'"]+)['"]/g)) {
+      assert.match(name, /^(?:\.{1,2}\/|node:(?!sqlite)|orca(?:\/worker|\/testing)?$)/, path)
+    }
+  }
+  const examples = read(join('test', 'fixtures'))
+  assert.ok(examples.length > 5)
+  for (const [path, text] of examples) {
+    assert.doesNotMatch(path + '\n' + text, /piper|grisson|\/home\/|\/Users\/|[A-Z]:\\/i, path)
+    for (const [, host] of text.matchAll(/(?:https?:\/\/|@)([\w-]+(?:\.[\w-]+)+)/g)) {
+      assert.match(host, /(?:^|\.)example\.com$/, path)
+    }
+  }
+})

@@ -1,0 +1,1580 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  SCHEMA_VERSION,
+  canonicalJson,
+  digestOf,
+  parseWorkspacePublication,
+  planDigest,
+  publicationBranch
+} from './model.ts'
+import type {
+  BotBlueprint,
+  BotManifest,
+  LocalState,
+  MenagerieSettings,
+  PrivateConfig,
+  ProjectSpec
+} from './model.ts'
+import type { ConfigRepoStatus, LocalBotFiles, OrcaBot, OrcaRepo } from './ports.ts'
+import { botFilesDigest, createPlan } from './plan.ts'
+import type { PlanInput } from './plan.ts'
+
+const COMMIT_A = 'a'.repeat(40)
+const COMMIT_B = 'b'.repeat(40)
+const COMMIT_WS = 'c'.repeat(40)
+
+function fernManifest(overrides: Partial<BotManifest> = {}): BotManifest {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    slug: 'fern',
+    name: 'Fern',
+    purpose: 'Waters the imaginary plants.',
+    agent: 'claude',
+    model: 'example-model-1',
+    effort: 'high',
+    codeWork: 'workers',
+    questions: 'needs-you',
+    tools: [
+      { kind: 'url', name: 'almanac', url: 'https://mcp.example.com/almanac' },
+      { kind: 'command', name: 'watering-can', command: 'npx -y @example/watering-can' }
+    ],
+    ...overrides
+  }
+}
+
+function ottoManifest(overrides: Partial<BotManifest> = {}): BotManifest {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    slug: 'otto',
+    name: 'Otto',
+    purpose: 'Reviews changes to the fictional teapot.',
+    agent: 'codex',
+    model: null,
+    effort: null,
+    codeWork: null,
+    questions: null,
+    tools: [],
+    ...overrides
+  }
+}
+
+function fernBlueprint(soul = 'Waters the imaginary plants.\n'): BotBlueprint {
+  return {
+    manifest: fernManifest(),
+    soul,
+    skills: [
+      {
+        path: 'skills/watering/SKILL.md',
+        encoding: 'utf8',
+        content: 'Water the driest plant first.\n',
+        executable: false
+      }
+    ]
+  }
+}
+
+function ottoBlueprint(soul = 'Reviews changes to the fictional teapot.\n'): BotBlueprint {
+  return {
+    manifest: ottoManifest(),
+    soul,
+    skills: [
+      {
+        path: 'skills/review/SKILL.md',
+        encoding: 'utf8',
+        content: 'Check that the lid still fits.\n',
+        executable: false
+      }
+    ]
+  }
+}
+
+function teapotProject(overrides: Partial<ProjectSpec> = {}): ProjectSpec {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    slug: 'teapot',
+    name: 'Teapot',
+    repoUrl: 'https://github.com/acme/teapot.git',
+    baseRef: 'main',
+    directory: 'teapot',
+    ...overrides
+  }
+}
+
+function samplePrivateConfig(overrides: Partial<PrivateConfig> = {}): PrivateConfig {
+  return {
+    manifest: { schemaVersion: SCHEMA_VERSION, kind: 'menagerie' },
+    projects: [teapotProject()],
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: fernBlueprint(),
+        memory: {
+          index: '- [Cactus](memory/cactus.md): needs little water\n',
+          files: [
+            {
+              path: 'memory/cactus.md',
+              encoding: 'utf8',
+              content: 'The imaginary cactus is watered once a month.\n',
+              executable: false
+            }
+          ]
+        }
+      },
+      {
+        binding: {
+          schemaVersion: SCHEMA_VERSION,
+          slug: 'otto',
+          source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/otto' }
+        },
+        blueprint: null,
+        memory: { index: null, files: [] }
+      }
+    ],
+    ...overrides
+  }
+}
+
+function baseInput(overrides: Partial<PlanInput> = {}): PlanInput {
+  const settings: MenagerieSettings = {
+    privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
+    projectsRoot: '/home/alice/src',
+    orcaCliPath: null
+  }
+  const repoStatus: ConfigRepoStatus = {
+    path: '/home/alice/.menagerie/config',
+    headCommit: COMMIT_A,
+    ahead: 0,
+    behind: 0,
+    dirty: false
+  }
+  return {
+    request: { kind: 'connect' },
+    settings,
+    platform: 'linux',
+    homeDir: '/home/alice',
+    repoStatus,
+    remoteConfig: samplePrivateConfig(),
+    localState: null,
+    orcaRepos: [],
+    orcaBots: [],
+    localBotFiles: {},
+    localBotTools: {},
+    existingFolders: {},
+    workspaceSources: {},
+    baseBotFiles: {},
+    ...overrides
+  }
+}
+
+test('connect plan creates connect-repo action when disconnected and is idempotent once connected', async () => {
+  const fresh = await createPlan(baseInput({ request: { kind: 'connect' }, repoStatus: null }))
+  assert.equal(fresh.plan.conflicts.length, 0)
+  assert.equal(fresh.plan.actions.length, 1)
+  assert.equal(fresh.plan.actions[0]!.kind, 'connect-repo')
+  assert.equal(fresh.digest, await planDigest(fresh.plan))
+  assert.deepEqual(JSON.parse(canonicalJson(fresh.plan)), fresh.plan)
+
+  // Already connected -> zero mutating actions
+  const connected = await createPlan(baseInput({ request: { kind: 'connect' } }))
+  assert.equal(connected.plan.conflicts.length, 0)
+  assert.equal(connected.plan.actions.length, 0)
+})
+
+test('restore refuses mismatched-remote existing folder, adopts remote-verified folder, and clones missing folder', async () => {
+  const moonGarden: ProjectSpec = {
+    schemaVersion: SCHEMA_VERSION,
+    slug: 'moon-garden',
+    name: 'Moon Garden',
+    repoUrl: 'git@github.com:acme/moon-garden.git',
+    baseRef: null,
+    directory: 'games/moon-garden'
+  }
+  const remoteConfig = samplePrivateConfig({
+    projects: [teapotProject(), moonGarden]
+  })
+
+  // 1) Mismatched remote in existing folder -> conflict, NO clone or register!
+  const mismatched = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [] },
+      remoteConfig,
+      existingFolders: {
+        '/home/alice/src/teapot': {
+          exists: true,
+          isEmpty: false,
+          isGitRepo: true,
+          remoteUrl: 'https://github.com/other-org/wrong-repo.git'
+        }
+      }
+    })
+  )
+  assert.equal(mismatched.plan.actions.length, 0)
+  assert.equal(mismatched.plan.conflicts.length, 1)
+  assert.match(mismatched.plan.conflicts[0]!.message, /different Git remote/)
+
+  // 2) Existing folder with SSH remote equivalent to HTTPS config -> remote-verified, only registers!
+  //    AND missing folder for moon-garden -> clones + registers!
+  const mixed = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: ['moon-garden', 'teapot'], botSlugs: [] },
+      remoteConfig,
+      platform: 'win32',
+      settings: {
+        privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
+        projectsRoot: 'C:\\dev',
+        orcaCliPath: null
+      },
+      existingFolders: {
+        'C:\\dev\\teapot': {
+          exists: true,
+          isEmpty: false,
+          isGitRepo: true,
+          remoteUrl: 'git@github.com:ACME/Teapot.git'
+        },
+        'C:\\dev\\games\\moon-garden': {
+          exists: false,
+          isEmpty: true,
+          isGitRepo: false,
+          remoteUrl: null
+        }
+      }
+    })
+  )
+  assert.equal(mixed.plan.conflicts.length, 0)
+  assert.deepEqual(
+    mixed.plan.actions.map((a) => [a.kind, a.projectSlug, a.paths]),
+    [
+      ['clone-project', 'moon-garden', ['C:\\dev\\games\\moon-garden']],
+      ['register-project', 'moon-garden', ['C:\\dev\\games\\moon-garden']],
+      ['register-project', 'teapot', ['C:\\dev\\teapot']]
+    ]
+  )
+})
+
+test('restore emits needsUser offer-bot checklist for missing bots and never treats OrcaBot.choices === null as defaults', async () => {
+  // Missing bot -> offer-bot with needsUser: true
+  const missing = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      orcaBots: []
+    })
+  )
+  assert.equal(missing.plan.conflicts.length, 0)
+  assert.equal(missing.plan.actions.length, 1)
+  assert.equal(missing.plan.actions[0]!.kind, 'offer-bot')
+  assert.equal(missing.plan.actions[0]!.needsUser, true)
+  assert.equal(missing.effects.botOffers.length, 1)
+  assert.equal(missing.effects.botOffers[0]!.name, 'Fern')
+
+  // Existing bot with choices === null and manifest having explicit 'self' / 'chat':
+  // Must NOT skip them assuming choices === null means defaults!
+  const selfChatConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint(),
+          manifest: fernManifest({
+            model: null,
+            effort: null,
+            codeWork: 'self',
+            questions: 'chat',
+            tools: []
+          })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const orcaBotNullChoices: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const withExplicitChoices = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig: selfChatConfig,
+      orcaBots: [orcaBotNullChoices],
+      localBotFiles: {
+        'bot-1': {
+          soul: fernBlueprint().soul,
+          skills: fernBlueprint().skills,
+          memory: { index: null, files: [] }
+        }
+      }
+    })
+  )
+  assert.equal(withExplicitChoices.plan.actions.length, 1)
+  assert.equal(withExplicitChoices.plan.actions[0]!.kind, 'configure-bot')
+  assert.equal(withExplicitChoices.plan.actions[0]!.needsUser, true)
+  assert.equal(withExplicitChoices.plan.actions[0]!.summary,
+    'In Bot Settings for "Fern", turn off "Use worker agents" and turn off "Track tasks and questions".')
+  assert.deepEqual(withExplicitChoices.effects.botUpdates, [])
+
+  // Existing bot with choices === null and manifest having null codeWork/questions:
+  // Must NOT emit 'default' resets or spurious configure-bot!
+  const nullChoicesConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint(),
+          manifest: fernManifest({
+            model: null,
+            effort: null,
+            codeWork: null,
+            questions: null,
+            tools: []
+          })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const noSpuriousReset = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig: nullChoicesConfig,
+      orcaBots: [orcaBotNullChoices],
+      localBotFiles: {
+        'bot-1': {
+          soul: fernBlueprint().soul,
+          skills: fernBlueprint().skills,
+          memory: { index: null, files: [] }
+        }
+      }
+    })
+  )
+  assert.equal(noSpuriousReset.plan.actions.length, 0)
+  assert.equal(noSpuriousReset.effects.botUpdates.length, 0)
+})
+
+test('restore merges MEMORY.md with forgetFacts, preserves local facts when base is null, and reports SOUL.md conflict', async () => {
+  const orcaBot: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: { codeWork: 'workers', questions: 'needs-you' }
+  }
+  const baseFiles: LocalBotFiles = {
+    soul: 'Waters the imaginary plants.\n',
+    skills: fernBlueprint().skills,
+    memory: {
+      index: '- [Cactus](memory/cactus.md): needs little water\n- Obsolete fact\n',
+      files: samplePrivateConfig().bots[0]!.memory.files
+    }
+  }
+  const localFiles: LocalBotFiles = {
+    soul: 'Waters the imaginary plants.\n',
+    skills: fernBlueprint().skills,
+    memory: {
+      index:
+        '- [Cactus](memory/cactus.md): needs little water\n- Obsolete fact\n- Local-only note\n',
+      files: samplePrivateConfig().bots[0]!.memory.files
+    }
+  }
+
+  const matchedLocalState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [],
+    bots: [{ slug: 'fern', orcaBotId: 'bot-1', syncedDigest: null }]
+  }
+
+  // With base present and matching LocalState bot id: remote deleted `- Obsolete fact` -> forgetFacts contains it, local note survives!
+  const withBase = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      localState: matchedLocalState,
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-1': localFiles },
+      localBotTools: { 'bot-1': ['almanac', 'watering-can'] },
+      baseBotFiles: { fern: baseFiles }
+    })
+  )
+  assert.equal(withBase.plan.conflicts.length, 0)
+  const writeAction = withBase.plan.actions.find((a) => a.kind === 'write-bot-files')
+  assert.ok(writeAction)
+  assert.deepEqual(writeAction.paths, ['MEMORY.md'])
+  assert.deepEqual(withBase.effects.botUpdates[0]!.forgetFacts, ['- Obsolete fact'])
+  assert.equal(
+    withBase.effects.botUpdates[0]!.filesToWrite?.memory?.index,
+    '- [Cactus](memory/cactus.md): needs little water\n- Local-only note\n'
+  )
+
+  // With base === null (first sync / reinstall): NEVER infer deletion of `- Obsolete fact`!
+  const withoutBase = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      localState: matchedLocalState,
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-1': localFiles },
+      localBotTools: { 'bot-1': ['almanac', 'watering-can'] },
+      baseBotFiles: { fern: null }
+    })
+  )
+  assert.equal(withoutBase.plan.conflicts.length, 0)
+  assert.deepEqual(withoutBase.effects.botUpdates[0]?.forgetFacts ?? [], [])
+  assert.equal(
+    withoutBase.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
+
+  // Divergent SOUL.md edits on both sides -> explicit conflict blocks write-bot-files!
+  const soulConflict = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      localState: matchedLocalState,
+      remoteConfig: samplePrivateConfig({
+        bots: [
+          {
+            ...samplePrivateConfig().bots[0]!,
+            blueprint: fernBlueprint('Remote edited SOUL.\n')
+          }
+        ]
+      }),
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-1': { ...localFiles, soul: 'Local edited SOUL.\n' } },
+      localBotTools: { 'bot-1': ['almanac', 'watering-can'] },
+      baseBotFiles: { fern: baseFiles }
+    })
+  )
+  assert.equal(soulConflict.plan.conflicts.length, 1)
+  assert.equal(soulConflict.plan.conflicts[0]!.path, 'bots/fern/SOUL.md')
+  assert.equal(
+    soulConflict.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
+})
+
+test('restore is strictly idempotent when local state already matches desired remote state', async () => {
+  const localFiles: LocalBotFiles = {
+    soul: fernBlueprint().soul,
+    skills: fernBlueprint().skills,
+    memory: samplePrivateConfig().bots[0]!.memory
+  }
+  const syncedDigest = await botFilesDigest(localFiles)
+  const localState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [{ slug: 'teapot', orcaRepoId: 'repo-1', path: '/home/alice/src/teapot' }],
+    bots: [{ slug: 'fern', orcaBotId: 'bot-1', syncedDigest }]
+  }
+  const orcaRepo: OrcaRepo = {
+    id: 'repo-1',
+    name: 'Teapot',
+    path: '/home/alice/src/teapot',
+    kind: 'git',
+    remoteUrl: 'git@github.com:acme/teapot.git'
+  }
+  const orcaBot: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+
+  const secondPlan = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: ['fern'] },
+      localState,
+      orcaRepos: [orcaRepo],
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-1': localFiles },
+      localBotTools: { 'bot-1': ['almanac', 'watering-can'] },
+      existingFolders: {
+        '/home/alice/src/teapot': {
+          exists: true,
+          isEmpty: false,
+          isGitRepo: true,
+          remoteUrl: 'git@github.com:acme/teapot.git'
+        }
+      },
+      baseBotFiles: { fern: localFiles },
+      baseBotManifests: { fern: fernManifest() }
+    })
+  )
+  assert.equal(secondPlan.plan.conflicts.length, 0)
+  assert.equal(secondPlan.plan.actions.length, 0)
+  assert.equal(secondPlan.effects.projectClones.length, 0)
+  assert.equal(secondPlan.effects.projectRegistrations.length, 0)
+  assert.equal(secondPlan.effects.botUpdates.length, 0)
+  assert.equal(secondPlan.digest, await planDigest(secondPlan.plan))
+})
+
+test('save plans workspace blueprint PR bound to workspaceBaseRevision and menagerie/<slug>-<short-id> branch, and is idempotent', async () => {
+  const ottoBot: OrcaBot = {
+    id: 'bot-otto',
+    name: 'Otto',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+  const updatedOttoFiles: LocalBotFiles = {
+    soul: 'Reviews changes to the fictional teapot carefully.\n',
+    skills: ottoBlueprint().skills,
+    memory: { index: '- Remember to inspect the spout\n', files: [] }
+  }
+  const saveInput = baseInput({
+    request: {
+      kind: 'save',
+      projects: [],
+      bots: [
+        {
+          orcaBotId: 'bot-otto',
+          slug: 'otto',
+          source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/otto' },
+          manifest: null
+        }
+      ]
+    },
+    localState: {
+      schemaVersion: SCHEMA_VERSION,
+      lastSyncedCommit: COMMIT_A,
+      lastSyncedAt: 1000,
+      projects: [],
+      bots: [{ slug: 'otto', orcaBotId: 'bot-otto', syncedDigest: null }]
+    },
+    orcaBots: [ottoBot],
+    localBotFiles: { 'bot-otto': updatedOttoFiles },
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: ottoBlueprint(),
+        shortId: null
+      }
+    },
+    baseBotFiles: {
+      otto: {
+        soul: ottoBlueprint().soul,
+        skills: ottoBlueprint().skills,
+        memory: { index: null, files: [] }
+      }
+    }
+  })
+
+  const first = await createPlan(saveInput)
+  const repeat = await createPlan(saveInput)
+  assert.equal(first.plan.conflicts.length, 0)
+  assert.equal(first.digest, repeat.digest, 'plan digest must be deterministic')
+  assert.equal(first.digest, await planDigest(first.plan))
+  assert.deepEqual(JSON.parse(canonicalJson(first.plan)), first.plan)
+
+  // Must bind workspace publication to workspaceBaseRevision + menagerie/otto-<short-id>.
+  assert.equal(first.plan.workspacePublications.length, 1)
+  const pub = first.plan.workspacePublications[0]!
+  assert.ok(parseWorkspacePublication(pub).ok)
+  assert.equal(pub.workspaceBaseRevision, COMMIT_WS)
+  assert.equal(pub.baseRef, 'main')
+  assert.equal(pub.path, '.menagerie/bots/otto')
+  assert.match(pub.branch, /^menagerie\/otto-[a-z0-9]{6,12}$/)
+
+  // Workspace blueprint never leaks memory, while private repo gets MEMORY.md and blueprint: null!
+  const published = first.effects.workspaceBlueprints[0]!
+  assert.equal(published.pullRequestUrl, `https://github.com/acme/teapot/pull/new/${pub.branch}`)
+  assert.equal(published.blueprint.soul, updatedOttoFiles.soul)
+  const nextOttoPrivate = first.effects.nextPrivateConfig!.bots.find(
+    (b) => b.binding.slug === 'otto'
+  )!
+  assert.equal(nextOttoPrivate.blueprint, null)
+  assert.equal(nextOttoPrivate.memory.index, '- Remember to inspect the spout\n')
+
+  // Changing workspaceBaseRevision MUST change the plan digest!
+  const movedRev = await createPlan({
+    ...saveInput,
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_B,
+        blueprint: ottoBlueprint(),
+        shortId: null
+      }
+    }
+  })
+  assert.notEqual(movedRev.digest, first.digest)
+
+  // Explicit shortId works too.
+  const explicitShort = await createPlan({
+    ...saveInput,
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: ottoBlueprint(),
+        shortId: 'abc123'
+      }
+    }
+  })
+  assert.equal(explicitShort.plan.workspacePublications[0]!.branch, publicationBranch('otto', 'abc123'))
+
+  // Idempotent save: once remote config and workspace blueprint match local -> zero actions!
+  const idempotent = await createPlan({
+    ...saveInput,
+    remoteConfig: first.effects.nextPrivateConfig!,
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: published.blueprint,
+        shortId: null
+      }
+    },
+    baseBotFiles: { otto: updatedOttoFiles }
+  })
+  assert.equal(idempotent.plan.conflicts.length, 0)
+  assert.equal(idempotent.plan.actions.length, 0)
+  assert.equal(idempotent.plan.workspacePublications.length, 0)
+})
+
+test('save captures projects and private bots, preserves canonical URLs across SSH/HTTPS, and supports custom digestFn', async () => {
+  const newRepo: OrcaRepo = {
+    id: 'repo-mg',
+    name: 'Moon Garden',
+    path: '/home/alice/src/games/moon-garden',
+    kind: 'git',
+    remoteUrl: 'https://github.com/acme/moon-garden.git'
+  }
+  const existingTeapotSsh: OrcaRepo = {
+    id: 'repo-tp',
+    name: 'Teapot',
+    path: '/home/alice/src/teapot',
+    kind: 'git',
+    remoteUrl: 'git@github.com:ACME/Teapot.git'
+  }
+  const fernBot: OrcaBot = {
+    id: 'bot-fern',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const updatedFernFiles: LocalBotFiles = {
+    soul: 'Waters all imaginary plants.\n',
+    skills: fernBlueprint().skills,
+    memory: {
+      index: '- [Cactus](memory/cactus.md): needs little water\n- New local fact\n',
+      files: samplePrivateConfig().bots[0]!.memory.files
+    }
+  }
+
+  const saved = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [
+          { orcaRepoId: 'repo-mg', slug: 'moon-garden' },
+          { orcaRepoId: 'repo-tp', slug: 'teapot' }
+        ],
+        bots: [
+          {
+            orcaBotId: 'bot-fern',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: null
+          }
+        ]
+      },
+      orcaRepos: [newRepo, existingTeapotSsh],
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern', syncedDigest: null }]
+      },
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-fern': updatedFernFiles },
+      baseBotFiles: {
+        fern: {
+          soul: fernBlueprint().soul,
+          skills: fernBlueprint().skills,
+          memory: samplePrivateConfig().bots[0]!.memory
+        }
+      }
+    })
+  )
+
+  assert.equal(saved.plan.conflicts.length, 0)
+  assert.deepEqual(
+    saved.plan.actions.map((a) => a.kind),
+    ['write-config', 'commit-and-push']
+  )
+  // Teapot preserved its existing HTTPS URL despite local SSH clone -> no spurious teapot.json churn!
+  assert.ok(!saved.effects.privateConfigChangedPaths.includes('projects/teapot.json'))
+  assert.ok(saved.effects.privateConfigChangedPaths.includes('projects/moon-garden.json'))
+  assert.ok(saved.effects.privateConfigChangedPaths.includes('bots/fern/blueprint/SOUL.md'))
+  assert.ok(saved.effects.privateConfigChangedPaths.includes('bots/fern/MEMORY.md'))
+
+  const capturedMg = saved.effects.nextPrivateConfig!.projects.find((p) => p.slug === 'moon-garden')!
+  assert.equal(capturedMg.directory, 'games/moon-garden')
+
+  // Injected digestFn is used consistently for localDigest and plan digest.
+  let digestCalls = 0
+  const custom = await createPlan(
+    baseInput({
+      request: { kind: 'connect' },
+      digestFn: async () => {
+        digestCalls += 1
+        return `sha256:${'f'.repeat(64)}`
+      }
+    })
+  )
+  assert.equal(digestCalls, 2)
+  assert.equal(custom.plan.localDigest, `sha256:${'f'.repeat(64)}`)
+  assert.equal(custom.digest, `sha256:${'f'.repeat(64)}`)
+})
+
+test('restore adds missing bot tools, switches agent with model/effort, and detects non-null choices drift', async () => {
+  const orcaBot: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'codex',
+    paused: false,
+    choices: { codeWork: 'self', questions: 'needs-you' }
+  }
+  const localFiles: LocalBotFiles = {
+    soul: fernBlueprint().soul,
+    skills: fernBlueprint().skills,
+    memory: samplePrivateConfig().bots[0]!.memory
+  }
+
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-1': localFiles },
+      localBotTools: { 'bot-1': ['ALMANAC'] },
+      baseBotFiles: { fern: localFiles }
+    })
+  )
+
+  assert.equal(res.plan.conflicts.length, 0)
+  assert.deepEqual(
+    res.plan.actions.map((a) => [a.kind, a.id]),
+    [
+      ['configure-bot', 'configure-bot:fern'],
+      ['configure-bot', 'work-choices:fern'],
+      ['add-bot-tool', 'add-bot-tool:fern:watering-can']
+    ]
+  )
+  const update = res.effects.botUpdates[0]!
+  assert.deepEqual(update.launch, {
+    agent: 'claude',
+    model: 'example-model-1',
+    effort: 'high'
+  })
+  assert.equal(res.plan.actions[0]!.needsUser, false)
+  assert.equal(res.plan.actions[1]!.needsUser, true)
+  assert.equal(res.plan.actions[1]!.summary, 'In Bot Settings for "Fern", turn on "Use worker agents".')
+  assert.deepEqual(update.toolsToAdd, [
+    { name: 'watering-can', target: 'npx -y @example/watering-can' }
+  ])
+})
+
+// --- Regression tests for B1-B10, N1, and N2 ---
+
+test('B1: save with missing destination blueprint, changed source, or new private bot never infers deletions', async () => {
+  const fernBot: OrcaBot = {
+    id: 'bot-fern',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const localFiles: LocalBotFiles = {
+    soul: 'Waters the imaginary plants.\n',
+    skills: fernBlueprint().skills,
+    memory: {
+      index: '- [Cactus](memory/cactus.md): needs little water\n',
+      files: samplePrivateConfig().bots[0]!.memory.files
+    }
+  }
+  const matchingState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [],
+    bots: [{ slug: 'fern', orcaBotId: 'bot-fern', syncedDigest: null }]
+  }
+
+  // Case 1: Switching fern from `private` to `workspace` where workspace destination blueprint is null.
+  // Stale baseBotFiles MUST NOT cause SOUL.md or skills/** to be deleted!
+  const movedToWorkspace = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern',
+            slug: 'fern',
+            source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' },
+            manifest: fernManifest()
+          }
+        ]
+      },
+      localState: matchingState,
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-fern': localFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: null,
+          shortId: 'abc123'
+        }
+      },
+      baseBotFiles: { fern: localFiles }
+    })
+  )
+  assert.equal(movedToWorkspace.plan.conflicts.length, 0)
+  assert.equal(movedToWorkspace.effects.workspaceBlueprints.length, 1)
+  assert.equal(movedToWorkspace.effects.workspaceBlueprints[0]!.blueprint.soul, localFiles.soul)
+  assert.deepEqual(
+    movedToWorkspace.effects.workspaceBlueprints[0]!.blueprint.skills,
+    localFiles.skills
+  )
+
+  // Case 2: Saving a bot that does not exist yet in the private repo (`existingBot === null`)
+  // even when stale `baseBotFiles` is present -> memory must survive (no inferred deletions)!
+  const newPrivateBot = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: fernManifest()
+          }
+        ]
+      },
+      remoteConfig: samplePrivateConfig({ bots: [] }),
+      localState: matchingState,
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-fern': localFiles },
+      baseBotFiles: { fern: localFiles }
+    })
+  )
+  assert.equal(newPrivateBot.plan.conflicts.length, 0)
+  const savedFern = newPrivateBot.effects.nextPrivateConfig!.bots.find(
+    (b) => b.binding.slug === 'fern'
+  )!
+  assert.equal(savedFern.memory.index, localFiles.memory.index)
+  assert.deepEqual(savedFern.memory.files, localFiles.memory.files)
+  assert.deepEqual(savedFern.blueprint!.skills, localFiles.skills)
+})
+
+test('B2: stale base is ignored when Orca bot was deleted and recreated with a new id', async () => {
+  const oldState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [],
+    bots: [{ slug: 'fern', orcaBotId: 'bot-old', syncedDigest: null }]
+  }
+  const recreatedBot: OrcaBot = {
+    id: 'bot-new',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: { codeWork: 'workers', questions: 'needs-you' }
+  }
+  const staleBase: LocalBotFiles = {
+    soul: fernBlueprint().soul,
+    skills: fernBlueprint().skills,
+    memory: {
+      index: '- [Cactus](memory/cactus.md): needs little water\n- Obsolete fact\n',
+      files: samplePrivateConfig().bots[0]!.memory.files
+    }
+  }
+  const recreatedLocalFiles: LocalBotFiles = {
+    soul: '',
+    skills: [],
+    memory: { index: '- Obsolete fact\n', files: [] }
+  }
+
+  // On restore: recreated bot id !== 'bot-old' -> base is treated as null -> no forgetFacts inferred!
+  const restoreRes = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      localState: oldState,
+      orcaBots: [recreatedBot],
+      localBotFiles: { 'bot-new': recreatedLocalFiles },
+      localBotTools: { 'bot-new': ['almanac', 'watering-can'] },
+      baseBotFiles: { fern: staleBase }
+    })
+  )
+  assert.equal(restoreRes.plan.conflicts.length, 0)
+  assert.deepEqual(restoreRes.effects.botUpdates[0]!.forgetFacts, [])
+  assert.equal(
+    restoreRes.effects.botUpdates[0]!.filesToWrite?.memory?.index,
+    '- [Cactus](memory/cactus.md): needs little water\n- Obsolete fact\n'
+  )
+
+  // On save: recreated bot missing cactus memory must NOT delete remote cactus memory!
+  const saveRes = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-new',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: null
+          }
+        ]
+      },
+      localState: oldState,
+      orcaBots: [recreatedBot],
+      localBotFiles: {
+        'bot-new': {
+          soul: fernBlueprint().soul,
+          skills: [],
+          memory: { index: '- Brand new local fact\n', files: [] }
+        }
+      },
+      baseBotFiles: { fern: staleBase }
+    })
+  )
+  assert.equal(saveRes.plan.conflicts.length, 0)
+  const savedFern = saveRes.effects.nextPrivateConfig!.bots.find((b) => b.binding.slug === 'fern')!
+  assert.equal(
+    savedFern.memory.index,
+    '- [Cactus](memory/cactus.md): needs little water\n- Brand new local fact\n'
+  )
+  assert.equal(savedFern.memory.files.length, 1)
+  assert.equal(savedFern.blueprint!.skills.length, 1)
+})
+
+test('B3: fresh-machine restore fast-forwards initial/placeholder SOUL.md cleanly while keeping real-edit conflicts', async () => {
+  const orcaBot: OrcaBot = {
+    id: 'bot-fresh',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: { codeWork: 'workers', questions: 'needs-you' }
+  }
+  const remoteSoul = 'Waters the imaginary plants.\n\nFern is a fictional example bot.\n'
+  const remoteConfig = samplePrivateConfig({
+    bots: [
+      {
+        ...samplePrivateConfig().bots[0]!,
+        blueprint: fernBlueprint(remoteSoul)
+      }
+    ]
+  })
+
+  for (const initialSoul of [
+    '',
+    '  \n',
+    '# Fern\n\nDescribe Fern here.\n',
+    'Waters the imaginary plants.\n'
+  ]) {
+    const res = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+        remoteConfig,
+        orcaBots: [orcaBot],
+        localBotFiles: {
+          'bot-fresh': {
+            soul: initialSoul,
+            skills: [],
+            memory: { index: null, files: [] }
+          }
+        },
+        localBotTools: { 'bot-fresh': ['almanac', 'watering-can'] },
+        baseBotFiles: {}
+      })
+    )
+    assert.equal(res.plan.conflicts.length, 0, `expected clean restore for ${JSON.stringify(initialSoul)}`)
+    assert.equal(res.effects.botUpdates[0]!.filesToWrite?.soul, remoteSoul)
+  }
+
+  // Real user edits in local SOUL.md on first sync (base === null) MUST still conflict!
+  const edited = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig,
+      orcaBots: [orcaBot],
+      localBotFiles: {
+        'bot-fresh': {
+          soul: '# Fern\n\nNever water after midnight.\n',
+          skills: [],
+          memory: { index: null, files: [] }
+        }
+      },
+      localBotTools: { 'bot-fresh': ['almanac', 'watering-can'] },
+      baseBotFiles: {}
+    })
+  )
+  assert.equal(edited.plan.conflicts.length, 1)
+  assert.equal(edited.plan.conflicts[0]!.path, 'bots/fern/SOUL.md')
+  assert.match(edited.plan.conflicts[0]!.message, /both_added/)
+})
+
+test('B4: expectedLocalDigest hashes raw BotFileStore.read output preserving CRLF and unsorted file order', async () => {
+  const orcaBot: OrcaBot = {
+    id: 'bot-win',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: { codeWork: 'workers', questions: 'needs-you' }
+  }
+  const rawLocalFiles: LocalBotFiles = {
+    soul: 'Waters the imaginary plants.\r\n',
+    skills: [
+      {
+        path: 'skills/z-extra/SKILL.md',
+        encoding: 'utf8',
+        content: 'Extra skill.\r\n',
+        executable: false
+      },
+      {
+        path: 'skills/watering/SKILL.md',
+        encoding: 'utf8',
+        content: 'Water the driest plant first.\r\n',
+        executable: false
+      }
+    ],
+    memory: {
+      index: '- [Cactus](memory/cactus.md): needs little water\r\n',
+      files: [
+        {
+          path: 'memory/z-note.md',
+          encoding: 'utf8',
+          content: 'Note.\r\n',
+          executable: false
+        },
+        {
+          path: 'memory/cactus.md',
+          encoding: 'utf8',
+          content: 'The imaginary cactus is watered once a month.\r\n',
+          executable: false
+        }
+      ]
+    }
+  }
+  const remoteConfig = samplePrivateConfig({
+    bots: [
+      {
+        ...samplePrivateConfig().bots[0]!,
+        blueprint: fernBlueprint('Updated remote soul.\n')
+      }
+    ]
+  })
+  const matchingState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [],
+    bots: [{ slug: 'fern', orcaBotId: 'bot-win', syncedDigest: null }]
+  }
+
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig,
+      localState: matchingState,
+      orcaBots: [orcaBot],
+      localBotFiles: { 'bot-win': rawLocalFiles },
+      localBotTools: { 'bot-win': ['almanac', 'watering-can'] },
+      baseBotFiles: { fern: rawLocalFiles }
+    })
+  )
+  assert.equal(res.plan.conflicts.length, 0)
+  const expectedRaw = await digestOf(rawLocalFiles)
+  const normalized = await botFilesDigest(rawLocalFiles)
+  assert.notEqual(expectedRaw, normalized)
+  assert.equal(res.effects.botUpdates[0]!.expectedLocalDigest, expectedRaw)
+})
+
+test('B5: save fails closed when remoteConfig is null while private repo already has headCommit', async () => {
+  const fernBot: OrcaBot = {
+    id: 'bot-fern',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const res = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: fernManifest()
+          }
+        ]
+      },
+      remoteConfig: null,
+      repoStatus: {
+        path: '/home/alice/.menagerie/config',
+        headCommit: COMMIT_A,
+        ahead: 0,
+        behind: 0,
+        dirty: false
+      },
+      orcaBots: [fernBot],
+      localBotFiles: {
+        'bot-fern': {
+          soul: fernBlueprint().soul,
+          skills: fernBlueprint().skills,
+          memory: { index: null, files: [] }
+        }
+      }
+    })
+  )
+  assert.equal(res.plan.actions.length, 0)
+  assert.equal(res.plan.workspacePublications.length, 0)
+  assert.equal(res.effects.nextPrivateConfig, null)
+  assert.ok(res.plan.conflicts.some((c) => c.path === 'repo' && /existing commits/.test(c.message)))
+})
+
+test('B6: restore does not skip configure-bot via lastSyncedCommit for workspace or private bots', async () => {
+  // Workspace bot updated its model/choices in the workspace repo while private repo lastSyncedCommit did not move!
+  const updatedOttoBp: BotBlueprint = {
+    ...ottoBlueprint(),
+    manifest: ottoManifest({
+      model: 'gpt-5-codex',
+      effort: 'high',
+      codeWork: 'workers',
+      questions: 'needs-you'
+    })
+  }
+  const ottoLocalFiles: LocalBotFiles = {
+    soul: updatedOttoBp.soul,
+    skills: updatedOttoBp.skills,
+    memory: { index: null, files: [] }
+  }
+  const syncedState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [],
+    bots: [
+      {
+        slug: 'otto',
+        orcaBotId: 'bot-otto',
+        syncedDigest: await botFilesDigest(ottoLocalFiles)
+      }
+    ]
+  }
+  const ottoBot: OrcaBot = {
+    id: 'bot-otto',
+    name: 'Otto',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['otto'] },
+      localState: syncedState,
+      orcaBots: [ottoBot],
+      localBotFiles: { 'bot-otto': ottoLocalFiles },
+      workspaceSources: {
+        otto: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: updatedOttoBp,
+          shortId: null
+        }
+      },
+      baseBotFiles: { otto: ottoLocalFiles }
+    })
+  )
+  assert.equal(res.plan.conflicts.length, 0)
+  assert.deepEqual(
+    res.plan.actions.map((a) => [a.id, a.needsUser]),
+    [['configure-bot:otto', false], ['work-choices:otto', true]]
+  )
+  assert.deepEqual(res.effects.botUpdates[0]!.launch, {
+    agent: null,
+    model: 'gpt-5-codex',
+    effort: 'high'
+  })
+  assert.equal(res.plan.actions[1]!.summary,
+    'In Bot Settings for "Otto", turn on "Use worker agents" and turn on "Track tasks and questions".')
+})
+
+test('B7: plan digest covers workspace blueprint/revision on restore and baseBotFiles on both save and restore', async () => {
+  const ottoBot: OrcaBot = {
+    id: 'bot-otto',
+    name: 'Otto',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+  const ottoFiles: LocalBotFiles = {
+    soul: ottoBlueprint().soul,
+    skills: ottoBlueprint().skills,
+    memory: { index: null, files: [] }
+  }
+  const restoreBase = baseInput({
+    request: { kind: 'restore', projectSlugs: [], botSlugs: ['otto'] },
+    orcaBots: [ottoBot],
+    localBotFiles: { 'bot-otto': ottoFiles },
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: {
+          ...ottoBlueprint(),
+          manifest: ottoManifest({
+            tools: [{ kind: 'command', name: 'lint', command: 'npx lint-v1' }]
+          })
+        },
+        shortId: null
+      }
+    },
+    baseBotFiles: { otto: ottoFiles }
+  })
+
+  const r1 = await createPlan(restoreBase)
+  // Changing a workspace tool command MUST change restore digest!
+  const rToolChanged = await createPlan({
+    ...restoreBase,
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: {
+          ...ottoBlueprint(),
+          manifest: ottoManifest({
+            tools: [{ kind: 'command', name: 'lint', command: 'npx lint-v2' }]
+          })
+        },
+        shortId: null
+      }
+    }
+  })
+  assert.notEqual(r1.digest, rToolChanged.digest)
+
+  // Changing workspaceBaseRevision MUST change restore digest!
+  const rRevChanged = await createPlan({
+    ...restoreBase,
+    workspaceSources: {
+      otto: {
+        ...restoreBase.workspaceSources.otto!,
+        workspaceBaseRevision: COMMIT_B
+      }
+    }
+  })
+  assert.notEqual(r1.digest, rRevChanged.digest)
+
+  // Changing baseBotFiles MUST change restore digest!
+  const rBaseChanged = await createPlan({
+    ...restoreBase,
+    baseBotFiles: { otto: { ...ottoFiles, memory: { index: '- Old base fact\n', files: [] } } }
+  })
+  assert.notEqual(r1.digest, rBaseChanged.digest)
+
+  // Changing baseBotFiles MUST also change save digest!
+  const saveBase = baseInput({
+    request: {
+      kind: 'save',
+      projects: [],
+      bots: [{ orcaBotId: 'bot-otto', slug: 'otto', source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/otto' }, manifest: null }]
+    },
+    orcaBots: [ottoBot],
+    localBotFiles: { 'bot-otto': ottoFiles },
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: ottoBlueprint(),
+        shortId: null
+      }
+    },
+    baseBotFiles: { otto: ottoFiles }
+  })
+  const s1 = await createPlan(saveBase)
+  const sBaseChanged = await createPlan({
+    ...saveBase,
+    baseBotFiles: { otto: { ...ottoFiles, memory: { index: '- Different base\n', files: [] } } }
+  })
+  assert.notEqual(s1.digest, sBaseChanged.digest)
+})
+
+test('B8: case-colliding local bot files produce a blocking conflict in save and restore', async () => {
+  const fernBot: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: { codeWork: 'workers', questions: 'needs-you' }
+  }
+  const collidingFiles: LocalBotFiles = {
+    soul: fernBlueprint().soul,
+    skills: fernBlueprint().skills,
+    memory: {
+      index: samplePrivateConfig().bots[0]!.memory.index,
+      files: [
+        { path: 'memory/Cactus.md', encoding: 'utf8', content: 'Upper\n', executable: false },
+        { path: 'memory/cactus.md', encoding: 'utf8', content: 'Lower\n', executable: false }
+      ]
+    }
+  }
+
+  const restoreRes = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-1': collidingFiles },
+      localBotTools: { 'bot-1': ['almanac', 'watering-can'] }
+    })
+  )
+  assert.ok(restoreRes.plan.conflicts.some((c) => /case_collision/.test(c.message)))
+  assert.equal(restoreRes.plan.actions.some((a) => a.kind === 'write-bot-files'), false)
+
+  const saveRes = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [{ orcaBotId: 'bot-1', slug: 'fern', source: { kind: 'private' }, manifest: null }]
+      },
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-1': collidingFiles }
+    })
+  )
+  assert.ok(saveRes.plan.conflicts.some((c) => /case_collision/.test(c.message)))
+  assert.equal(saveRes.plan.actions.length, 0)
+})
+
+test('B9: restore emits a conflict when existing local bot files are unreadable or missing', async () => {
+  const fernBot: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      orcaBots: [fernBot],
+      localBotFiles: { 'bot-1': null }
+    })
+  )
+  assert.equal(res.plan.actions.length, 0)
+  assert.equal(res.effects.botUpdates.length, 0)
+  assert.equal(res.plan.conflicts.length, 1)
+  assert.match(res.plan.conflicts[0]!.message, /could not be read/)
+})
+
+test('B10: save refuses to silently repoint an existing project slug to a different remote', async () => {
+  const differentRepo: OrcaRepo = {
+    id: 'repo-other',
+    name: 'Teapot',
+    path: '/home/alice/src/teapot',
+    kind: 'git',
+    remoteUrl: 'https://github.com/other-org/completely-different.git'
+  }
+  const res = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [{ orcaRepoId: 'repo-other', slug: 'teapot' }],
+        bots: []
+      },
+      orcaRepos: [differentRepo]
+    })
+  )
+  assert.equal(res.plan.actions.length, 0)
+  assert.equal(res.effects.nextPrivateConfig, null)
+  assert.equal(res.plan.conflicts.length, 1)
+  assert.match(res.plan.conflicts[0]!.message, /different Git remote/)
+})
+
+test('N1: restore emits a conflict instead of cloning when target folder was not inspected', async () => {
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [] },
+      existingFolders: {}
+    })
+  )
+  assert.equal(res.plan.actions.length, 0)
+  assert.equal(res.effects.projectClones.length, 0)
+  assert.equal(res.plan.conflicts.length, 1)
+  assert.match(res.plan.conflicts[0]!.message, /not inspected/)
+})
+
+test('N2: restore emits a conflict when Orca registered repo moved away from LocalState targetPath', async () => {
+  const localState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_A,
+    lastSyncedAt: 1000,
+    projects: [{ slug: 'teapot', orcaRepoId: 'repo-1', path: '/home/alice/old/teapot' }],
+    bots: []
+  }
+  const movedRepo: OrcaRepo = {
+    id: 'repo-1',
+    name: 'Teapot',
+    path: '/home/alice/moved/teapot',
+    kind: 'git',
+    remoteUrl: 'https://github.com/acme/teapot.git'
+  }
+
+  const res = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [] },
+      localState,
+      orcaRepos: [movedRepo],
+      existingFolders: {
+        '/home/alice/old/teapot': {
+          exists: false,
+          isEmpty: true,
+          isGitRepo: false,
+          remoteUrl: null
+        }
+      }
+    })
+  )
+  assert.equal(res.plan.actions.length, 0)
+  assert.equal(res.effects.projectClones.length, 0)
+  assert.equal(res.plan.conflicts.length, 1)
+  assert.match(res.plan.conflicts[0]!.message, /differs from target folder/)
+})
+
+test('R1: per-bot baseBotManifests enables strict zero-action idempotency without skipping unsynced bots or recreated bots', async () => {
+  const fernFiles: LocalBotFiles = {
+    soul: fernBlueprint().soul,
+    skills: fernBlueprint().skills,
+    memory: samplePrivateConfig().bots[0]!.memory
+  }
+  const desiredOttoManifest = ottoManifest({
+    model: 'gpt-5-codex',
+    effort: 'high',
+    codeWork: 'workers',
+    questions: 'needs-you'
+  })
+  const olderOttoManifest = ottoManifest({
+    model: 'gpt-4-codex',
+    effort: 'high',
+    codeWork: 'workers',
+    questions: 'needs-you'
+  })
+  const ottoFiles: LocalBotFiles = {
+    soul: ottoBlueprint().soul,
+    skills: ottoBlueprint().skills,
+    memory: { index: null, files: [] }
+  }
+
+  // Bot A (fern) synced at COMMIT_B with current manifest, while Bot B (otto) still has an older
+  // last-applied manifest even though global lastSyncedCommit is COMMIT_B!
+  const syncedState: LocalState = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncedCommit: COMMIT_B,
+    lastSyncedAt: 2000,
+    projects: [],
+    bots: [
+      { slug: 'fern', orcaBotId: 'bot-fern', syncedDigest: await botFilesDigest(fernFiles) },
+      { slug: 'otto', orcaBotId: 'bot-otto', syncedDigest: await botFilesDigest(ottoFiles) }
+    ]
+  }
+  const fernBot: OrcaBot = {
+    id: 'bot-fern',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const ottoBot: OrcaBot = {
+    id: 'bot-otto',
+    name: 'Otto',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+
+  const sharedInput = baseInput({
+    request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern', 'otto'] },
+    repoStatus: {
+      path: '/home/alice/.menagerie/config',
+      headCommit: COMMIT_B,
+      ahead: 0,
+      behind: 0,
+      dirty: false
+    },
+    localState: syncedState,
+    orcaBots: [fernBot, ottoBot],
+    localBotFiles: { 'bot-fern': fernFiles, 'bot-otto': ottoFiles },
+    localBotTools: { 'bot-fern': ['almanac', 'watering-can'], 'bot-otto': [] },
+    workspaceSources: {
+      otto: {
+        baseRef: 'main',
+        workspaceBaseRevision: COMMIT_WS,
+        blueprint: { ...ottoBlueprint(), manifest: desiredOttoManifest },
+        shortId: null
+      }
+    },
+    baseBotFiles: { fern: fernFiles, otto: ottoFiles },
+    baseBotManifests: { fern: fernManifest(), otto: olderOttoManifest }
+  })
+
+  const res = await createPlan(sharedInput)
+  assert.equal(res.plan.conflicts.length, 0)
+  // Fern is strictly 0 actions; Otto still receives configure-bot for its updated model!
+  assert.deepEqual(
+    res.plan.actions.map((a) => [a.kind, a.botSlug]),
+    [['configure-bot', 'otto']]
+  )
+  assert.equal(res.effects.botUpdates.length, 1)
+  assert.equal(res.effects.botUpdates[0]!.botSlug, 'otto')
+  assert.deepEqual(res.effects.botUpdates[0]!.launch, {
+    agent: null,
+    model: 'gpt-5-codex',
+    effort: 'high'
+  })
+  assert.equal(res.plan.actions[0]!.needsUser, false)
+
+  // Once Otto's baseBotManifests also matches desiredOttoManifest -> 0 actions total AND digest changes!
+  const allSynced = await createPlan({
+    ...sharedInput,
+    baseBotManifests: { fern: fernManifest(), otto: desiredOttoManifest }
+  })
+  assert.equal(allSynced.plan.conflicts.length, 0)
+  assert.equal(allSynced.plan.actions.length, 0)
+  assert.notEqual(allSynced.digest, res.digest)
+
+  // If Fern was recreated with a new Orca bot id, baseBotManifests.fern is ignored -> configure-bot IS emitted!
+  const recreatedFern = await createPlan({
+    ...sharedInput,
+    orcaBots: [{ ...fernBot, id: 'bot-fern-recreated' }, ottoBot],
+    localBotFiles: { 'bot-fern-recreated': fernFiles, 'bot-otto': ottoFiles },
+    localBotTools: { 'bot-fern-recreated': ['almanac', 'watering-can'], 'bot-otto': [] },
+    baseBotManifests: { fern: fernManifest(), otto: desiredOttoManifest }
+  })
+  assert.equal(recreatedFern.plan.conflicts.length, 0)
+  assert.deepEqual(
+    recreatedFern.plan.actions.map((a) => [a.id, a.needsUser]),
+    [['configure-bot:fern', false], ['work-choices:fern', true]]
+  )
+  assert.deepEqual(recreatedFern.effects.botUpdates[0]!.launch, {
+    agent: null,
+    model: 'example-model-1',
+    effort: 'high'
+  })
+  assert.equal(recreatedFern.plan.actions[1]!.summary,
+    'In Bot Settings for "Fern", turn on "Use worker agents" and turn on "Track tasks and questions".')
+})

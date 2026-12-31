@@ -1,0 +1,397 @@
+import { settings } from 'orca'
+import { mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
+import * as panel from './panel.tsx'
+import scenarios, { digest, ok, plan, ready, restore, running } from './panel.check.ts'
+import type { PlanRequest } from './core/model.ts'
+
+function expect(condition: unknown, detail: string) {
+  if (!condition) throw new Error(detail)
+}
+
+function clean(p: TestPanel) {
+  const issues = [...p.warnings, ...p.errors, ...p.refusals]
+  expect(!issues.length, JSON.stringify(issues))
+  p.unmount()
+}
+
+function open(name: keyof typeof scenarios = 'ready', overrides: MockRequests = {}, settings = {}) {
+  const { requests, persisted } = scenarios[name]
+  return mount(panel, { host: mockHost({ settings, requests: {
+    ...requests, 'repo.checkVisibility': scenarios.ready.requests['repo.checkVisibility'], ...overrides
+  } }), persisted })
+}
+
+const button = (text: string) => ({ type: 'Button', text })
+const tabs = { type: 'Tabs' }
+const approve = { label: 'I approve these changes' }
+const trust = { label: /I trust these bot/ }
+const apply = button('Apply changes')
+
+test('setup guides users to settings and previews a connection before starting', async () => {
+  let kind = ''
+  const fresh = await open('fresh')
+  expect(fresh.find({ text: 'Not connected' }), 'missing neutral badge')
+  expect(fresh.find({ text: /Private repository URL and Projects folder/ }), 'missing setup help')
+  expect(fresh.find(button('Preview connection'))?.disabled, 'missing URL should block setup')
+  clean(fresh)
+  const p = await open('fresh', {
+    'plan.create': request => {
+      kind = request.kind
+      return ok({ plan: { ...plan, request }, digest })
+    }
+  }, { privateRepoUrl: ready.repo!.url, projectsRoot: '~/Projects' })
+  await p.press(button('Preview connection'))
+  expect(kind === 'connect' && p.find(apply)?.disabled, 'connection should require review')
+  clean(p)
+})
+
+test('public and unknown repositories block saves and restores', async () => {
+  for (const visibility of ['public', 'unknown'] as const) {
+    const p = await open('ready', {
+      'repo.checkVisibility': ok({ visibility, detail: null, checkedAt: 1 })
+    })
+    expect(p.find(button('Go to Save'))?.disabled, 'save enabled')
+    await p.select(tabs, 'restore')
+    expect(!p.find(button('Preview Restore')), 'restore enabled')
+    clean(p)
+  }
+})
+
+test('restore honors clone selection and requires two fresh approvals for each digest', async () => {
+  const starts: string[] = []
+  const requests: PlanRequest[] = []
+  const second = 'sha256:' + 'd'.repeat(64)
+  const p = await open('ready', {
+    'status.get': ok(restore),
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan, digest: requests.length === 1 ? digest : second })
+    },
+    'job.start': input => {
+      starts.push(input.planDigest)
+      return ok(running)
+    }
+  })
+  await p.press(button('Go to Restore'))
+  await p.toggle({ label: /Clone project/ })
+  await p.press(button('Preview Restore'))
+  const req = requests[0]
+  expect(req.kind === 'restore' && !req.projectSlugs.length && req.botSlugs[0] === 'fern', 'wrong selection')
+  expect(p.rowsOf({ type: 'Table' }).length === 5, 'missing changes')
+  await p.toggle(approve)
+  expect(p.find(apply)?.disabled, 'trust required')
+  await p.toggle(trust)
+  await p.press(button('Back'))
+  await p.press(button('Preview Restore'))
+  expect(!p.valueOf(approve) && !p.valueOf(trust), 'approval reused')
+  await p.toggle(trust)
+  expect(p.find(apply)?.disabled, 'approval required')
+  await p.toggle(approve)
+  await p.press(apply)
+  expect(starts.length === 1 && starts[0] === second, 'wrong digest')
+  expect(p.find({ type: 'Progress' }), 'no progress')
+  await p.select(tabs, 'checklist')
+  expect(p.find({ label: /Create Fern in Orca with the Claude agent/ }), 'missing bot step')
+  clean(p)
+})
+
+test('secret conflicts display only location and rule, never matching contents', async () => {
+  const p = await open('secret-blocked', {
+    'plan.create': ok({ digest, plan: { ...plan, conflicts: [
+      { path: 'bots/fern/MEMORY.md', message: 'Line 8 · Possible secret (API key) = keep-this-hidden' }
+    ] } })
+  })
+  await p.press(button('Preview Restore'))
+  const tree = JSON.stringify(p.tree())
+  expect(tree.includes('MEMORY.md') && tree.includes('Line 8') && tree.includes('API key'), tree)
+  expect(!tree.includes('keep-this-hidden') && !p.find(apply), 'unsafe preview')
+  expect(p.find({ type: 'Callout' })?.props.tone === 'danger', 'missing block banner')
+  clean(p)
+})
+
+test('a conflict explains both problems and prevents approval', async () => {
+  const p = await open('conflict')
+  await p.press(button('Preview Restore'))
+  expect(p.find({ text: 'SOUL.md' }) && p.find({ text: /different repository/ }), 'missing conflict')
+  expect(!p.find(approve) && !p.find(apply), 'approval available')
+  clean(p)
+})
+
+test('doctor, checklist and status updates are reachable from sync', async () => {
+  const p = await open()
+  await p.press(button('Run Doctor'))
+  expect(p.find({ text: /full Orca CLI path/ }) && p.find({ text: 'Git' }), 'missing diagnostics')
+  await p.post('status.changed', restore)
+  await p.select(tabs, 'checklist')
+  const task = { label: /Create Fern/ }
+  await p.toggle(task)
+  expect(p.valueOf(task) && p.find({ text: /bot tools connect/ }), 'missing checklist')
+  await p.select(tabs, 'sync')
+  expect(p.find({ text: /need attention/ }), 'status not updated')
+  clean(p)
+})
+
+test('saving a workspace blueprint previews files, branches and revision, then links to the result', async () => {
+  const requests: PlanRequest[] = []
+  const publication = {
+    projectSlug: 'teapot', botSlug: 'fern', repoUrl: 'https://git.example.com/me/teapot.git',
+    path: '.menagerie/bots/fern', baseRef: 'main', workspaceBaseRevision: 'a'.repeat(40),
+    branch: 'menagerie/fern-abcdef'
+  }
+  const p = await open('ready', {
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ digest, plan: { ...plan, request, workspacePublications: [publication],
+        actions: [{ ...plan.actions[2], kind: 'publish-workspace-blueprint',
+          paths: ['bot.json', 'SOUL.md', 'skills/watering/SKILL.md'] }] } })
+    }
+  })
+  await p.press(button('Go to Save'))
+  await p.toggle({ label: /Project · Teapot/ })
+  await p.toggle({ label: /Bot · Fern/ })
+  await p.toggle({ label: 'Replace saved settings' })
+  for (const [label, value] of [['Agent', 'claude'], ['Purpose', 'Water plants'], ['Model', 'test'], ['Effort', 'high']]) {
+    await p.type({ label }, value)
+  }
+  await p.select({ label: /writes code/ }, 'workers')
+  await p.select({ label: /questions go/ }, 'chat')
+  await p.toggle({ label: /Publish a workspace/ })
+  await p.type({ label: 'Project short name' }, 'teapot')
+  await p.press(button('Preview Save'))
+  const request = requests[0]
+  if (request.kind !== 'save') throw new Error('expected save')
+  const { source, manifest } = request.bots[0]
+  expect(request.projects[0].orcaRepoId === 'p1' && source.kind === 'workspace' &&
+    source.path === publication.path && manifest?.model === 'test' && manifest.effort === 'high' &&
+    manifest.codeWork === 'workers' && manifest.questions === 'chat', 'wrong save request')
+  expect(JSON.stringify(p.tree()).includes('Bot settings will be replaced'), 'no replacement warning')
+  for (const field of [...Object.values(publication), 'SOUL.md']) {
+    expect(JSON.stringify(p.tree()).includes(field), 'missing ' + field)
+  }
+  const prUrl = 'https://git.example.com/me/teapot/pull/1'
+  await p.post('job.changed', { ...running, kind: 'save', status: 'succeeded', finishedAt: Date.now(),
+    publications: [{ botSlug: 'fern', branch: publication.branch, commit: 'f'.repeat(40), prUrl }] })
+  expect(p.find({ type: 'Link' })?.props.href === prUrl, 'missing pull request')
+  clean(p)
+})
+
+test('large previews stay paged and live job messages stay bounded', async () => {
+  const paths = Array.from({ length: 7000 }, (_, i) => 'path-' + i)
+  const p = await open('plan-review', {
+    'plan.create': ok({ digest, plan: { ...plan, actions: [{ ...plan.actions[2], paths }] } })
+  })
+  await p.press(button('Preview Restore'))
+  expect(p.rowsOf({ type: 'Table' }).length === 10, 'page too large')
+  await p.press(button('Next'))
+  expect(p.rowsOf({ type: 'Table' })[0] === '10', 'wrong page')
+  await p.post('job.changed', { ...running, progress: { completed: 1, total: null, message: 'Working'.repeat(10000) } })
+  expect(p.find({ text: /Working/ }) && JSON.stringify(p.tree()).length < 16000, 'progress missing or too long')
+  clean(p)
+})
+
+test('a changed repository invalidates approval before starting a job', async () => {
+  const p = await open('plan-review')
+  await p.press(button('Preview Restore'))
+  await p.toggle(approve)
+  await p.toggle(trust)
+  await p.post('status.changed', { ...restore, repo: { ...ready.repo!, headCommit: 'f'.repeat(40) } })
+  expect(!p.find(apply) && p.find({ text: /repository changed/ }), 'stale approval remained')
+  clean(p)
+})
+
+test('a stale plan reply asks for a new preview and clears approvals', async () => {
+  const p = await open('plan-review', {
+    'job.start': { ok: false, error: { code: 'plan_stale', message: 'plan_stale', retryable: true } }
+  })
+  await p.press(button('Preview Restore'))
+  await p.toggle(trust)
+  await p.toggle(approve)
+  await p.press(apply)
+  expect(p.find({ text: /Preview again/ }) && !p.find(apply), 'stale plan still visible')
+  await p.press(button('Preview Restore'))
+  expect(!p.valueOf(trust) && !p.valueOf(approve), 'approval reused after stale reply')
+  clean(p)
+})
+
+test('new bots require an agent and purpose before a private save', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('save', {
+    'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] }),
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ digest, plan: { ...plan, request } })
+    }
+  })
+  await p.toggle({ label: /Bot · Fern/ })
+  await p.press(button('Preview Save'))
+  expect(!requests.length && p.find({ text: /agent and purpose/ }), 'invalid preview')
+  await p.type({ label: 'Agent' }, 'claude')
+  await p.type({ label: 'Purpose' }, 'Tend plants')
+  await p.press(button('Preview Save'))
+  const request = requests[0]
+  expect(request.kind === 'save' && request.bots[0].source.kind === 'private' &&
+    request.bots[0].manifest?.agent === 'claude' && request.bots[0].slug === 'fern', 'wrong private save')
+  clean(p)
+})
+
+test('restore waits for a click when reopened', async () => {
+  let calls = 0
+  const p = await open('plan-review', {
+    'plan.create': () => {
+      calls++
+      return ok({ plan, digest })
+    }
+  })
+  expect(!calls && !p.find(apply), 'automatic preview')
+  await p.press(button('Preview Restore'))
+  expect(calls === 1 && p.find(apply), 'missing requested preview')
+  clean(p)
+})
+
+test('plain URL and sign-in errors remain readable while credential values stay hidden', async () => {
+  const url = 'Use a repository URL without a password or token.'
+  const git = 'Git needs credentials. Sign in and try again.'
+  const p = await open('ready', {
+    'status.get': ok({ ...ready,
+      settingsIssues: [{ path: '$.privateRepoUrl', message: url }],
+      configIssues: [{ path: '$.projects[0].repoUrl', message: 'token=keep-this-hidden' }],
+      job: { ...running, status: 'failed', finishedAt: Date.now(),
+        error: { code: 'git_failed', message: git, retryable: true } }
+    })
+  })
+  const tree = JSON.stringify(p.tree())
+  expect(tree.includes(url) && tree.includes(git) && tree.includes('Private repository URL'), tree)
+  expect(!tree.includes('Remove the secret') && !tree.includes('keep-this-hidden') && !tree.includes('$.'), tree)
+  clean(p)
+})
+
+test('explicit scanner findings show only the location and rule', async () => {
+  const p = await open('plan-review', {
+    'plan.create': ok({ digest, plan: { ...plan, conflicts: [
+      { path: 'SOUL.md', message: 'secret_detected line 12 password = keep-this-hidden' }
+    ] } })
+  })
+  await p.press(button('Preview Restore'))
+  const tree = JSON.stringify(p.tree())
+  expect(tree.includes('Remove the secret') && tree.includes('Line 12') && tree.includes('password'), tree)
+  expect(!tree.includes('keep-this-hidden') && !tree.includes('secret_detected'), tree)
+  clean(p)
+})
+
+test('cancel targets the running job and waits for its completion event', async () => {
+  let id = ''
+  const p = await open('running-job', {
+    'job.cancel': input => {
+      id = input.jobId
+      return ok(running)
+    }
+  })
+  await p.press(button('Cancel'))
+  expect(id === running.id && p.find(button('Cancelling…'))?.disabled, 'wrong cancellation')
+  await p.post('job.changed', { ...running, status: 'cancelled', finishedAt: Date.now() })
+  expect(p.find({ label: 'Restore cancelled' }) && !p.find(button('Cancel')), 'still running')
+  clean(p)
+})
+
+test('connection reuses verification and switches to a new URL safely', async () => {
+  const urls: string[] = []
+  const p = await open('fresh', {
+    'repo.checkVisibility': input => {
+      urls.push(input.repoUrl)
+      return ok({ visibility: 'auth_required' as const, checkedAt: 1, detail: null })
+    }
+  }, { privateRepoUrl: ready.repo!.url })
+  await p.post('status.changed', ready)
+  expect(urls.length === 1 && p.find(button('Go to Save'))?.disabled === false, 'connection lost verification')
+  const url = 'https://git.example.com/me/other.git'
+  await p.post('status.changed', { ...ready, repo: { ...ready.repo!, url } })
+  expect(urls.length === 2 && urls[1] === url && p.find(button('Go to Restore'))?.disabled === false, 'new URL unchecked')
+  clean(p)
+})
+
+test('invalid folder settings do not hide a valid private repository', async () => {
+  const p = await open('fresh', {
+    'status.get': ok({ ...ready, repo: null, settingsIssues: [
+      { path: '$.projectsRoot', message: 'Choose a full path.' },
+      { path: '$.orcaCliPath', message: 'Choose the Orca program.' }
+    ] })
+  }, { privateRepoUrl: ready.repo!.url, projectsRoot: 'relative', orcaCliPath: 'relative' })
+  const tree = JSON.stringify(p.tree())
+  expect(tree.includes(ready.repo!.url) && tree.includes('Private or missing'), tree)
+  expect(tree.includes('Projects folder') && tree.includes('Orca command-line tool path') && !tree.includes('$.'), tree)
+  clean(p)
+})
+
+test('opening Doctor preserves refresh errors', async () => {
+  const message = 'Git could not sign in.'
+  const p = await open('error', {
+    'status.get': { ok: false, error: { code: 'git_failed', message, retryable: true } }
+  })
+  expect(p.find({ text: message }) && p.find({ text: 'Git' }), 'missing refresh error or diagnosis')
+  clean(p)
+})
+
+test('saved workspace bots retain the project and leave settings and tools untouched', async () => {
+  const source = { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' }
+  const requests: PlanRequest[] = []
+  const p = await open('save', {
+    'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], source }] }),
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan: { ...plan, request }, digest })
+    }
+  })
+  await p.toggle({ label: /Bot · Fern/ })
+  await p.press(button('Preview Save'))
+  const request = requests[0]
+  expect(request.kind === 'save' && request.bots[0].manifest === null &&
+    JSON.stringify(request.bots[0].source) === JSON.stringify(source), 'binding changed')
+  clean(p)
+})
+
+test('unreported saved destinations require a deliberate choice', async () => {
+  const p = await open('save')
+  await p.toggle({ label: /Bot · Fern/ })
+  expect(p.find(button('Preview Save'))?.disabled, 'silently defaulted to private')
+  await p.press(button('Use private repository'))
+  expect(p.find(button('Preview Save'))?.disabled === false, 'cannot choose private')
+  clean(p)
+})
+
+test('new bots can save URL and command tools without a replacement warning', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('save', {
+    'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null }] }),
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ digest, plan: { ...plan, request } })
+    }
+  })
+  await p.toggle({ label: /Bot · Fern/ })
+  await p.type({ label: 'Agent' }, 'claude')
+  await p.type({ label: 'Purpose' }, 'Tend plants')
+  await p.press(button('Add URL tool'))
+  await p.type({ label: 'Tool name' }, 'notes')
+  await p.type({ label: 'Tool URL' }, 'https://example.com/tools')
+  await p.press(button('Add command tool'))
+  await p.type(p.findAll({ label: 'Tool name' })[1], 'calendar')
+  await p.type({ label: 'Tool command' }, 'calendar --token keep-this-hidden')
+  await p.press(button('Preview Save'))
+  expect(!requests.length, 'credential passed to worker')
+  await p.type({ label: 'Tool command' }, 'calendar', { replace: true })
+  await p.press(button('Preview Save'))
+  const request = requests[0]
+  expect(request.kind === 'save' && request.bots[0].manifest?.tools.length === 2, 'tools missing')
+  expect(!JSON.stringify(p.tree()).includes('will be replaced'), 'misleading warning')
+  clean(p)
+})
+
+test('settings changes ask for a fresh check without a danger alert', async () => {
+  const p = await open()
+  await settings.set('projectsRoot', '/tmp/projects')
+  await p.settled()
+  expect(p.find({ text: /Settings changed/ }) && !p.find({ type: 'Callout' }), 'wrong settings notice')
+  await p.press(button('Check Status'))
+  expect(!p.find({ text: /Settings changed/ }), 'notice remained')
+  clean(p)
+})

@@ -1,0 +1,89 @@
+// The panel <-> worker contract, declared once for both sides. Every field is present in every
+// message: absent values are null, because Orca rejects replies that contain undefined.
+import type {
+  ErrorInfo,
+  JobRecord,
+  Plan,
+  PlanRequest,
+  RepoVisibilityResult,
+  ValidationIssue
+} from './core/model.ts'
+
+/** Expected failures are replies: Orca reduces most thrown errors to `action_failed`. */
+export type Reply<T> = { ok: true; value: T } | { ok: false; error: ErrorInfo }
+
+export type SyncState =
+  | 'in_sync'
+  | 'local_changes'
+  | 'remote_changes'
+  | 'conflict'
+  /** Saved in the private repository but not on this computer. */
+  | 'not_installed'
+  /** On this computer but not saved. */
+  | 'not_saved'
+  | 'unknown'
+
+export type ItemStatus = {
+  /** null until the item is saved. */
+  slug: string | null
+  /** Orca's repo or bot id; null when not on this computer. */
+  orcaId: string | null
+  name: string
+  state: SyncState
+  detail: string | null
+}
+
+export type StatusSnapshot = {
+  /** Problems with the plugin's settings. */
+  settingsIssues: ValidationIssue[]
+  /** null until a private repository is connected. */
+  repo: {
+    url: string
+    headCommit: string | null
+    ahead: number
+    behind: number
+    dirty: boolean
+  } | null
+  /** Problems found in the private repository's files. */
+  configIssues: ValidationIssue[]
+  projects: ItemStatus[]
+  bots: ItemStatus[]
+  /** The latest job, running or finished. */
+  job: JobRecord | null
+  lastSyncedAt: number | null
+}
+
+export type DoctorCheck = {
+  id: string
+  label: string
+  result: 'ok' | 'warning' | 'error' | 'unknown'
+  detail: string | null
+  /** What the user can do about it. */
+  fix: string | null
+}
+export type DoctorReport = { checks: DoctorCheck[]; checkedAt: number }
+
+declare module 'orca' {
+  interface PluginRequests {
+    'status.get': { output: Reply<StatusSnapshot> }
+    'doctor.run': { output: Reply<DoctorReport> }
+    'repo.checkVisibility': { input: { repoUrl: string }; output: Reply<RepoVisibilityResult> }
+    /**
+     * Changes nothing. The panel shows the plan, including the repository, base revision and branch
+     * of each `workspacePublications` entry, and approves it all by its digest.
+     */
+    'plan.create': { input: PlanRequest; output: Reply<{ plan: Plan; digest: string }> }
+    /**
+     * Answers once the job has started. `plan_stale` when the digest is not the latest plan's. If a
+     * workspace base revision moves later, the job itself fails with `plan_stale`. Published
+     * branches and pull requests are in the job's `publications`.
+     */
+    'job.start': { input: { planDigest: string }; output: Reply<JobRecord> }
+    'job.get': { input: { jobId: string }; output: Reply<JobRecord> }
+    'job.cancel': { input: { jobId: string }; output: Reply<JobRecord> }
+  }
+  interface PluginPanelEvents {
+    'status.changed': StatusSnapshot
+    'job.changed': JobRecord
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "slug": "otto",
+  "source": {
+    "kind": "workspace",
+    "path": ".menagerie/bots/otto",
+    "projectSlug": "teapot"
+  }
+}

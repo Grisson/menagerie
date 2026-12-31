@@ -1,0 +1,12 @@
+{
+  "agent": "codex",
+  "codeWork": null,
+  "effort": null,
+  "model": null,
+  "name": "Otto",
+  "purpose": "Reviews changes to the fictional teapot.",
+  "questions": null,
+  "schemaVersion": 1,
+  "slug": "otto",
+  "tools": []
+}

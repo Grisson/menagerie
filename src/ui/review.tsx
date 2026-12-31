@@ -19,9 +19,13 @@ function sensitive(action: PlanAction) {
     || action.paths.some(path => /(^|[\\/])(SOUL\.md|skills|bot\.json)([\\/]|$)/i.test(path))
 }
 
+function needsTrust(plan: Plan) {
+  return plan.request.kind === 'import-blueprint' || plan.actions.some(sensitive)
+}
+
 export function confirmed({ plan, digest }: Preview) {
   return !plan.conflicts.length && read(approved) === digest &&
-    (!plan.actions.some(sensitive) || read(trusted) === digest)
+    (!needsTrust(plan) || read(trusted) === digest)
 }
 
 function actionName(action: PlanAction) {
@@ -41,6 +45,9 @@ export function Review({ value, busy, apply, back, savedBots }: {
   value: Preview; savedBots: string[]; busy: boolean; apply: () => void; back: () => void
 }) {
   const { plan, digest } = value
+  const { request } = plan
+  const folders = plan.actions.filter(action => action.kind === 'update-backup-folder')
+    .flatMap(action => action.paths)
   const rows = [
     ...plan.conflicts.map(issue => ({ action: 'Conflict', detail: location(issue.path) })),
     ...plan.actions.flatMap(action => [
@@ -49,10 +56,19 @@ export function Review({ value, busy, apply, back, savedBots }: {
     ])
   ]
   return <Stack>
-    <Heading>Review changes</Heading>
+    <Heading>{request.kind === 'import-blueprint' ? 'Review bot blueprint import' : 'Review changes'}</Heading>
     <Text>Nothing has changed yet. Check every page before you approve.</Text>
     {plan.baseCommit && <Text muted>Based on {plan.baseCommit}</Text>}
-    {plan.request.kind === 'save' && plan.request.bots.some(bot => bot.manifest && savedBots.includes(bot.orcaBotId)) &&
+    {request.kind === 'import-blueprint' && <Callout title={'Shared bot · ' + request.botSlug}>
+      <Text>From this project, on branch {request.baseRef}:</Text>
+      <Code block>{request.repoUrl}</Code>
+      <Text>The files and tool commands it adds are listed below. Bot memory stays on this computer. It is never part of a bot blueprint.</Text>
+    </Callout>}
+    {folders.length > 0 && <Callout title="Your visible backup folder">
+      <Paged id="folders" items={folders} render={page => page.map(path => <Text key={path}>{short(path)}</Text>)}/>
+      <Text>Menagerie only makes a new copy here or adds newer backups to it. It never overwrites your edits.</Text>
+    </Callout>}
+    {request.kind === 'save' && request.bots.some(bot => bot.manifest && savedBots.includes(bot.orcaBotId)) &&
       <Callout tone="warning" title="Bot settings will be replaced">
         <Text>For existing bots you edited, only the settings and tools you entered will be saved.</Text>
       </Callout>}
@@ -80,7 +96,7 @@ export function Review({ value, busy, apply, back, savedBots }: {
       {page.map((row, i) => row.detail.length > 45 && <Text key={i}>{short(row.detail, 2500)}</Text>)}
     </Stack>}/>
     {!plan.conflicts.length && rows.length > 0 && <Stack>
-      {plan.actions.some(sensitive) && <Checkbox label="I trust these bot instructions, skills and tool commands"
+      {needsTrust(plan) && <Checkbox label="I trust these bot instructions, skills and tool commands"
         description="They can change how bots act and run programs on this computer."
         checked={read(trusted) === digest} onChange={yes => set(trusted, yes ? digest : null)}/>}
       <Checkbox label="I approve these changes" checked={read(approved) === digest}

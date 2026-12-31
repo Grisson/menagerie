@@ -2,7 +2,9 @@
 
 **Move your Orca setup to another computer without rebuilding everything by hand.**
 
-Menagerie is a free, open-source plugin for Orca. It backs up your Orca bots and project list to a private Git repository that you own, and restores them on any Linux, macOS, or Windows machine—adapting local folder paths to each computer automatically.
+Menagerie is a free, open-source plugin for Orca. It backs up your Orca bots and project list to a private Git repository that you own, and brings them back on any Linux, macOS or Windows computer. It can also share a bot with everyone who works on a project.
+
+*New to Git? A **repository** (or "repo") is a folder whose history Git keeps, usually with an online copy on a site such as GitHub.*
 
 ## Why Menagerie exists
 
@@ -13,14 +15,58 @@ Menagerie fixes that with three simple rules:
 - **Each computer keeps its own paths.** Your Linux box can keep code in `/home/you/code` while your Windows laptop uses `C:\dev`, with no conflicts between them.
 - **Your private stuff stays private.** Secrets, logins, and Orca's internal databases are never uploaded, and bot memory only goes to your private repository.
 
-## What Menagerie does
+## Two ways to use Menagerie
 
-1. **Personal backup and restore (private Git repository)**
-   Saves your list of projects, your bots' instructions (`SOUL.md`), memories (`MEMORY.md` and `memory/`), custom skills (`skills/`), and bot settings to a private Git repository you control. On a new computer, Menagerie clones missing repos, links existing ones, and restores your bots.
-2. **Optional team sharing (workspace blueprints)**
-   Want teammates on a project to use the same bot setup? Turn on **Publish a workspace blueprint** to push a new branch adding `.menagerie/bots/<bot-short-name>/` (`SOUL.md`, skills, and settings—**never** your personal memory) without touching your working folder or current branch. For GitHub projects with `gh` signed in, Menagerie also opens the pull request; otherwise, open one yourself from that branch.
-3. **Built-in safety checks**
-   Before pushing anything, Menagerie checks that your personal repo is private, scans files and unpushed commits for accidental passwords or API keys, backs up local bot files before replacing them, and merges `MEMORY.md` line by line so notes added on two computers both survive.
+You can use either one, or both.
+
+### 1. Back up your own setup (private backup repo)
+
+**Best for:** moving your bots and projects between your own computers.
+
+Menagerie saves your project list and your bots to a private repo you control. That includes each bot's instructions (`SOUL.md`), memory (`MEMORY.md` and `memory/`), skills (`skills/`) and settings. On another computer, Menagerie copies down missing projects, links the ones you already have, and restores your bots.
+
+**Want to see your backups as normal files?** Set a **Backup folder location** in Menagerie's settings. Menagerie then keeps a visible copy of your backup repo inside that folder. This is optional. Leave it blank for no visible copy.
+
+It is not the same as your **Projects folder**:
+
+| Setting | What goes there |
+| --- | --- |
+| **Projects folder** | Your code projects |
+| **Backup folder location** | A visible copy of your private backup repo |
+
+**Can I edit files in the backup folder?** Yes. Menagerie leaves your edits untouched, but they are not in your backups yet. To add them, open a terminal in that folder and run:
+
+```sh
+git add -A
+git commit -m "Update my bots"
+git push
+```
+
+`git commit` records your edits, and `git push` uploads them. Until then, the panel shows a reminder. **Save** and **Restore** keep working. Menagerie's secret scan does not check what you push by hand, so look for passwords and keys first.
+
+### 2. Share a bot with your team (bot blueprints in a project repo)
+
+**Best for:** giving everyone on a project the same bot.
+
+A **bot blueprint** is a bot's instructions, skills and settings, stored inside a project's own repo. It **never** includes the bot's memory. Memory stays private.
+
+**To share a bot:** connect your private backup repo, open **Save**, choose the bot, and turn on **Publish a bot blueprint**. Menagerie puts the blueprint on a new branch (a separate copy of the project where changes can be reviewed). It does not touch your project folder or current branch. If you use GitHub and its `gh` tool is signed in, Menagerie also opens a **pull request**, which asks your team to accept the change. Otherwise, open one yourself from that branch.
+
+**To use a shared bot:** you do not need a private backup repo.
+
+1. Add the project to Orca, if it is not there yet.
+2. Open **Menagerie** → **Sync**, and click **Check Status**. Bots shared by your projects appear under **Shared bot blueprints**.
+3. Click **Preview import**. Check the files and tool commands, and only continue if you trust the project.
+4. Approve and apply. If Orca needs you to create or accept the bot first, do that, then import it again to add its files.
+
+The bot's memory on your computer stays on your computer. Importing a blueprint never uploads it.
+
+## Built-in safety checks
+
+- Menagerie refuses to back up to a repo it can see is public.
+- It scans files and changes it is about to upload for passwords and API keys.
+- It keeps a copy of your bot files before replacing them.
+- It combines `MEMORY.md` line by line, so notes added on two computers both survive.
 
 ## Install
 
@@ -42,16 +88,20 @@ Menagerie runs as a `trusted-worker` plugin, which means it runs with your norma
 | --- | --- |
 | Read your projects and workspaces | To see your registered projects and folders (Menagerie does not read your terminals). |
 | Store its own data | To remember local folder mappings and what was last synced. |
-| Read and change its own settings | To read the private repo URL and projects folder you set. |
-| Show notifications | Reserved for desktop status messages (unused in v0.1). |
+| Read and change its own settings | To read the private repo URL and folders you set. |
+| Show notifications | Reserved for desktop status messages (not used yet). |
 
-## Quick start
+## Quick start for your own backups
 
-1. **Create an empty private Git repository** (for example on GitHub) to hold your personal backup and bot memory. Menagerie refuses any repository it can see is public.
-2. In Orca's **Menagerie settings**, enter your **Private repository URL** (never put a password or token in the URL) and your **Projects folder** on this computer.
-3. Open the **Menagerie** sidebar panel, go to **Doctor**, and click **Run Doctor** to make sure Git, Orca, and your settings look good.
-4. Go to **Sync** → **Preview connection** and approve.
-5. Use **Save** on your main computer to upload your setup, and **Restore** on any other computer to bring it back.
+*Only here to use a bot your team shared? Follow [Share a bot with your team](#2-share-a-bot-with-your-team-bot-blueprints-in-a-project-repo) instead.*
+
+1. **Create an empty private repo** (for example on GitHub) for your backups.
+2. In Orca's **Menagerie settings**, enter its address as your **Private repository URL**. Never put a password or token in it. Then enter your **Projects folder**. **Backup folder location** is optional.
+3. Open the **Menagerie** sidebar panel, open the **Check setup** tab, and click **Check setup**. It tells you whether Git, Orca and your settings are ready. You can also run **Menagerie: Check Setup** from Orca's command palette.
+4. Go to **Sync** → **Preview connection**, and approve.
+5. Use **Save** on your main computer to upload your setup. Use **Restore** on any other computer to bring it back.
+
+When you save a new bot, only its **Agent** is required (for example `claude` or `codex`). **Purpose** is optional. If you leave it blank, Menagerie fills it in from the bot's `SOUL.md`, or from the bot's name.
 
 ## What is synced vs. never synced
 
@@ -60,7 +110,7 @@ Menagerie runs as a `trusted-worker` plugin, which means it runs with your norma
 | Project names, Git URLs, and relative folder names | Your project's source code (cloned from its own Git URL) |
 | Bot instructions (`SOUL.md`) and skills (`skills/`) | Orca-generated files (`AGENTS.md`, `CLAUDE.md`, `bot.json`) and symlinks |
 | Bot memory (`MEMORY.md` and `memory/`), **private repo only** | Chats, terminal history, worktrees, and unpushed code |
-| Bot settings you enter (agent, model, effort, work choices) | Orca's internal SQLite databases |
+| Bot settings you enter (agent, purpose, model, effort, work choices) | Orca's internal SQLite databases |
 | Non-secret MCP tool names and URLs/commands | Passwords, API keys, tokens, cookies, and account sign-ins |
 
 > **Good to know:** Secret scanning is strong, but not magic—never paste real secrets into bot files. Also, files in your private Git repository are stored as plain text (not encrypted), and Git keeps history of older commits.
@@ -75,7 +125,9 @@ Because Menagerie never copies logins, do these once per machine (after Git sign
 
 ## Troubleshooting
 
-- **Start with Doctor:** It checks Git, Orca, your settings, and repo privacy.
+- **Start with Check setup:** It checks Git, Orca, your settings and repo privacy. Open the **Check setup** tab, or run the command **Menagerie: Check Setup**.
+- **A shared bot does not appear?** Make sure the project is in Orca and its blueprint has been merged (accepted into the project's main branch). Then click **Check Status**.
+- **The backup folder shows a warning?** Menagerie found edits or a different setup there and left the folder alone. See [Back up your own setup](#1-back-up-your-own-setup-private-backup-repo).
 - **Linux `orca` command opens a screen reader:** Ubuntu and other Linux systems ship a screen reader at `/usr/bin/orca`. Menagerie skips it automatically. Use `orca-ide` in a regular terminal, or set **Orca CLI path** in Menagerie's settings if auto-detection fails.
 - **Need an old bot file back?** Menagerie saves a backup before overwriting any bot file under `~/.local/share/menagerie/backups` (Linux), `~/Library/Application Support/menagerie/backups` (macOS), or `%LOCALAPPDATA%\menagerie\backups` (Windows).
 

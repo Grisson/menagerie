@@ -3,8 +3,8 @@ import {
   RelativeTime, Row, Stack, Text, update
 } from 'orca'
 import type { JobRecord, PlanAction, RepoVisibilityResult } from '../core/model.ts'
-import type { DoctorReport, StatusSnapshot } from '../protocol.ts'
-import { Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
+import type { BackupFolderStatus, DoctorReport, ProjectBlueprintSummary, StatusSnapshot } from '../protocol.ts'
+import { folderLabel, Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
 
 export function Connection({ status, visibility, target }: {
   status: StatusSnapshot; visibility: RepoVisibilityResult | null; target: string | null
@@ -25,11 +25,56 @@ export function Connection({ status, visibility, target }: {
       {lastSyncedAt === null ? <Text muted>Never synced</Text>
         : <Text muted>Last synced <RelativeTime at={lastSyncedAt}/></Text>}
     </Stack> : target ? <Text>{target}</Text> :
-      <Text>In Menagerie settings, enter your Private repository URL and Projects folder. Leave passwords and tokens out of the URL. Then check status.</Text>}
+      <Text>{status.projectBlueprints.length > 0 && 'You only need this to back up your own bots. You can import the bot blueprints below without it. '}In Menagerie settings, enter your Private repository URL and Projects folder. Leave passwords and tokens out of the URL. Then check status.</Text>}
     {access === 'public' && <Problem message="Choose a private repository in Menagerie settings before syncing."/>}
     {access === 'unknown' && <Text tone="warning">Check your connection and try Check Status again.</Text>}
     {visibility?.detail && <Text muted>{safeMessage(visibility.detail)}</Text>}
   </Card>
+}
+
+export function BackupFolder({ folder, disabled, update }: {
+  folder: BackupFolderStatus; disabled: boolean
+  /** null until a private repository is connected. */
+  update: (() => void) | null
+}) {
+  const { path, state, detail } = folder
+  const edited = state === 'dirty' || state === 'diverged'
+  return <Card>
+    <Row wrap justify="between">
+      <Heading level={3}>Backup folder</Heading>
+      <Badge tone={state === 'up_to_date' ? 'success' : state === 'conflict' ? 'danger' : 'warning'}>
+        {folderLabel[state]}
+      </Badge>
+    </Row>
+    <Text>{short(path)}</Text>
+    {detail && <Text muted>{safeMessage(detail)}</Text>}
+    {edited && <Callout tone="warning" title="Your edits are left untouched">
+      <Text>Menagerie will not change this folder. To add your edits to your backups, run git commit and then git push in it. Save and Restore still work.</Text>
+    </Callout>}
+    {update && (state === 'not_created' || state === 'behind') && <Button disabled={disabled} onPress={update}>
+      {state === 'behind' ? 'Preview folder update' : 'Preview folder setup'}
+    </Button>}
+  </Card>
+}
+
+export function Blueprints({ items, disabled, preview }: {
+  items: readonly ProjectBlueprintSummary[]; disabled: boolean
+  preview: (item: ProjectBlueprintSummary) => void
+}) {
+  return <Stack>
+    <Heading level={3}>Shared bot blueprints</Heading>
+    <Text>Your projects share these bots. Preview one to see what it adds before you import it.</Text>
+    <Paged id="blueprints" items={items} size={4} render={page => page.map(item =>
+      <Card key={JSON.stringify([item.projectPath, item.repoUrl, item.baseRef, item.botSlug])}>
+        <Row wrap>
+          <Text weight="semibold">{short(item.botName, 200)}</Text>
+          {item.installedLocally && <Badge tone="success">On this computer</Badge>}
+        </Row>
+        <Text>From {short(item.projectName, 200)} · {short(item.baseRef, 200)} · Uses {short(item.botAgent, 200)}</Text>
+        <Text muted>{safeMessage(item.repoUrl)}</Text>
+        <Button icon="download" disabled={disabled} onPress={() => preview(item)}>Preview import</Button>
+      </Card>)}/>
+  </Stack>
 }
 
 export function Drift({ status }: { status: StatusSnapshot }) {
@@ -52,7 +97,7 @@ export function Drift({ status }: { status: StatusSnapshot }) {
 export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () => void; cancelling: boolean }) {
   const p = job.progress
   const label = {
-    connect: 'Connection', save: 'Save', restore: 'Restore', 'import-blueprint': 'Import bot blueprint'
+    connect: 'Connection', save: 'Save', restore: 'Restore', 'import-blueprint': 'Bot blueprint import'
   }[job.kind]
   const state = { running: 'in progress', succeeded: 'complete', failed: 'failed',
     cancelled: 'cancelled', interrupted: 'interrupted' }[job.status]
@@ -71,7 +116,7 @@ export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () =>
   </Card>
 }
 
-export function Doctor({ report }: { report: DoctorReport }) {
+export function SetupReport({ report }: { report: DoctorReport }) {
   return <Stack>
     <Text>Checked <RelativeTime at={report.checkedAt}/></Text>
     {!report.checks.length && <Text>No checks were reported.</Text>}
@@ -103,7 +148,7 @@ export function Checklist({ status, steps }: { status: StatusSnapshot; steps: Pl
     'Connect each bot’s tools in the terminal.'
   ]
   return <Stack>
-    <Heading>After restoring</Heading>
+    <Heading>After restoring or importing</Heading>
     <Text>In Orca, create or accept any missing bots with the names and agents shown. Then preview again.</Text>
     <Paged id="tasks" items={tasks} render={(page, offset) => page.map((task, i) => {
       const key = short(task, 200)

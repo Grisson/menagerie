@@ -1132,7 +1132,8 @@ function canReuseBaseForImport(
   botSlug: string,
   matchedBot: OrcaBot,
   manifestName: string,
-  importRepoUrl: string
+  importRepoUrl: string,
+  importBaseRef: string
 ): boolean {
   const localBotState = input.localState?.bots.find((b) => b.slug === botSlug) ?? null
   if (localBotState === null || localBotState.orcaBotId !== matchedBot.id) {
@@ -1145,17 +1146,26 @@ function canReuseBaseForImport(
   ) {
     return false
   }
-  // Never reuse a merge base that belongs to a private-repo bot or a different project's bot.
-  const privateBot = input.remoteConfig?.bots.find((b) => b.binding.slug === botSlug) ?? null
-  if (privateBot !== null) {
-    if (privateBot.binding.source.kind !== 'workspace') {
-      return false
-    }
-    const projectSlug = privateBot.binding.source.projectSlug
-    const project = input.remoteConfig?.projects.find((p) => p.slug === projectSlug) ?? null
-    if (project === null || !remotesEqual(project.repoUrl, importRepoUrl)) {
-      return false
-    }
+  // Require positive provenance that this bot's saved merge base came from this exact
+  // project blueprint source (canonical repoUrl + baseRef + botSlug). When remoteConfig is
+  // null or does not positively bind this slug to this exact project blueprint, treat base
+  // as null so differing local files raise an explicit both_added conflict instead of
+  // silently overwriting an unrelated bot.
+  if (input.remoteConfig === null) {
+    return false
+  }
+  const privateBot = input.remoteConfig.bots.find((b) => b.binding.slug === botSlug) ?? null
+  if (privateBot === null || privateBot.binding.source.kind !== 'workspace') {
+    return false
+  }
+  const projectSlug = privateBot.binding.source.projectSlug
+  const project = input.remoteConfig.projects.find((p) => p.slug === projectSlug) ?? null
+  if (project === null || !remotesEqual(project.repoUrl, importRepoUrl)) {
+    return false
+  }
+  const knownBaseRef = project.baseRef ?? input.workspaceSources[botSlug]?.baseRef ?? null
+  if (knownBaseRef !== importBaseRef) {
+    return false
   }
   return true
 }
@@ -1168,6 +1178,7 @@ async function planBotApply(params: {
   projectSlugForAction: string | null
   offerMode: 'restore' | 'import'
   importRepoUrl?: string | null
+  importBaseRef?: string | null
   digestFn: DigestFn
   actions: PlanAction[]
   conflicts: { path: string; message: string }[]
@@ -1181,6 +1192,7 @@ async function planBotApply(params: {
     projectSlugForAction,
     offerMode,
     importRepoUrl = null,
+    importBaseRef = null,
     digestFn,
     actions,
     conflicts,
@@ -1259,7 +1271,15 @@ async function planBotApply(params: {
   const allowBaseReuse =
     offerMode === 'restore' ||
     (importRepoUrl !== null &&
-      canReuseBaseForImport(input, botSlug, existingBot, manifest.name, importRepoUrl))
+      importBaseRef !== null &&
+      canReuseBaseForImport(
+        input,
+        botSlug,
+        existingBot,
+        manifest.name,
+        importRepoUrl,
+        importBaseRef
+      ))
   const baseFiles = allowBaseReuse
     ? resolveEffectiveBaseBotFiles(input, botSlug, existingBot.id)
     : null
@@ -1575,6 +1595,7 @@ async function buildImportBlueprintPlan(
     projectSlugForAction: null,
     offerMode: 'import',
     importRepoUrl: request.repoUrl,
+    importBaseRef: request.baseRef,
     digestFn,
     actions,
     conflicts,

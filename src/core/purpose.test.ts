@@ -139,6 +139,17 @@ test('extracts first real line from SOUL.md skipping headings, comments, code bl
     }),
     'Summarizes release notes accurately.'
   )
+
+  // A deeper quoted fence inside an ordinary fenced code block must NOT close the outer fence.
+  assert.equal(
+    resolveBotPurpose({
+      draftPurpose: null,
+      existingPurpose: null,
+      soulMarkdown: '~~~md\n> ~~~\nExample code\n~~~\nReal purpose',
+      botName: 'Piper'
+    }),
+    'Real purpose'
+  )
 })
 
 test('caps extracted SOUL.md purpose cleanly at 200 characters without splitting surrogate pairs', () => {

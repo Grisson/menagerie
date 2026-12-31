@@ -2233,7 +2233,7 @@ test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matchi
       },
       settings: noPrivateRepoSettings,
       repoStatus: null,
-      remoteConfig: null,
+      remoteConfig: samplePrivateConfig(),
       localState: {
         schemaVersion: SCHEMA_VERSION,
         lastSyncedCommit: null,
@@ -2381,6 +2381,53 @@ test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matchi
     (a) => a.id === 'add-bot-tool:fern:watering-can'
   )!
   assert.match(cmdToolAction.summary, /command: npx -y @example\/watering-can/)
+
+  // When remoteConfig is null (no positive source provenance), an existing local Fern with
+  // localState.bots.fern and baseBotFiles.fern MUST NOT reuse that unverified base to
+  // silently overwrite SOUL.md — it must raise a both_added conflict instead!
+  const noBaseHijackWhenRemoteConfigNull = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern'
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-private-fern', syncedDigest: null }]
+      },
+      orcaBots: [privateBotSameName],
+      localBotFiles: { 'bot-private-fern': privateFernLocalFiles },
+      baseBotFiles: { fern: privateFernLocalFiles },
+      baseBotManifests: { fern: fernManifest() },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/other/repo.git',
+        baseRef: 'main',
+        botSlug: 'fern',
+        revision: COMMIT_WS,
+        blueprint: {
+          ...externalFernBp,
+          manifest: fernManifest({ name: 'Fern' })
+        }
+      }
+    })
+  )
+  assert.ok(
+    noBaseHijackWhenRemoteConfigNull.plan.conflicts.some(
+      (c) => c.path === 'bots/fern/SOUL.md' && /both_added/.test(c.message)
+    )
+  )
+  assert.equal(
+    noBaseHijackWhenRemoteConfigNull.plan.actions.some((a) => a.kind === 'write-bot-files'),
+    false
+  )
 
   // 3) Existing local bot with real local SOUL.md edits -> raises conflict and blocks write-bot-files!
   const conflictImport = await createPlan(

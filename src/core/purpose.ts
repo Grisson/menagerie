@@ -81,7 +81,7 @@ function extractPurposeFromSoul(soulMarkdown: string): string | null {
   for (const rawLine of lines) {
     if (fenceChar !== null) {
       const { quoteDepth, rest } = stripBlockquotePrefix(rawLine)
-      if (quoteDepth >= fenceQuoteDepth) {
+      if (quoteDepth === fenceQuoteDepth) {
         const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(rest)
         if (
           closeMatch &&
@@ -92,6 +92,10 @@ function extractPurposeFromSoul(soulMarkdown: string): string | null {
           fenceLength = 0
           fenceQuoteDepth = 0
         }
+        continue
+      }
+      if (quoteDepth > fenceQuoteDepth) {
+        // Deeper quoted lines inside a fenced code block are literal code, not a closing fence.
         continue
       }
       // Leaving the blockquote automatically closes any code fence opened inside it.

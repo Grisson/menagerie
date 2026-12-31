@@ -139,6 +139,7 @@ function baseInput(overrides: Partial<PlanInput> = {}): PlanInput {
   const settings: MenagerieSettings = {
     privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
     projectsRoot: '/home/alice/src',
+    backupParentDir: null,
     orcaCliPath: null
   }
   const repoStatus: ConfigRepoStatus = {
@@ -223,6 +224,7 @@ test('restore refuses mismatched-remote existing folder, adopts remote-verified 
       settings: {
         privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
         projectsRoot: 'C:\\dev',
+        backupParentDir: null,
         orcaCliPath: null
       },
       existingFolders: {

@@ -12,6 +12,9 @@ export async function execute(r: Runtime, prepared: Prepared,
   const { options, store, cli, host, baseBotFiles } = r
   const { localState, baseBotManifests, pendingBlueprints } = host
   checkCancelled(options)
+  if (request.kind === 'import-blueprint') {
+    throw new MenagerieError('invalid_input', 'Bot blueprint import is not yet supported.')
+  }
   if (confirm) await r.confirm(url)
   if (request.kind === 'connect') {
     if (effects.connectRepoUrl) await store.connect(url, options)

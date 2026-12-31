@@ -170,8 +170,7 @@ export function setup(ctx: PanelContext) {
   })
 }
 
-function hasItems(request: PlanRequest) {
-  if (request.kind === 'connect') return true
+function hasItems(request: ReturnType<typeof selection>) {
   return request.kind === 'save' ? request.projects.length + request.bots.length > 0
     : request.projectSlugs.length + request.botSlugs.length > 0
 }
@@ -219,7 +218,7 @@ export default function Panel() {
           <Drift status={snapshot}/>
         </Stack>}
       </Stack>}
-      {snapshot && choice && choice.kind !== 'connect' && (snapshot.repo && allowed() ? <Stack>
+      {snapshot && choice && (snapshot.repo && allowed() ? <Stack>
         <Selection status={snapshot} mode={choice.kind}/>
         <Button disabled={disabled || !hasItems(choice) || (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
           onPress={() => run(() => prepare(choice))}>

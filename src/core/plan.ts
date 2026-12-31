@@ -650,10 +650,13 @@ async function buildSavePlan(
 
       // Resolve BotManifest. Never treat OrcaBot.choices === null as defaults or overwrite saved choices.
       const draft = selection.manifest
-      if (draft?.purpose === null) {
-        throw new MenagerieError('invalid_input', 'Saving without a purpose is not yet supported.')
+      let manifest: BotManifest | null = null
+      if (draft !== null) {
+        if (draft.purpose === null) {
+          throw new MenagerieError('invalid_input', 'Saving without a purpose is not yet supported.')
+        }
+        manifest = { ...draft, purpose: draft.purpose }
       }
-      let manifest: BotManifest | null = draft && { ...draft, purpose: draft.purpose }
       if (manifest === null) {
         if (existingBot?.blueprint !== null && existingBot?.blueprint !== undefined) {
           manifest = existingBot.blueprint.manifest

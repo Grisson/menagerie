@@ -50,7 +50,7 @@ export function needsDestination(status: StatusSnapshot) {
   return choices(status, 'save').some(({ draft }) => draft.selected && draft.publish === null)
 }
 
-export function selection(status: StatusSnapshot, mode: Mode): PlanRequest {
+export function selection(status: StatusSnapshot, mode: Mode): Extract<PlanRequest, { kind: Mode }> {
   const selected = choices(status, mode).filter(row => row.draft.selected)
   const bots = selected.filter(row => row.bot)
   const projects = selected.filter(row => !row.bot)

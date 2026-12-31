@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, relative } from 'node:path'
 import { MenagerieError, parsePlanRequest, parseSlug, repoPaths } from '../../core/model.ts'
 import type { BotBlueprint, BotTool } from '../../core/model.ts'
 import type { GitRunner, OrcaRepo } from '../../core/ports.ts'
@@ -27,13 +27,15 @@ type Entry = TreeEntry & { size: number }
 const invalid = () => new MenagerieError('invalid_config', 'This project has an invalid or unsafe bot blueprint.')
 const maxFileBytes = 1024 * 1024
 const maxBlueprintBytes = 8 * maxFileBytes
+const maxBlueprintFiles = 200
 
 async function git(runner: GitRunner, cwd: string, ...args: string[]) {
   const result = await runner.run({
     cwd, timeoutMs: 60_000,
-    args: ['--no-optional-locks', '--no-lazy-fetch', '--no-replace-objects',
+    args: ['--no-optional-locks', '--no-replace-objects',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', ...args]
   }, UNTRACKED)
+  if (result.exitCode === 1 && args[0] === 'rev-parse' && args.includes('--quiet')) return ''
   if (result.exitCode) throw gitFailure('read the project repository', result.stderr)
   return result.stdout
 }
@@ -44,11 +46,16 @@ async function tree({ runner, projectPath, repoUrl, baseRef }: Source) {
   if (!isAbsolute(projectPath) || (baseRef !== 'HEAD' &&
       !parsePlanRequest({ kind: 'import-blueprint', repoUrl, baseRef, botSlug: 'x' }).ok)) throw invalid()
   const root = (await run('rev-parse', '--show-toplevel')).trimEnd()
-  if (resolve(root) !== realpathSync(projectPath) ||
+  if (relative(realpathSync.native(root), realpathSync.native(projectPath)) !== '' ||
       !remotesEqual((await run('config', '--get-all', 'remote.origin.url')).trimEnd(), repoUrl)) {
     throw new MenagerieError('conflict', 'The project folder does not match the requested repository.')
   }
-  const revision = (await run('rev-parse', '--verify', '--end-of-options', baseRef + '^{commit}')).trimEnd()
+  const explicit = baseRef === 'HEAD' || baseRef.startsWith('refs/') || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseRef)
+  const resolveCommit = async (ref: string) =>
+    (await run('rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}')).trimEnd()
+  const revision = explicit ? await resolveCommit(baseRef) :
+    await resolveCommit('refs/heads/' + baseRef) || await resolveCommit('refs/remotes/origin/' + baseRef)
+  if (!revision) throw invalid()
   const listing = await run('ls-tree', '-r', '-z', '-l', revision, '--', '.menagerie/bots/')
   const bots = new Map<string, Entry[]>()
   for (const row of listing.split('\0')) {
@@ -60,6 +67,8 @@ async function tree({ runner, projectPath, repoUrl, baseRef }: Source) {
     const [mode, kind, oid, size] = row.slice(0, tab).split(/ +/)
     if (!oid || !size) throw invalid()
     const entries = bots.get(slug) ?? []
+    // Keep one excess entry to reject the whole bot without retaining the rest.
+    if (entries.length > maxBlueprintFiles) continue
     entries.push({
       path, oid, size: Number(size), executable: mode === '100755',
       type: mode === '120000' ? 'symlink' : kind === 'blob' && (mode === '100644' || mode === '100755') ? 'file' : 'other'
@@ -70,6 +79,7 @@ async function tree({ runner, projectPath, repoUrl, baseRef }: Source) {
 }
 
 async function load(source: Source, botSlug: string, entries: Entry[]): Promise<LoadedProjectBlueprint> {
+  if (entries.length > maxBlueprintFiles) throw invalid()
   const folder = repoPaths.workspaceBlueprint(botSlug)
   const { allowed, issues } = allowedPaths(entries, { kind: 'workspace-blueprint', botSlug })
   if (issues.length) throw invalid()
@@ -113,7 +123,8 @@ export async function listProjectBlueprints({
   for (const { name, path, remoteUrl, baseRef, kind } of projects) {
     if (kind === 'folder' || !path || !remoteUrl || !isAbsolute(path)) continue
     try {
-      const branch = baseRef ?? (await git(runner, path, 'rev-parse', '--abbrev-ref', 'HEAD')).trimEnd()
+      const branch = baseRef ?? (await git(runner, path, 'rev-parse', '--symbolic-full-name', 'HEAD'))
+        .trimEnd().replace(/^refs\/heads\//, '')
       const ref = branch === 'HEAD' ? (await git(runner, path, 'rev-parse', 'HEAD')).trimEnd() : branch
       const source = { projectPath: path, repoUrl: remoteUrl, baseRef: ref, runner }
       for (const [botSlug, entries] of await tree(source)) {

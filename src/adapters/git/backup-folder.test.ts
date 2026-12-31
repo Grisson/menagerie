@@ -13,7 +13,7 @@ import { createGitRunner, createProcessRunner } from './runner.ts'
 const repoUrl = 'https://git.example.com/team/test.git'
 
 function setup(t: TestContext) {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), 'menagerie-test-'))
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'menagerie-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const config = join(root, 'gitconfig')
   const bare = join(root, 'test.git')
@@ -48,8 +48,8 @@ function setup(t: TestContext) {
   const targetPath = join(root, 'parent', 'backup')
   const input = { targetPath, runner, repoUrl, branch: 'main' }
   const update = () => updateBackupFolder(input)
-  const inspect = (expectedHeadCommit = first) => inspectBackupFolder({
-    ...input, expectedRepoUrl: repoUrl, expectedBranch: 'main', expectedHeadCommit
+  const inspect = (expectedHeadCommit = first, sourceMirrorPath: string | null = null) => inspectBackupFolder({
+    ...input, expectedRepoUrl: repoUrl, expectedBranch: 'main', expectedHeadCommit, sourceMirrorPath
   })
   return { root, projectPath, git, advance, input, targetPath, inspect, update }
 }
@@ -81,7 +81,31 @@ test('clones, checks a locally known tip, fast-forwards and leaves a synced fold
   assert.equal(git(targetPath, 'rev-parse', 'HEAD'), next)
 })
 
+test('the mirror proves ancestry without fetching into the visible checkout', async t => {
+  const { projectPath, targetPath, update, advance, inspect, git } = setup(t)
+  await update()
+  const tip = advance('second')
+  const before = snapshot(targetPath)
+  const mirror = snapshot(projectPath)
+  assert.equal((await inspect(tip, projectPath)).state, 'behind')
+  assert.deepEqual(snapshot(targetPath), before)
+  git(targetPath, 'commit', '--allow-empty', '-m', 'local')
+  assert.equal((await inspect(tip, projectPath)).state, 'diverged')
+  assert.deepEqual(snapshot(projectPath), mirror)
+})
+
+test('fast-forward overrides branch squash settings and leaves a clean index', async t => {
+  const { targetPath, update, advance, git } = setup(t)
+  await update()
+  git(targetPath, 'config', 'branch.main.mergeOptions', '--squash')
+  const tip = advance('second')
+  assert.equal((await update()).state, 'up_to_date')
+  assert.equal(git(targetPath, 'rev-parse', 'HEAD'), tip)
+  assert.equal(git(targetPath, 'status', '--porcelain'), '')
+})
+
 for (const [scenario, state] of [
+  ['detached rebase', 'dirty'],
   ['unstaged', 'dirty'], ['staged', 'dirty'], ['untracked', 'dirty'], ['ignored', 'dirty'], ['hidden', 'conflict'], ['MERGE_HEAD', 'dirty'],
   ['rebase-merge', 'dirty'], ['CHERRY_PICK_HEAD', 'dirty'], ['ahead', 'diverged'], ['diverged', 'diverged'],
   ['branch', 'conflict'], ['detached', 'conflict'], ['remote', 'conflict'], ['non-Git', 'conflict']
@@ -109,6 +133,10 @@ for (const [scenario, state] of [
       case 'untracked': case 'non-Git': writeFileSync(join(targetPath, 'mine'), 'private'); break
       case 'branch': run('switch', '-c', 'other'); break
       case 'detached': run('switch', '--detach'); break
+      case 'detached rebase':
+        run('switch', '--detach')
+        mkdirSync(join(targetPath, '.git', 'rebase-merge'))
+        break
       case 'remote': run('remote', 'set-url', 'origin', repoUrl + '-other'); break
       case 'rebase-merge': mkdirSync(join(targetPath, '.git', scenario)); break
       default: writeFileSync(join(targetPath, '.git', scenario), run('rev-parse', 'HEAD') + '\n')

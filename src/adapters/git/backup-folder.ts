@@ -1,6 +1,6 @@
-import { lstatSync, renameSync } from 'node:fs'
+import { lstatSync, realpathSync, renameSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { MenagerieError } from '../../core/model.ts'
 import type { GitRunner } from '../../core/ports.ts'
 import { canonicalRemoteKey, remotesEqual } from '../../core/remotes.ts'
@@ -8,9 +8,9 @@ import type { BackupFolderStatus } from '../../protocol.ts'
 import { UNTRACKED } from './repo.ts'
 import { gitFailure } from './runner.ts'
 
-type Folder = { targetPath: string; runner: GitRunner }
+type Folder = { targetPath: string; runner: GitRunner; sourceMirrorPath?: string | null }
 type Inspect = Folder & { expectedRepoUrl: string; expectedBranch: string; expectedHeadCommit: string | null }
-type Update = Folder & { repoUrl: string; branch: string; sourceMirrorPath?: string | null }
+type Update = Folder & { repoUrl: string; branch: string }
 
 const settings = [
   'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'gc.auto=0', 'maintenance.auto=false',
@@ -19,7 +19,7 @@ const settings = [
 
 function git(runner: GitRunner, cwd: string, ...args: string[]) {
   return runner.run({
-    cwd, args: ['--no-optional-locks', '--no-lazy-fetch', '--no-replace-objects', ...settings, ...args], timeoutMs: 300_000
+    cwd, args: ['--no-optional-locks', '--no-replace-objects', ...settings, ...args], timeoutMs: 300_000
   }, UNTRACKED)
 }
 
@@ -72,26 +72,26 @@ async function check({ targetPath: path, runner }: Folder, url: string, branch: 
     return conflict(path, 'This checkout may store Git data outside the backup folder.')
   }
   const root = await run('rev-parse', '--show-toplevel')
-  if (root.exitCode || resolve(root.stdout.trimEnd()) !== resolve(path)) {
+  if (root.exitCode || relative(realpathSync.native(root.stdout.trimEnd()), realpathSync.native(path)) !== '') {
     return conflict(path, 'This folder is not the root of a Git checkout.')
   }
   const origin = await run('config', '--get-all', 'remote.origin.url')
   if (origin.exitCode || !remotesEqual(origin.stdout.trimEnd(), url)) {
     return conflict(path, 'The origin of this folder does not match the backup repository.')
   }
+  const operations = ['MERGE_HEAD', 'REBASE_HEAD', 'rebase-apply', 'rebase-merge', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer']
+  const dirty: BackupFolderStatus = {
+    path, state: 'dirty',
+    detail: 'Your edits are untouched. Finish any Git operation, then use git commit and git push to include your edits in backups.'
+  }
+  if (operations.some(name => stat(join(metadata, name)))) return dirty
   const ref = await run('symbolic-ref', '--quiet', 'HEAD')
   if (ref.exitCode || ref.stdout.trimEnd() !== 'refs/heads/' + branch) {
     return conflict(path, 'Switch this folder to the backup branch before updating.')
   }
-  const operations = ['MERGE_HEAD', 'REBASE_HEAD', 'rebase-apply', 'rebase-merge', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer']
   const status = await run('status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none')
   if (status.exitCode) return conflict(path, 'Git could not check this folder for changes.')
-  if (status.stdout || operations.some(name => stat(join(metadata, name)))) {
-    return {
-      path, state: 'dirty',
-      detail: 'Your edits are untouched. Finish any Git operation, then use git commit and git push to include your edits in backups.'
-    }
-  }
+  if (status.stdout) return dirty
   // Git status may skip edits to assume-unchanged or skip-worktree entries.
   const tracked = await run('ls-files', '-v', '-z')
   if (tracked.exitCode || /(?:^|\0)[a-zS] /.test(tracked.stdout)) {
@@ -106,13 +106,16 @@ async function ancestor(runner: GitRunner, path: string, head: string, tip: stri
   return (await git(runner, path, 'merge-base', '--is-ancestor', head, tip)).exitCode === 0
 }
 
-/** Inspection never fetches. Unknown tips count as diverged until update can prove ancestry. */
+/** Consult the managed mirror for new tips. Unprovable ancestry counts as diverged. */
 export async function inspectBackupFolder(input: Inspect): Promise<BackupFolderStatus> {
   const { runner, targetPath: path, expectedHeadCommit: tip } = input
   const head = await check(input, input.expectedRepoUrl, input.expectedBranch)
   if (typeof head !== 'string') return head
   if (head === tip) return synced(path)
-  if (!tip || !commit.test(tip) || !await ancestor(runner, path, head, tip)) return diverged(path)
+  if (!tip || !commit.test(tip)) return diverged(path)
+  const mirror = input.sourceMirrorPath
+  if (!(mirror && stat(mirror)?.isDirectory() && await ancestor(runner, mirror, head, tip)) &&
+      !await ancestor(runner, path, head, tip)) return diverged(path)
   return { path, state: 'behind', detail: 'The backup folder can be fast-forwarded.' }
 }
 
@@ -177,7 +180,8 @@ export async function updateBackupFolder(input: Update): Promise<BackupFolderSta
   const beforeMerge = await check(input, repoUrl, branch)
   if (typeof beforeMerge !== 'string') return beforeMerge
   if (beforeMerge !== head) return diverged(path)
-  const merge = await git(runner, path, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', 'FETCH_HEAD')
+  const merge = await git(runner, path, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore',
+    '--no-squash', '--commit', tip)
   if (merge.exitCode) return conflict(path, 'Git could not fast-forward safely. Check for files in the way.')
   return inspectBackupFolder({ ...input, expectedRepoUrl: repoUrl, expectedBranch: branch, expectedHeadCommit: tip })
 }

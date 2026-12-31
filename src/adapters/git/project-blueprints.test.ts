@@ -13,7 +13,7 @@ import { createGitRunner, createProcessRunner } from './runner.ts'
 const repoUrl = 'https://git.example.com/team/test.git'
 
 function setup(t: TestContext) {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), 'menagerie-test-'))
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'menagerie-test-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const config = join(root, 'gitconfig')
   const bare = join(root, 'test.git')
@@ -101,6 +101,39 @@ test('lists committed bots in order and reads the requested branch without touch
   assert.deepEqual(bot.tools, [{ kind: 'command', name: 'review', command: 'review' }])
   assert.equal((await readProjectBlueprint({ ...input, baseRef: 'other' })).soul, 'Other branch')
   assert.deepEqual(snapshot(project.path), before)
+})
+
+test('a colliding tag cannot shadow a local or remote branch', async t => {
+  const { run, add, commit, input, project, runner } = setup(t)
+  const folder = add('otto')
+  commit()
+  run('tag', 'main')
+  writeFileSync(join(folder, 'SOUL.md'), 'Local branch')
+  run('commit', '-am', 'new soul')
+  assert.equal((await readProjectBlueprint(input)).soul, 'Local branch')
+  assert.equal((await readProjectBlueprint({ ...input, baseRef: 'refs/tags/main' })).soul, 'Original\n')
+  assert.equal((await listProjectBlueprints({ projects: [project], runner }))[0]?.baseRef, 'main')
+  run('push', 'origin', 'HEAD:refs/heads/shared')
+  run('tag', 'shared', 'HEAD~1')
+  assert.equal((await readProjectBlueprint({ ...input, baseRef: 'shared' })).soul, 'Local branch')
+})
+
+test('rejects more than 200 files before spawning any blob readers', async t => {
+  const { add, commit, input, project, runner } = setup(t)
+  const folder = add('otto')
+  for (let i = 0; i < 198; i++) writeFileSync(join(folder, 'skills', 'file-' + i), '')
+  commit()
+  let reads = 0
+  const counting = {
+    ...runner,
+    run: (...args: Parameters<typeof runner.run>) => {
+      if (args[0].args.includes('cat-file')) reads++
+      return runner.run(...args)
+    }
+  }
+  assert.deepEqual(await listProjectBlueprints({ projects: [project], runner: counting }), [])
+  await assert.rejects(readProjectBlueprint({ ...input, runner: counting }), /unsafe bot blueprint/)
+  assert.equal(reads, 0)
 })
 
 test('unsafe bots are rejected independently, including links stored in the Git tree', async t => {

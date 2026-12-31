@@ -419,7 +419,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         const url = valid(parseRepoUrl(source.repoUrl), 'The repository address')
         const slug = source.path.split('/').at(-1) ?? ''
         if (!parseSlug(slug).ok || source.path !== repoPaths.workspaceBlueprint(slug)) {
-          throw new MenagerieError('invalid_input', "This is not a bot's blueprint folder.")
+          throw new MenagerieError('invalid_input', "This is not a bot blueprint folder.")
         }
         await mkdir(root, { recursive: true, mode: 0o700 })
         const { defaultBranch, heads } = await remoteHeads(runner, root, url, options)
@@ -436,10 +436,10 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     publishWorkspaceBlueprint: (input, inputBlueprint, options) =>
       exclusive(async () => {
         const publication = valid(parseWorkspacePublication(input), 'The publication')
-        const blueprint: BotBlueprint = valid(parseBlueprint(inputBlueprint), 'The blueprint')
+        const blueprint: BotBlueprint = valid(parseBlueprint(inputBlueprint), 'The bot blueprint')
         const { botSlug, repoUrl: url, path: folder, baseRef, workspaceBaseRevision: base, branch } = publication
         if (blueprint.manifest.slug !== botSlug || branch === baseRef) {
-          throw new MenagerieError('invalid_input', 'The publication does not match the blueprint.')
+          throw new MenagerieError('invalid_input', 'The publication does not match the bot blueprint.')
         }
         const files = blueprintFiles(folder, blueprint)
         assertPublishable(files, { kind: 'workspace-blueprint', botSlug })
@@ -459,18 +459,18 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         const kept = new Set(files.map((file) => file.path))
         const before = await loadBlueprint(repo, base, botSlug, options)
         if (before?.blocked) {
-          throw new MenagerieError('invalid_config', "The project's blueprint folder is a file or a link, so it was left alone.")
+          throw new MenagerieError('invalid_config', "The project's bot blueprint folder is a file or a link, so it was left alone.")
         }
         const removed = (before?.allowed ?? []).filter((path) => !kept.has(path))
         const tree = await repo.buildTree(base, files, removed, options)
         if (tree === (await repo.treeOf(base, options))) {
-          throw new MenagerieError('invalid_input', 'The project already has this blueprint, so there is nothing to publish.')
+          throw new MenagerieError('invalid_input', 'The project already has this bot blueprint, so there is nothing to publish.')
         }
         // Also catches files already there that must not be, such as a MEMORY.md.
         const after = (await loadBlueprint(repo, tree, botSlug, options))?.result
         if (!after || !after.ok) {
           const reason = after?.issues[0]?.message ?? 'it is missing'
-          throw new MenagerieError('invalid_config', `The project's blueprint folder has a problem: ${reason}`)
+          throw new MenagerieError('invalid_config', `The project's bot blueprint folder has a problem: ${reason}`)
         }
         const title = `Publish the ${botSlug} bot blueprint`
         const commit = await repo.commit(tree, base, title, options)

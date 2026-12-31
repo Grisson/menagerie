@@ -115,6 +115,30 @@ test('extracts first real line from SOUL.md skipping headings, comments, code bl
     }),
     'Audits SQL migrations before merge.'
   )
+
+  // Blockquoted code fences (``` and ~~~) must be skipped rather than returning fence info strings.
+  const quotedFences = [
+    '# Piper',
+    '> ~~~js',
+    '> const ignored = true',
+    '> ~~~',
+    '> ```ts',
+    '> export const alsoIgnored = 1',
+    '> ```',
+    '> > ~~~sh',
+    '> > echo nested-ignored',
+    '',
+    'Summarizes release notes accurately.'
+  ].join('\n')
+  assert.equal(
+    resolveBotPurpose({
+      draftPurpose: null,
+      existingPurpose: null,
+      soulMarkdown: quotedFences,
+      botName: 'Piper'
+    }),
+    'Summarizes release notes accurately.'
+  )
 })
 
 test('caps extracted SOUL.md purpose cleanly at 200 characters without splitting surrogate pairs', () => {

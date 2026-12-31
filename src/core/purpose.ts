@@ -59,24 +59,45 @@ function stripLeadingMarkdownMarkers(line: string): string {
   return current
 }
 
+function stripBlockquotePrefix(raw: string): { quoteDepth: number; rest: string } {
+  let rest = raw
+  let quoteDepth = 0
+  while (true) {
+    const match = /^\s*>\s?(.*)$/.exec(rest)
+    if (!match) break
+    quoteDepth += 1
+    rest = match[1]!
+  }
+  return { quoteDepth, rest }
+}
+
 function extractPurposeFromSoul(soulMarkdown: string): string | null {
   const lines = soulMarkdown.replace(/\r\n?/g, '\n').split('\n')
   let fenceChar: '`' | '~' | null = null
   let fenceLength = 0
+  let fenceQuoteDepth = 0
   let inHtmlComment = false
 
   for (const rawLine of lines) {
     if (fenceChar !== null) {
-      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(rawLine)
-      if (
-        closeMatch &&
-        closeMatch[1]![0] === fenceChar &&
-        closeMatch[1]!.length >= fenceLength
-      ) {
-        fenceChar = null
-        fenceLength = 0
+      const { quoteDepth, rest } = stripBlockquotePrefix(rawLine)
+      if (quoteDepth >= fenceQuoteDepth) {
+        const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(rest)
+        if (
+          closeMatch &&
+          closeMatch[1]![0] === fenceChar &&
+          closeMatch[1]!.length >= fenceLength
+        ) {
+          fenceChar = null
+          fenceLength = 0
+          fenceQuoteDepth = 0
+        }
+        continue
       }
-      continue
+      // Leaving the blockquote automatically closes any code fence opened inside it.
+      fenceChar = null
+      fenceLength = 0
+      fenceQuoteDepth = 0
     }
 
     // Strip HTML comments (both single-line and multi-line) before checking code fences or text.
@@ -104,10 +125,12 @@ function extractPurposeFromSoul(soulMarkdown: string): string | null {
       }
     }
 
-    const fenceMatch = CODE_FENCE.exec(line)
+    const { quoteDepth, rest: unquoted } = stripBlockquotePrefix(line)
+    const fenceMatch = CODE_FENCE.exec(unquoted)
     if (fenceMatch) {
       fenceChar = fenceMatch[1]![0] as '`' | '~'
       fenceLength = fenceMatch[1]!.length
+      fenceQuoteDepth = quoteDepth
       continue
     }
 
@@ -117,6 +140,13 @@ function extractPurposeFromSoul(soulMarkdown: string): string | null {
     }
 
     const stripped = stripLeadingMarkdownMarkers(trimmed)
+    const strippedFence = CODE_FENCE.exec(stripped)
+    if (strippedFence) {
+      fenceChar = strippedFence[1]![0] as '`' | '~'
+      fenceLength = strippedFence[1]!.length
+      fenceQuoteDepth = quoteDepth
+      continue
+    }
     if (stripped === '' || HEADING_LINE.test(stripped) || HORIZONTAL_RULE.test(stripped)) {
       continue
     }

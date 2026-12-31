@@ -73,20 +73,16 @@ export type WorkspaceSourceSnapshot = {
 
 export type BackupFolderState =
   | 'not_created'
-  | 'missing'
   | 'up_to_date'
   | 'behind'
   | 'dirty'
   | 'diverged'
-  | 'wrong_branch'
-  | 'wrong_remote'
-  | 'not_git'
   | 'conflict'
 
 export type BackupFolderStatus = {
   path: string
   state: BackupFolderState
-  detail: string | null
+  detail: string
 }
 
 export type ProjectBlueprintInput = {
@@ -469,19 +465,13 @@ function normalizeWorkspaceSourceForDigest(
 }
 
 function backupFolderWarningMessage(backupFolder: BackupFolderStatus): string {
-  const detail = backupFolder.detail?.trim() ?? ''
+  const detail = backupFolder.detail.trim()
   if (detail !== '') return detail
   switch (backupFolder.state) {
     case 'dirty':
       return `Visible backup folder at ${backupFolder.path} has hand edits and will be left untouched. Run git commit and git push there when you want those edits to join backups.`
     case 'diverged':
       return `Visible backup folder at ${backupFolder.path} has diverged from the private repository and will be left untouched. Run git commit and git push (or reconcile your branch) there when you want those edits to join backups.`
-    case 'wrong_branch':
-      return `Visible backup folder at ${backupFolder.path} is on a different Git branch and will be left untouched.`
-    case 'wrong_remote':
-      return `Visible backup folder at ${backupFolder.path} points to a different Git repository and will be left untouched.`
-    case 'not_git':
-      return `Visible backup folder at ${backupFolder.path} already exists and is not a Git repository, so it will be left untouched.`
     case 'conflict':
       return `Visible backup folder at ${backupFolder.path} conflicts with another folder or repository and will be left untouched.`
     default:
@@ -498,7 +488,7 @@ function planBackupFolderUpdate(params: {
   actions: PlanAction[]
   warnings: string[]
   effects: PlanEffects
-}): { path: string; state: BackupFolderState; mode: 'clone' | 'fast-forward' } | null {
+}): { path: string; state: BackupFolderState; mode: 'clone' | 'fast-forward' | null } | null {
   const {
     settings,
     backupFolder,
@@ -513,9 +503,10 @@ function planBackupFolderUpdate(params: {
     return null
   }
   switch (backupFolder.state) {
-    case 'missing':
     case 'not_created': {
-      if (!canMutate || (!hasHeadCommit && !willPushNewCommit)) return null
+      if (!canMutate || (!hasHeadCommit && !willPushNewCommit)) {
+        return { path: backupFolder.path, state: backupFolder.state, mode: null }
+      }
       effects.backupFolderUpdate = { path: backupFolder.path, mode: 'clone' }
       actions.push({
         id: 'update-backup-folder',
@@ -529,7 +520,9 @@ function planBackupFolderUpdate(params: {
       return { path: backupFolder.path, state: backupFolder.state, mode: 'clone' }
     }
     case 'behind': {
-      if (!canMutate) return null
+      if (!canMutate) {
+        return { path: backupFolder.path, state: backupFolder.state, mode: null }
+      }
       effects.backupFolderUpdate = { path: backupFolder.path, mode: 'fast-forward' }
       actions.push({
         id: 'update-backup-folder',
@@ -543,7 +536,9 @@ function planBackupFolderUpdate(params: {
       return { path: backupFolder.path, state: backupFolder.state, mode: 'fast-forward' }
     }
     case 'up_to_date': {
-      if (!canMutate || !willPushNewCommit) return null
+      if (!canMutate || !willPushNewCommit) {
+        return { path: backupFolder.path, state: backupFolder.state, mode: null }
+      }
       effects.backupFolderUpdate = { path: backupFolder.path, mode: 'fast-forward' }
       actions.push({
         id: 'update-backup-folder',
@@ -558,12 +553,9 @@ function planBackupFolderUpdate(params: {
     }
     case 'dirty':
     case 'diverged':
-    case 'wrong_branch':
-    case 'wrong_remote':
-    case 'not_git':
     case 'conflict': {
       warnings.push(backupFolderWarningMessage(backupFolder))
-      return null
+      return { path: backupFolder.path, state: backupFolder.state, mode: null }
     }
   }
 }
@@ -615,10 +607,22 @@ async function buildConnectPlan(
     })
   }
 
+  const backupFolderDigest = planBackupFolderUpdate({
+    settings: input.settings,
+    backupFolder: input.backupFolder,
+    canMutate: conflicts.length === 0,
+    willPushNewCommit: effects.connectRepoUrl !== null,
+    hasHeadCommit: input.repoStatus !== null && input.repoStatus.headCommit !== null,
+    actions,
+    warnings,
+    effects
+  })
+
   const localDigest = await digestFn({
     kind: 'connect',
     settings: input.settings,
-    repoStatus: input.repoStatus
+    repoStatus: input.repoStatus,
+    ...(backupFolderDigest !== null ? { backupFolder: backupFolderDigest } : {})
   })
 
   const plan: Plan = {
@@ -1123,6 +1127,39 @@ async function buildSavePlan(
   return { plan, digest: await digestFn(plan), effects }
 }
 
+function canReuseBaseForImport(
+  input: PlanInput,
+  botSlug: string,
+  matchedBot: OrcaBot,
+  manifestName: string,
+  importRepoUrl: string
+): boolean {
+  const localBotState = input.localState?.bots.find((b) => b.slug === botSlug) ?? null
+  if (localBotState === null || localBotState.orcaBotId !== matchedBot.id) {
+    return false
+  }
+  const rawBaseManifest = input.baseBotManifests?.[botSlug] ?? null
+  if (
+    rawBaseManifest !== null &&
+    rawBaseManifest.name.toLowerCase() !== manifestName.toLowerCase()
+  ) {
+    return false
+  }
+  // Never reuse a merge base that belongs to a private-repo bot or a different project's bot.
+  const privateBot = input.remoteConfig?.bots.find((b) => b.binding.slug === botSlug) ?? null
+  if (privateBot !== null) {
+    if (privateBot.binding.source.kind !== 'workspace') {
+      return false
+    }
+    const projectSlug = privateBot.binding.source.projectSlug
+    const project = input.remoteConfig?.projects.find((p) => p.slug === projectSlug) ?? null
+    if (project === null || !remotesEqual(project.repoUrl, importRepoUrl)) {
+      return false
+    }
+  }
+  return true
+}
+
 async function planBotApply(params: {
   input: PlanInput
   botSlug: string
@@ -1130,11 +1167,12 @@ async function planBotApply(params: {
   remoteMemory: BotMemory | null
   projectSlugForAction: string | null
   offerMode: 'restore' | 'import'
+  importRepoUrl?: string | null
   digestFn: DigestFn
   actions: PlanAction[]
   conflicts: { path: string; message: string }[]
   effects: PlanEffects
-}): Promise<void> {
+}): Promise<{ matchedBotId: string | null; reusedBase: boolean }> {
   const {
     input,
     botSlug,
@@ -1142,6 +1180,7 @@ async function planBotApply(params: {
     remoteMemory,
     projectSlugForAction,
     offerMode,
+    importRepoUrl = null,
     digestFn,
     actions,
     conflicts,
@@ -1149,12 +1188,17 @@ async function planBotApply(params: {
   } = params
   const manifest = blueprint.manifest
 
-  // Locate existing Orca bot by LocalState id first, then unambiguous case-insensitive name.
-  const localBotState = input.localState?.bots.find((b) => b.slug === botSlug) ?? null
-  let existingBot: OrcaBot | null =
-    localBotState !== null
-      ? (input.orcaBots.find((b) => b.id === localBotState.orcaBotId) ?? null)
-      : null
+  // For restore, locate existing Orca bot by LocalState id first, then unambiguous name.
+  // For direct blueprint import, NEVER match via an unrelated private-repo LocalState slug;
+  // match only by bot name so an unrelated private bot with the same slug is never hijacked.
+  let existingBot: OrcaBot | null = null
+  if (offerMode === 'restore') {
+    const localBotState = input.localState?.bots.find((b) => b.slug === botSlug) ?? null
+    existingBot =
+      localBotState !== null
+        ? (input.orcaBots.find((b) => b.id === localBotState.orcaBotId) ?? null)
+        : null
+  }
 
   if (existingBot === null) {
     const nameMatches = input.orcaBots.filter(
@@ -1165,7 +1209,7 @@ async function planBotApply(params: {
         path: repoPaths.botBinding(botSlug),
         message: `Multiple local Orca bots are named "${manifest.name}"; cannot match "${botSlug}" unambiguously.`
       })
-      return
+      return { matchedBotId: null, reusedBase: false }
     }
     existingBot = nameMatches[0] ?? null
   }
@@ -1199,7 +1243,7 @@ async function planBotApply(params: {
           : `Create bot "${manifest.name}" (${manifest.agent}) in Orca and accept the offer, then re-run restore to sync files and memory`,
       needsUser: true
     })
-    return
+    return { matchedBotId: null, reusedBase: false }
   }
 
   // Existing bot: local bot files must be readable before planning writes.
@@ -1209,10 +1253,16 @@ async function planBotApply(params: {
       path: repoPaths.botBinding(botSlug),
       message: `Local files for bot "${botSlug}" could not be read.`
     })
-    return
+    return { matchedBotId: existingBot.id, reusedBase: false }
   }
   const localFiles = normalizeLocalBotFiles(localFilesRaw)
-  const baseFiles = resolveEffectiveBaseBotFiles(input, botSlug, existingBot.id)
+  const allowBaseReuse =
+    offerMode === 'restore' ||
+    (importRepoUrl !== null &&
+      canReuseBaseForImport(input, botSlug, existingBot, manifest.name, importRepoUrl))
+  const baseFiles = allowBaseReuse
+    ? resolveEffectiveBaseBotFiles(input, botSlug, existingBot.id)
+    : null
 
   // Exact raw digest matching `BotFileStore.write`'s `digestOf(read(...))` check.
   const expectedLocalDigest = await digestFn(localFilesRaw)
@@ -1279,7 +1329,9 @@ async function planBotApply(params: {
     }
   }
 
-  const baseManifest = resolveEffectiveBaseBotManifest(input, botSlug, existingBot.id)
+  const baseManifest = allowBaseReuse
+    ? resolveEffectiveBaseBotManifest(input, botSlug, existingBot.id)
+    : null
 
   // Launch settings (agent / model / effort).
   // `orca bot list` reports `agent` but not `model`/`effort`. When `agent` matches, skip
@@ -1313,12 +1365,13 @@ async function planBotApply(params: {
   const existingToolsLower = new Set(
     (input.localBotTools[existingBot.id] ?? []).map((name) => name.toLowerCase())
   )
-  const toolsToAdd = manifest.tools
-    .filter((tool) => !existingToolsLower.has(tool.name.toLowerCase()))
-    .map((tool) => ({
-      name: tool.name,
-      target: tool.kind === 'url' ? tool.url : tool.command
-    }))
+  const missingTools = manifest.tools.filter(
+    (tool) => !existingToolsLower.has(tool.name.toLowerCase())
+  )
+  const toolsToAdd = missingTools.map((tool) => ({
+    name: tool.name,
+    target: tool.kind === 'url' ? tool.url : tool.command
+  }))
 
   const forgetFacts = memIndexMerge?.forgetFacts ?? []
 
@@ -1406,14 +1459,16 @@ async function planBotApply(params: {
     })
   }
 
-  for (const tool of toolsToAdd) {
+  for (const tool of missingTools) {
+    const targetDetail =
+      tool.kind === 'command' ? `command: ${tool.command}` : `url: ${tool.url}`
     actions.push({
       id: `add-bot-tool:${botSlug}:${tool.name.toLowerCase()}`,
       kind: 'add-bot-tool',
       projectSlug: projectSlugForAction,
       botSlug,
       paths: [],
-      summary: `Add tool "${tool.name}" to bot "${existingBot.name}"`,
+      summary: `Add tool "${tool.name}" (${targetDetail}) to bot "${existingBot.name}"`,
       needsUser: false
     })
   }
@@ -1433,6 +1488,8 @@ async function planBotApply(params: {
       needsUser: false
     })
   }
+
+  return { matchedBotId: existingBot.id, reusedBase: allowBaseReuse }
 }
 
 async function buildImportBlueprintPlan(
@@ -1510,18 +1567,32 @@ async function buildImportBlueprintPlan(
     'Bot memory (MEMORY.md and memory/) is never imported from a bot blueprint and stays local on this computer.'
   )
 
-  await planBotApply({
+  const applyOutcome = await planBotApply({
     input,
     botSlug: request.botSlug,
     blueprint,
     remoteMemory: null,
     projectSlugForAction: null,
     offerMode: 'import',
+    importRepoUrl: request.repoUrl,
     digestFn,
     actions,
     conflicts,
     effects
   })
+
+  const effectiveBaseFiles =
+    applyOutcome.reusedBase &&
+    input.baseBotFiles[request.botSlug] !== undefined &&
+    input.baseBotFiles[request.botSlug] !== null
+      ? normalizeLocalBotFiles(input.baseBotFiles[request.botSlug]!)
+      : null
+  const effectiveBaseManifest =
+    applyOutcome.reusedBase &&
+    input.baseBotManifests?.[request.botSlug] !== undefined &&
+    input.baseBotManifests?.[request.botSlug] !== null
+      ? normalizeManifest(input.baseBotManifests[request.botSlug]!)
+      : null
 
   const localDigest = await digestFn({
     kind: 'import-blueprint',
@@ -1534,7 +1605,7 @@ async function buildImportBlueprintPlan(
       revision: projectBlueprint.revision ?? null,
       blueprint
     },
-    localState: input.localState,
+    matchedBotId: applyOutcome.matchedBotId,
     orcaBots: [...input.orcaBots].sort((a, b) => compareStrings(a.id, b.id)),
     localBotFiles: Object.keys(input.localBotFiles)
       .sort(compareStrings)
@@ -1542,16 +1613,8 @@ async function buildImportBlueprintPlan(
     localBotTools: Object.keys(input.localBotTools)
       .sort(compareStrings)
       .map((id) => ({ id, tools: sortStrings(input.localBotTools[id] ?? []) })),
-    baseBotFiles:
-      input.baseBotFiles[request.botSlug] === undefined ||
-      input.baseBotFiles[request.botSlug] === null
-        ? null
-        : normalizeLocalBotFiles(input.baseBotFiles[request.botSlug]!),
-    baseBotManifest:
-      input.baseBotManifests?.[request.botSlug] === undefined ||
-      input.baseBotManifests?.[request.botSlug] === null
-        ? null
-        : normalizeManifest(input.baseBotManifests[request.botSlug]!)
+    baseBotFiles: effectiveBaseFiles,
+    baseBotManifest: effectiveBaseManifest
   })
 
   const plan: Plan = {

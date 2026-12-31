@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { mockHost, mountWorker } from 'orca/testing'
 import { createProcessRunner, type ExecRequest, type ProcessRunner } from '../../src/adapters/git/runner.ts'
-import { planDigest, type BotManifest, type JobRecord, type PlanRequest } from '../../src/core/model.ts'
+import { parseBotManifest, planDigest, type BotManifestDraft, type BotManifest, type JobRecord, type PlanRequest } from '../../src/core/model.ts'
 import type { Reply } from '../../src/protocol.ts'
 import activate, { register } from '../../src/worker.ts'
 
@@ -35,7 +35,7 @@ const manifest: BotManifest = {
   effort: 'high', codeWork: 'workers', questions: 'needs-you',
   tools: [{ kind: 'command', name: 'watering-can', command: 'npx -y @example/watering-can' }]
 }
-const saveBot = (bot: BotManifest | null = manifest): PlanRequest => ({
+const saveBot = (bot: BotManifestDraft | null = manifest): PlanRequest => ({
   kind: 'save', projects: [], bots: [{ slug: 'fern', orcaBotId: 'fern-id', manifest: bot, source: { kind: 'private' } }]
 })
 const publishBot: PlanRequest = {
@@ -78,7 +78,7 @@ function fingerprint(folder: string) {
 }
 
 type Bot = { id: string; name: string; agent: string; tools: string[]; settings: Record<string, string> }
-type Repo = { id: string; path: string; remoteUrl: string }
+type Repo = { baseRef?: string; id: string; path: string; remoteUrl: string }
 
 function createWorld(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'menagerie-e2e-')))
@@ -164,8 +164,8 @@ async function createMachine(t: TestContext, world: World, name: string, options
     const flags: Record<string, string> = {}
     args.forEach((arg, i) => { if (arg.startsWith('--')) flags[arg.slice(2)] = args[i + 1] })
     const bot = orca.bots.find(item => item.name === flags.bot)
-    const row = ({ id, path, remoteUrl }: Repo) =>
-      ({ id, path, displayName: basename(path), kind: 'git', gitRemoteIdentity: { remoteUrl } })
+    const row = ({ id, path, remoteUrl, baseRef }: Repo) =>
+      ({ id, path, baseRef, displayName: basename(path), kind: 'git', gitRemoteIdentity: { remoteUrl } })
     const command = args.slice(0, args[2] === 'add' || args[2] === 'forget' ? 3 : 2).join(' ')
     switch (command) {
       case 'repo list': return reply({ repos: orca.repos.map(row) })
@@ -246,7 +246,9 @@ async function createMachine(t: TestContext, world: World, name: string, options
 
   const host = mockHost({ settings: { privateRepoUrl: PRIVATE, projectsRoot, orcaCliPath: process.execPath },
     storage: options.earlier?.storage ?? {} })
-  const worker = await mountWorker({ default: orca => register(orca, { userData, botsRoot, runner, cliRunner }) }, { host })
+  const overrides: Record<string, string | null> = {}
+  const worker = await mountWorker({ default: orca => register({ ...orca, settings: { ...orca.settings,
+    get: async () => ({ ...await orca.settings.get(), ...overrides }) } }, { userData, botsRoot, runner, cliRunner }) }, { host })
   t.after(async () => {
     await worker.deactivate()
     assert.deepEqual(worker.refusals, [])
@@ -281,7 +283,7 @@ async function createMachine(t: TestContext, world: World, name: string, options
     return plan
   }
   const folder = botFolder('fern-id')
-  return { name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot, preview,
+  return { overrides, name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot, preview,
     start, finish, apply, refused,
     read: (path: string) => readFileSync(join(folder, path), 'utf8'),
     write: (files: Record<string, string | Buffer>) => write(folder, files),
@@ -724,7 +726,7 @@ esac
   assert.deepEqual([status.repo, status.configIssues], [null, []])
   assert.deepEqual(status.bots.map(bot => [bot.name, bot.state]), [['Fern', 'not_saved']])
   const checks = value(await worker.request('doctor.run')).checks
-  assert.deepEqual(checks.map(check => [check.id, check.result]), [['settings', 'warning'], ['orca', 'ok'], ['git', 'ok']])
+  assert.deepEqual(checks.map(check => [check.id, check.result]), [['settings', 'warning'], ['orca', 'ok'], ['git', 'ok'], ['backup-folder', 'ok']])
   assert.equal(existsSync(join(home, '.orca')), false)
 })
 
@@ -749,4 +751,179 @@ test('the source has no database access and only known imports, and the examples
       assert.match(host, /(?:^|\.)example\.com$/, path)
     }
   }
+})
+
+test('Connect creates an empty visible clone, Save advances it and Check setup tracks changes', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const status = async () => value(await a.worker.request('status.get')).backupFolder
+  const check = async () => value(await a.worker.request('doctor.run')).checks.find(c => c.label === 'Backup folder')!
+  assert.equal(await status(), null)
+  assert.match((await check()).detail!, /not configured/)
+  const parent = a.overrides.backupParentDir = join(a.home, 'backup')
+  const path = join(parent, 'private')
+  assert.equal((await status())?.state, 'not_created')
+  assert.ok((await a.preview(CONNECT)).plan.actions.some(action => action.kind === 'update-backup-folder'))
+  const connected = await a.apply(CONNECT)
+  assert.equal(connected.progress, null, JSON.stringify(connected))
+  assert.equal(world.git(path, 'config', '--get', 'remote.origin.url'), PRIVATE)
+  a.addBot({ 'SOUL.md': SOUL })
+  for (const soul of [SOUL, SOUL + 'More instructions.\n']) {
+    a.write({ 'SOUL.md': soul })
+    const saved = await a.apply(saveBot())
+    assert.equal(saved.progress, null, JSON.stringify(saved))
+    assert.equal(world.git(path, 'rev-parse', 'HEAD'), world.git(world.bare(PRIVATE), 'rev-parse', 'main'))
+    assert.equal((await status())?.state, 'up_to_date')
+    assert.equal((await check()).result, 'ok')
+  }
+  const b = await createMachine(t, world, 'b')
+  await b.apply(CONNECT)
+  b.addBot()
+  await b.apply(RESTORE)
+  b.write({ 'SOUL.md': 'Changed on B.\n' })
+  await b.apply(saveBot(null))
+  assert.equal((await status())?.state, 'behind')
+  await a.apply(RESTORE)
+  assert.equal((await status())?.state, 'up_to_date')
+  a.write({ 'SOUL.md': 'New on A.\n' })
+  const { digest } = await a.preview(saveBot(null))
+  write(path, { 'late.txt': 'mine' })
+  const before = fingerprint(path)
+  const job = await a.finish(value(await a.start(digest)))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.match(job.progress!.message, /Backup folder left alone/)
+  assert.equal((await check()).result, 'warning')
+  assert.deepEqual(fingerprint(path), before)
+  a.overrides.backupParentDir = ''
+  assert.equal(await status(), null)
+  assert.deepEqual(fingerprint(path), before)
+})
+
+test('a missing purpose round trips through a v1 manifest and an offered bot', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+  a.addBot({ 'SOUL.md': SOUL })
+  await a.apply(CONNECT)
+  await a.apply(saveBot({ ...manifest, purpose: null }))
+  const saved = parseBotManifest(JSON.parse(world.show(PRIVATE, 'bots/fern/blueprint/bot.json')))
+  assert.ok(saved.ok)
+  assert.equal(saved.value.purpose, PURPOSE)
+  await b.apply(CONNECT)
+  await b.apply(RESTORE)
+  assert.equal(b.orca.offers[0].purpose, PURPOSE)
+  b.addBot()
+  await b.apply(RESTORE)
+  assert.equal(b.read('SOUL.md'), SOUL)
+  assert.deepEqual((await b.preview(RESTORE)).plan.actions, [])
+})
+
+test('a contributor imports committed files without private settings and stale approvals never write', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  a.state.visibility = 'public'
+  const project = world.clone(TEAPOT, join(a.home, 'teapot'))
+  a.addRepo(project)
+  a.orca.repos[0].baseRef = 'origin/main'
+  const folder = join(project, '.menagerie/bots/fern')
+  write(folder, { 'bot.json': JSON.stringify(manifest), 'SOUL.md': SOUL, 'skills/grow/SKILL.md': 'Grow.\n' })
+  world.commit(project, 'Share Fern')
+  const shared = async () => value(await a.worker.request('status.get')).projectBlueprints
+  const [item] = await shared()
+  assert.equal(item.baseRef, 'main')
+  assert.equal(item.botSlug, 'fern')
+  assert.equal(item.installedLocally, false)
+  const request: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT.slice(0, -4), baseRef: 'main', botSlug: 'fern' }
+  const { plan } = await a.preview(request)
+  const warnings = plan.warnings.join(' ')
+  for (const text of ['skills/grow/SKILL.md', 'SOUL.md', manifest.tools[0].name, 'npx -y', 'stays local']) {
+    assert.ok(warnings.includes(text), warnings)
+  }
+  await a.apply(request)
+  assert.equal(a.orca.offers[0].purpose, PURPOSE)
+  a.addBot({ 'SOUL.md': PURPOSE, 'MEMORY.md': MEMORY, 'memory/data': Buffer.from([255, 0, 1]) })
+  const memory = fingerprint(join(a.folder, 'memory'))
+  assert.equal((await shared())[0].installedLocally, true)
+  for (const changed of ['project', 'bot']) {
+    const { digest } = await a.preview(request)
+    if (changed === 'project') {
+      write(folder, { 'SOUL.md': SOUL + 'Changed.\n' })
+      world.commit(project, 'Update instructions')
+    } else a.write({ 'skills/mine/SKILL.md': 'A local skill.\n' })
+    const before = a.snapshot()
+    const job = await a.finish(value(await a.start(digest)))
+    assert.equal(job.error?.code, 'conflict', JSON.stringify(job))
+    assert.deepEqual(a.snapshot(), before)
+  }
+  const before = fingerprint(project)
+  assert.ok((await a.preview(request)).plan.actions.some(action => action.needsUser && /Bot Settings/.test(action.summary)))
+  const job = await a.apply(request)
+  assert.deepEqual(job.publications, [])
+  assert.deepEqual(fingerprint(project), before)
+  assert.equal(a.read('SOUL.md'), SOUL + 'Changed.\n')
+  assert.equal(a.read('skills/grow/SKILL.md'), 'Grow.\n')
+  assert.equal(a.read('MEMORY.md'), MEMORY)
+  assert.deepEqual(fingerprint(join(a.folder, 'memory')), memory)
+  assert.equal(a.orca.bots[0].settings.model, manifest.model)
+  assert.deepEqual(a.orca.bots[0].tools, ['watering-can'])
+  assert.equal(world.refs(PRIVATE), '')
+})
+
+for (const change of ['tracked edit', 'untracked file', 'unpushed commit']) {
+  test('every visible backup byte survives status, Save and Restore despite ' + change, async t => {
+    const { world, a, b } = await createPair(t)
+    const parent = a.overrides.backupParentDir = join(a.home, 'backups')
+    const path = join(parent, 'private')
+    await a.apply(CONNECT)
+    if (change === 'tracked edit') write(path, { 'menagerie.json': 'hand edited' })
+    else write(path, { 'mine.bin': Buffer.from([0, 1, 255]) })
+    if (change === 'unpushed commit') {
+      world.git(path, 'add', 'mine.bin')
+      world.git(path, 'commit', '-m', 'Local only')
+    }
+    const before = fingerprint(path)
+    assert.ok(Object.keys(before).includes(join('.git', 'HEAD')))
+    const unchanged = () => assert.deepEqual(fingerprint(path), before)
+    for (const request of [saveBot(null), RESTORE]) {
+      if (request.kind === 'save') a.write({ 'SOUL.md': 'New instructions.\n' })
+      else {
+        await b.apply(RESTORE)
+        b.write({ 'SOUL.md': 'From B.\n' })
+        await b.apply(saveBot(null))
+      }
+      const status = value(await a.worker.request('status.get'))
+      assert.equal(status.backupFolder?.state, change === 'unpushed commit' ? 'diverged' : 'dirty')
+      unchanged()
+      const { plan, digest } = await a.preview(request)
+      assert.deepEqual(plan.conflicts, [])
+      assert.ok(plan.warnings.includes(status.backupFolder!.detail))
+      unchanged()
+      const job = await a.finish(value(await a.start(digest)))
+      assert.equal(job.status, 'succeeded', JSON.stringify(job))
+      assert.match(job.progress!.message, /Backup folder left alone/)
+      unchanged()
+    }
+    assert.equal(a.read('SOUL.md'), 'From B.\n')
+  })
+}
+
+test('a visible edit during the private push leaves the approved Save successful', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const parent = a.overrides.backupParentDir = join(a.home, 'backup')
+  const path = join(parent, 'private')
+  await a.apply(CONNECT)
+  a.addBot()
+  let duringPush: ReturnType<typeof fingerprint> | null = null
+  a.state.before = request => {
+    if (!request.args.includes('push')) return
+    write(path, { 'late.txt': 'mine' })
+    duringPush = fingerprint(path)
+  }
+  const job = await a.apply(saveBot())
+  assert.ok(duringPush)
+  assert.match(job.progress!.message, /Backup folder left alone/)
+  assert.deepEqual(fingerprint(path), duringPush)
+  assert.ok(world.files(PRIVATE).includes('bots/fern/blueprint/bot.json'))
 })

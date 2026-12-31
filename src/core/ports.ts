@@ -114,6 +114,7 @@ export type OrcaRepo = {
   name: string
   path: string
   kind: 'git' | 'folder'
+  baseRef?: string
   /** `gitRemoteIdentity?.remoteUrl ?? null` */
   remoteUrl: string | null
 }

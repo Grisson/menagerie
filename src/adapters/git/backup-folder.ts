@@ -10,7 +10,7 @@ import { gitFailure } from './runner.ts'
 
 type Folder = { targetPath: string; runner: GitRunner; sourceMirrorPath?: string | null }
 type Inspect = Folder & { expectedRepoUrl: string; expectedBranch: string; expectedHeadCommit: string | null }
-type Update = Folder & { repoUrl: string; branch: string }
+type Update = Folder & { repoUrl: string; branch: string; emptyMirror?: boolean }
 
 const settings = [
   'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'gc.auto=0', 'maintenance.auto=false',
@@ -100,6 +100,10 @@ async function check({ targetPath: path, runner }: Folder, url: string, branch: 
     return conflict(path, 'Git may be hiding changes in this folder. Check the tracked files before updating.')
   }
   const head = await run('rev-parse', '--verify', 'HEAD')
+  // Only accept an unborn branch in a clone we made before the first Save.
+  if (head.exitCode && !tracked.stdout && (await run('config', '--local', '--get',
+    'menagerie.emptyBranch')).stdout.trimEnd() === branch &&
+    (await run('show-ref', '--verify', '--quiet', 'refs/heads/' + branch)).exitCode === 1) return ''
   if (head.exitCode || !commit.test(head.stdout.trimEnd())) return conflict(path, 'This folder has no readable commit.')
   return head.stdout.trimEnd()
 }
@@ -113,6 +117,7 @@ export async function inspectBackupFolder(input: Inspect): Promise<BackupFolderS
   const { runner, targetPath: path, expectedHeadCommit: tip } = input
   const head = await check(input, input.expectedRepoUrl, input.expectedBranch)
   if (typeof head !== 'string') return head
+  if (!head) return tip ? { path, state: 'behind', detail: 'The first backup is ready.' } : synced(path)
   if (head === tip) return synced(path)
   if (!tip || !commit.test(tip)) return diverged(path)
   const mirror = input.sourceMirrorPath
@@ -121,7 +126,7 @@ export async function inspectBackupFolder(input: Inspect): Promise<BackupFolderS
   return { path, state: 'behind', detail: 'The backup folder can be fast-forwarded.' }
 }
 
-async function clone({ targetPath: path, runner, branch, repoUrl, sourceMirrorPath }: Update) {
+async function clone({ targetPath: path, runner, branch, repoUrl, sourceMirrorPath, emptyMirror }: Update) {
   const parent = dirname(path)
   await mkdir(parent, { recursive: true })
   const changed = conflict(path, 'The backup folder appeared during setup. It was left alone.')
@@ -129,8 +134,12 @@ async function clone({ targetPath: path, runner, branch, repoUrl, sourceMirrorPa
   const temp = await mkdtemp(join(parent, '.menagerie-clone-'))
   let moved = false
   try {
-    await must(runner, parent, 'clone', '--template=', '--no-local', '--single-branch', '--branch', branch,
-      '--no-recurse-submodules', '--', sourceMirrorPath ?? repoUrl, temp)
+    await must(runner, parent, 'clone', '--template=', '--no-local', '--single-branch',
+      ...(emptyMirror ? [] : ['--branch', branch]), '--no-recurse-submodules', '--', sourceMirrorPath ?? repoUrl, temp)
+    if (emptyMirror) {
+      await must(runner, temp, 'symbolic-ref', 'HEAD', 'refs/heads/' + branch)
+      await must(runner, temp, 'config', 'menagerie.emptyBranch', branch)
+    }
     if (sourceMirrorPath) await must(runner, temp, 'remote', 'set-url', 'origin', repoUrl)
     const head = await check({ runner, targetPath: temp }, repoUrl, branch)
     if (typeof head !== 'string') return conflict(path, 'Git could not prepare a clean backup folder.')
@@ -161,9 +170,9 @@ export async function updateBackupFolder(input: Update): Promise<BackupFolderSta
   if (!commit.test(tip)) return diverged(path)
 
   // Even FETCH_HEAD and remote-tracking refs must stay byte-identical on divergence.
-  if ((await git(runner, path, 'cat-file', '-e', tip)).exitCode === 0) {
+  if (head && (await git(runner, path, 'cat-file', '-e', tip)).exitCode === 0) {
     if (!await ancestor(runner, path, head, tip)) return diverged(path)
-  } else {
+  } else if (head) {
     const temp = await mkdtemp(join(dirname(path), '.menagerie-check-'))
     try {
       await must(runner, dirname(path), 'clone', '--bare', '--reference', path, '--template=', '--no-local', '--single-branch',
@@ -178,7 +187,7 @@ export async function updateBackupFolder(input: Update): Promise<BackupFolderSta
   if (current !== head) return diverged(path)
   await must(runner, path, 'fetch', '--no-tags', '--no-recurse-submodules', 'origin', ref)
   if (await must(runner, path, 'rev-parse', '--verify', 'FETCH_HEAD') !== tip ||
-      !await ancestor(runner, path, head, tip)) return diverged(path)
+      (head && !await ancestor(runner, path, head, tip))) return diverged(path)
   const beforeMerge = await check(input, repoUrl, branch)
   if (typeof beforeMerge !== 'string') return beforeMerge
   if (beforeMerge !== head) return diverged(path)

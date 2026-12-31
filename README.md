@@ -27,7 +27,11 @@ Menagerie saves your project list and your bots to a private repo you control. T
 
 **Want to see your backups as normal files?** Set a **Backup folder location** in Menagerie's settings. Menagerie then keeps a visible copy of your backup repo inside that folder. This is optional. Leave it blank for no visible copy.
 
-It is not the same as your **Projects folder**:
+For example, if your repo is called `my-backups.git`, Menagerie creates a folder called `my-backups` inside the location you choose. **Connect** can create an empty copy before your first **Save**. Changing or clearing the setting leaves the old copy where it is.
+
+After connecting, look under **Sync**. Choose **Preview folder setup** if the copy is missing, or **Preview folder update** if it is behind. Review and approve the change. **Save** and **Restore** can also update the copy when Git can bring it up to date without replacing your edits.
+
+The two folder settings serve different purposes.
 
 | Setting | What goes there |
 | --- | --- |
@@ -52,9 +56,9 @@ A **bot blueprint** is a bot's instructions, skills and settings, stored inside 
 
 **To share a bot:** connect your private backup repo, open **Save**, choose the bot, and turn on **Publish a bot blueprint**. Menagerie puts the blueprint on a new branch (a separate copy of the project where changes can be reviewed). It does not touch your project folder or current branch. If you use GitHub and its `gh` tool is signed in, Menagerie also opens a **pull request**, which asks your team to accept the change. Otherwise, open one yourself from that branch.
 
-**To use a shared bot:** you do not need a private backup repo.
+**To use a shared bot:** you can leave both **Private repository URL** and **Projects folder** blank.
 
-1. Add the project to Orca, if it is not there yet.
+1. Add the project to Orca and bring its local branch up to date. Menagerie reads committed files from the project’s base branch, or the current branch when no base branch is set.
 2. Open **Menagerie** → **Sync**, and click **Check Status**. Bots shared by your projects appear under **Shared bot blueprints**.
 3. Click **Preview import**. Check the files and tool commands, and only continue if you trust the project.
 4. Approve and apply. If Orca needs you to create or accept the bot first, do that, then import it again to add its files.
@@ -125,8 +129,8 @@ Because Menagerie never copies logins, do these once per machine (after Git sign
 
 ## Troubleshooting
 
-- **Start with Check setup:** It checks Git, Orca, your settings and repo privacy. Open the **Check setup** tab, or run the command **Menagerie: Check Setup**.
-- **A shared bot does not appear?** Make sure the project is in Orca and its blueprint has been merged (accepted into the project's main branch). Then click **Check Status**.
+- **Start with Check setup:** It checks Git, Orca, your settings, repo privacy and the optional backup folder. Open the **Check setup** tab, or run the command **Menagerie: Check Setup**.
+- **A shared bot does not appear?** Make sure the project is in Orca and its blueprint has been merged (accepted into the project's main branch). Update your local copy of that branch, then click **Check Status**.
 - **The backup folder shows a warning?** Menagerie found edits or a different setup there and left the folder alone. See [Back up your own setup](#1-back-up-your-own-setup-private-backup-repo).
 - **Linux `orca` command opens a screen reader:** Ubuntu and other Linux systems ship a screen reader at `/usr/bin/orca`. Menagerie skips it automatically. Use `orca-ide` in a regular terminal, or set **Orca CLI path** in Menagerie's settings if auto-detection fails.
 - **Need an old bot file back?** Menagerie saves a backup before overwriting any bot file under `~/.local/share/menagerie/backups` (Linux), `~/Library/Application Support/menagerie/backups` (macOS), or `%LOCALAPPDATA%\menagerie\backups` (Windows).

@@ -5,10 +5,10 @@ import { createJournal } from './adapters/files/journal.ts'
 import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parsePlanRequest, parseRepoUrl,
   type JobRecord, type PlanRequest } from './core/model.ts'
 import { execute } from './jobs/execute.ts'
-import { prepare } from './jobs/plan.ts'
+import { bareBranch, prepare } from './jobs/plan.ts'
 import { checkCancelled, defaults, failure, runtime, valid, type Dependencies } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
-import type { Reply } from './protocol.ts'
+import type { BackupFolderStatus, Reply } from './protocol.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -16,7 +16,7 @@ declare module 'orca' {
   }
 }
 
-type Preview = { request: PlanRequest; digest: string; shortId: string }
+type Preview = { folder: BackupFolderStatus | null; request: PlanRequest; digest: string; shortId: string }
 
 function stale(): never {
   throw new MenagerieError('plan_stale', 'Review a new plan before applying changes.', true)
@@ -114,11 +114,14 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     return journal.withLock(async () => {
       preview = null
       const request = valid(parsePlanRequest(input))
+      if (request.kind === 'import-blueprint') request.baseRef = bareBranch(request.baseRef)
       const shortId = randomUUID().slice(0, 8)
       const options = { signal: context.signal, onSpawn: null }
-      const { plan, digest } = await prepare(await runtime(orca, deps, options), request, shortId)
+      const { plan, digest, effects, folder } = await prepare(await runtime(orca, deps, options, request), request, shortId)
       checkCancelled(options)
-      if (!plan.conflicts.length && plan.actions.length) preview = { request, shortId, digest }
+      if (!plan.conflicts.length && plan.actions.length) {
+        preview = { request, shortId, digest, folder: effects.backupFolderUpdate ? folder : null }
+      }
       return { plan, digest }
     })
   }))
@@ -166,17 +169,23 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       await persist()
       announced = true
       started({ ...job })
-      const r = await runtime(orca, deps, options)
-      const next = await prepare(r, approved.request, approved.shortId)
+      const r = await runtime(orca, deps, options, approved.request)
+      const next = await prepare(r, approved.request, approved.shortId, approved.folder)
       checkCancelled(options)
-      if (next.digest !== approved.digest) stale()
-      await execute(r, next, async result => {
+      if (next.digest !== approved.digest) {
+        if (approved.request.kind === 'import-blueprint') {
+          throw new MenagerieError('conflict', 'The bot or its blueprint changed. Preview the import again.')
+        }
+        stale()
+      }
+      const note = await execute(r, next, async result => {
         job.publications = [...job.publications, result]
         await persist()
       })
       clearInterval(timer)
       await writes
       if (persistenceError) throw persistenceError
+      if (note) job.progress = { completed: 1, total: 1, message: note }
       job.status = 'succeeded'
     } catch (error) {
       const info = failure(persistenceError ?? error)

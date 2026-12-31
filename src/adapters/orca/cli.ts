@@ -21,7 +21,8 @@ function choices(value: unknown): OrcaBot['choices'] {
 }
 
 function repo(value: unknown): OrcaRepo {
-  const { id, displayName, path, kind, baseRef, gitRemoteIdentity } = object(value)
+  const { id, displayName, path, kind, worktreeBaseRef, baseRef: fallback, gitRemoteIdentity } = object(value)
+  const baseRef = worktreeBaseRef ?? fallback
   if (kind !== 'git' && kind !== 'folder') throw failed()
   const url = gitRemoteIdentity == null ? null : object(gitRemoteIdentity).remoteUrl
   return { id: string(id), name: string(displayName), path: string(path), kind,

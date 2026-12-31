@@ -5,10 +5,10 @@ import { createJournal } from './adapters/files/journal.ts'
 import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parsePlanRequest, parseRepoUrl,
   type JobRecord, type PlanRequest } from './core/model.ts'
 import { execute } from './jobs/execute.ts'
-import { bareBranch, prepare } from './jobs/plan.ts'
+import { bareBranch, prepare, type FolderApproval } from './jobs/plan.ts'
 import { checkCancelled, defaults, failure, runtime, valid, type Dependencies } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
-import type { BackupFolderStatus, Reply } from './protocol.ts'
+import type { Reply } from './protocol.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -16,7 +16,7 @@ declare module 'orca' {
   }
 }
 
-type Preview = { folder: BackupFolderStatus | null; request: PlanRequest; digest: string; shortId: string }
+type Preview = { folder: FolderApproval | null; request: PlanRequest; digest: string; shortId: string }
 
 function stale(): never {
   throw new MenagerieError('plan_stale', 'Review a new plan before applying changes.', true)
@@ -120,7 +120,7 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       const { plan, digest, effects, folder } = await prepare(await runtime(orca, deps, options, request), request, shortId)
       checkCancelled(options)
       if (!plan.conflicts.length && plan.actions.length) {
-        preview = { request, shortId, digest, folder: effects.backupFolderUpdate ? folder : null }
+        preview = { request, shortId, digest, folder: folder && { snapshot: folder, update: !!effects.backupFolderUpdate } }
       }
       return { plan, digest }
     })

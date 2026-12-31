@@ -129,6 +129,8 @@ export type PlanInput = {
   backupFolder?: BackupFolderStatus | null
   /** Optional shared bot blueprint loaded for a direct contributor `import-blueprint` request. */
   projectBlueprint?: ProjectBlueprintInput | null
+  /** Source of a verified merge base loaded from isolated contributor import state. */
+  importBaseProvenance?: Pick<ProjectBlueprintInput, 'repoUrl' | 'baseRef' | 'botSlug'> | null
   /** Optional digest helper; defaults to `model.digestOf` (Web Crypto SHA-256). */
   digestFn?: (value: unknown) => Promise<string>
 }
@@ -1146,11 +1148,12 @@ function canReuseBaseForImport(
   ) {
     return false
   }
-  // Require positive provenance that this bot's saved merge base came from this exact
-  // project blueprint source (canonical repoUrl + baseRef + botSlug). When remoteConfig is
-  // null or does not positively bind this slug to this exact project blueprint, treat base
-  // as null so differing local files raise an explicit both_added conflict instead of
-  // silently overwriting an unrelated bot.
+  const source = input.importBaseProvenance
+  if (source) {
+    return source.botSlug === botSlug && source.baseRef === importBaseRef &&
+      remotesEqual(source.repoUrl, importRepoUrl)
+  }
+  // Private state alone proves nothing without an exact project blueprint binding.
   if (input.remoteConfig === null) {
     return false
   }

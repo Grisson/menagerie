@@ -38,8 +38,10 @@ export function bareBranch(ref: string) {
   return ref.replace(/^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)/, '')
 }
 
+export type FolderApproval = { snapshot: BackupFolderStatus; update: boolean }
+
 export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
-  approvedFolder: BackupFolderStatus | null = null) {
+  approvedFolder: FolderApproval | null = null) {
   const { settings, url, cli, store, options, host } = r
   const importing = request.kind === 'import-blueprint'
   if (importing) {
@@ -135,10 +137,12 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint)
   }
   const folder = importing ? null : await backupFolder(r, repoStatus, orcaRepos, [...targets.values()])
-  // Reproduce the approved digest only when dropping a now-unsafe optional update.
-  // Every other change still invalidates approval.
-  const skip = approvedFolder && folder?.path === approvedFolder.path && unsafe(folder)
-  const input = { projectBlueprint, backupFolder: skip ? approvedFolder : folder,
+  // A folder outside the approved actions cannot invalidate private sync or gain a write.
+  // Keep the current inspection for the job note, but compare the rest of the plan as approved.
+  const skip = approvedFolder && folder?.path === approvedFolder.snapshot.path &&
+    (!approvedFolder.update || unsafe(folder))
+  const importBaseProvenance = r.importSource && r.baseBotFiles[r.importSource.botSlug] ? r.importSource : null
+  const input = { projectBlueprint, importBaseProvenance, backupFolder: skip ? approvedFolder.snapshot : folder,
     request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
     localBotFiles, localBotTools, workspaceSources, existingFolders, ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)

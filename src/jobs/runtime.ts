@@ -59,8 +59,10 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.
   // A contributor import never owns a private bot's merge base, even for identical slugs.
-  const scope = request?.kind === 'import-blueprint'
-    ? canonicalJson(['import', canonicalRemoteKey(request.repoUrl), request.baseRef]) : url ?? ''
+  const importSource = request?.kind === 'import-blueprint'
+    ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug } : null
+  const scope = importSource
+    ? canonicalJson(['import', canonicalRemoteKey(importSource.repoUrl), importSource.baseRef]) : url ?? ''
   const key = createHash('sha256').update(scope).digest('hex')
   const stateKey = 'host-' + key
   const stored = await orca.storage.get(stateKey) as (LocalHostState & { baseBotFiles?: Record<string, LocalBotFiles> }) | null
@@ -133,7 +135,7 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   })
   return {
     git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
-    host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
+    importSource, host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
     cli: createOrcaCli({ ...options, orcaCliPath: settings.orcaCliPath, runner: deps.cliRunner }),
     files: createBotFileStore(deps.userData, deps.botsRoot)
   }

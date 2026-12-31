@@ -10,6 +10,7 @@ export async function execute(r: Runtime, prepared: Prepared,
   published: (result: JobRecord['publications'][number]) => Promise<void>) {
   const { input, effects, url, confirm, botIds, targets } = prepared
   const { request, remoteConfig, workspaceSources } = input
+  const retry = request.kind === 'import-blueprint' ? 'import again' : 'restore again'
   const { options, store, cli, host, baseBotFiles } = r
   const { localState, baseBotManifests, pendingBlueprints } = host
   checkCancelled(options)
@@ -69,7 +70,7 @@ export async function execute(r: Runtime, prepared: Prepared,
       checkCancelled(options)
       try { await cli.offerBot(offer) } catch (error) {
         if (!(error instanceof MenagerieError && error.code === 'orca_cli_failed')) throw error
-        throw new MenagerieError('orca_cli_failed', 'Create the bot in Orca using the checklist, then restore again.')
+        throw new MenagerieError('orca_cli_failed', 'Create the bot in Orca using the checklist, then ' + retry + '.')
       }
     }
   }
@@ -81,7 +82,7 @@ export async function execute(r: Runtime, prepared: Prepared,
       const { botName, orcaBotId, launch, filesToWrite, forgetFacts } = update
       if (filesToWrite || forgetFacts.length) {
         if (await cli.isBotBusy(botName)) {
-          throw new MenagerieError('conflict', 'Wait until the bot is idle, then restore again.', true)
+          throw new MenagerieError('conflict', 'Wait until the bot is idle, then ' + retry + '.', true)
         }
         checkCancelled(options)
         if (filesToWrite) await r.files.write(orcaBotId, filesToWrite, update.expectedLocalDigest)

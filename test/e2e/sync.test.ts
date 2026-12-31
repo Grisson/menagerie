@@ -78,7 +78,7 @@ function fingerprint(folder: string) {
 }
 
 type Bot = { id: string; name: string; agent: string; tools: string[]; settings: Record<string, string> }
-type Repo = { baseRef?: string; id: string; path: string; remoteUrl: string }
+type Repo = { worktreeBaseRef?: string; id: string; path: string; remoteUrl: string }
 
 function createWorld(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'menagerie-e2e-')))
@@ -164,8 +164,8 @@ async function createMachine(t: TestContext, world: World, name: string, options
     const flags: Record<string, string> = {}
     args.forEach((arg, i) => { if (arg.startsWith('--')) flags[arg.slice(2)] = args[i + 1] })
     const bot = orca.bots.find(item => item.name === flags.bot)
-    const row = ({ id, path, remoteUrl, baseRef }: Repo) =>
-      ({ id, path, baseRef, displayName: basename(path), kind: 'git', gitRemoteIdentity: { remoteUrl } })
+    const row = ({ id, path, remoteUrl, worktreeBaseRef }: Repo) =>
+      ({ id, path, worktreeBaseRef, displayName: basename(path), kind: 'git', gitRemoteIdentity: { remoteUrl } })
     const command = args.slice(0, args[2] === 'add' || args[2] === 'forget' ? 3 : 2).join(' ')
     switch (command) {
       case 'repo list': return reply({ repos: orca.repos.map(row) })
@@ -825,10 +825,12 @@ test('a contributor imports committed files without private settings and stale a
   a.state.visibility = 'public'
   const project = world.clone(TEAPOT, join(a.home, 'teapot'))
   a.addRepo(project)
-  a.orca.repos[0].baseRef = 'origin/main'
+  a.orca.repos[0].worktreeBaseRef = 'origin/main'
   const folder = join(project, '.menagerie/bots/fern')
   write(folder, { 'bot.json': JSON.stringify(manifest), 'SOUL.md': SOUL, 'skills/grow/SKILL.md': 'Grow.\n' })
   world.commit(project, 'Share Fern')
+  world.git(project, 'checkout', '-b', 'feature', 'HEAD~1')
+  assert.equal(existsSync(folder), false)
   const shared = async () => value(await a.worker.request('status.get')).projectBlueprints
   const [item] = await shared()
   assert.equal(item.baseRef, 'main')
@@ -848,6 +850,7 @@ test('a contributor imports committed files without private settings and stale a
   for (const changed of ['project', 'bot']) {
     const { digest } = await a.preview(request)
     if (changed === 'project') {
+      world.git(project, 'checkout', 'main')
       write(folder, { 'SOUL.md': SOUL + 'Changed.\n' })
       world.commit(project, 'Update instructions')
     } else a.write({ 'skills/mine/SKILL.md': 'A local skill.\n' })
@@ -926,4 +929,84 @@ test('a visible edit during the private push leaves the approved Save successful
   assert.match(job.progress!.message, /Backup folder left alone/)
   assert.deepEqual(fingerprint(path), duringPush)
   assert.ok(world.files(PRIVATE).includes('bots/fern/blueprint/bot.json'))
+})
+
+test('Restore still applies when a synced folder gains an untracked file after preview', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addBot({ 'SOUL.md': SOUL })
+  await a.apply(CONNECT)
+  await a.apply(saveBot())
+  const b = await createMachine(t, world, 'b')
+  b.addBot()
+  const path = join(b.home, 'private')
+  b.overrides.backupParentDir = b.home
+  await b.apply(CONNECT)
+  assert.equal(value(await b.worker.request('status.get')).backupFolder?.state, 'up_to_date')
+  const { plan, digest } = await b.preview(RESTORE)
+  assert.ok(!plan.actions.some(action => action.kind === 'update-backup-folder'))
+  write(path, { 'mine.bin': Buffer.from([0, 255, 1]) })
+  const before = fingerprint(path)
+  const job = await b.finish(value(await b.start(digest)))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.match(job.progress!.message, /Backup folder left alone/)
+  assert.equal(b.read('SOUL.md'), SOUL)
+  assert.deepEqual(fingerprint(path), before)
+})
+
+test('Save leaves a hand commit made after a dirty folder preview untouched', async t => {
+  const { world, a } = await createPair(t)
+  a.overrides.backupParentDir = a.home
+  const path = join(a.home, 'private')
+  await a.apply(CONNECT)
+  write(path, { 'mine.txt': 'Personal changes' })
+  a.write({ 'SOUL.md': 'New instructions.\n' })
+  assert.equal(value(await a.worker.request('status.get')).backupFolder?.state, 'dirty')
+  const { plan, digest } = await a.preview(saveBot(null))
+  assert.ok(!plan.actions.some(action => action.kind === 'update-backup-folder'))
+  world.git(path, 'add', 'mine.txt')
+  world.git(path, 'commit', '-m', 'Local only')
+  const before = fingerprint(path)
+  const job = await a.finish(value(await a.start(digest)))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.match(job.progress!.message, /Backup folder left alone/)
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), 'New instructions.\n')
+  assert.deepEqual(fingerprint(path), before)
+})
+
+test('only imports from the same project and branch reuse a saved bot base', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const project = world.clone(TEAPOT, join(a.projectsRoot, 'teapot'))
+  a.addRepo(project)
+  const folder = join(project, '.menagerie/bots/fern')
+  write(folder, { 'bot.json': JSON.stringify(manifest), 'SOUL.md': SOUL })
+  world.commit(project, 'First blueprint')
+  const request: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'fern' }
+  a.addBot()
+  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  await a.apply(request)
+  assert.equal(a.read('SOUL.md'), SOUL)
+  assert.deepEqual((await a.preview(request)).plan.actions, [])
+  const next = SOUL + 'Check for rain.\n'
+  write(folder, { 'SOUL.md': next })
+  world.commit(project, 'Revised blueprint')
+  world.git(project, 'branch', 'other')
+  const other = await a.refused({ ...request, baseRef: 'other' })
+  assert.ok(other.conflicts.some(c => c.message.includes('both_added')))
+  const revised = { ...request, repoUrl: TEAPOT.slice(0, -4) }
+  await a.apply(revised)
+  assert.equal(a.read('SOUL.md'), next)
+  const { plan } = await a.preview(request)
+  assert.deepEqual(plan.conflicts, [])
+  assert.deepEqual(plan.actions, [])
+
+  const b = await createMachine(t, world, 'b')
+  b.addRepo(world.clone(TEAPOT, join(b.projectsRoot, 'teapot')))
+  b.addBot({ 'SOUL.md': SOUL })
+  await b.apply(CONNECT)
+  await b.apply(saveBot())
+  const privateBot = await b.refused(request)
+  assert.ok(privateBot.conflicts.some(c => c.message.includes('both_added')))
+  assert.equal(b.read('SOUL.md'), SOUL)
 })

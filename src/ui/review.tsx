@@ -56,13 +56,25 @@ export function Review({ value, busy, apply, back, savedBots }: {
     ])
   ]
   return <Stack>
-    <Heading>{request.kind === 'import-blueprint' ? 'Review bot blueprint import' : 'Review changes'}</Heading>
+    <Heading>{request.kind === 'import-blueprint' ? 'Review bot blueprint import'
+      : request.kind === 'publish-blueprint' ? 'Review bot blueprint publish' : 'Review changes'}</Heading>
     <Text>Nothing has changed yet. Check every page before you approve.</Text>
     {plan.baseCommit && <Text muted>Based on {plan.baseCommit}</Text>}
     {request.kind === 'import-blueprint' && <Callout title={'Shared bot · ' + request.botSlug}>
       <Text>From this project, on branch {request.baseRef}:</Text>
       <Code block>{request.repoUrl}</Code>
       <Text>The files and tool commands it adds are listed below. Bot memory stays on this computer. It is never part of a bot blueprint.</Text>
+    </Callout>}
+    {request.kind === 'publish-blueprint' && <Callout title={'Share a bot · ' + request.botSlug}>
+      <Text>Into this project, on branch {request.baseRef}:</Text>
+      <Code block>{request.projectRepoUrl}</Code>
+      <Text>Files to publish: SOUL.md (instructions), bot.json (settings) and the skills folder.</Text>
+      <Text>{request.bot.manifest
+        ? 'The settings name ' + short(request.bot.manifest.agent, 200) + ' as the agent. Model, effort, work choices and tools are left at Orca’s defaults, even if the project already shares other choices for this bot.'
+        : 'Settings and tools the project already shares for this bot stay the same.'}</Text>
+      <Text>Bot memory (MEMORY.md) stays private on this computer. It is never published.</Text>
+      {!plan.conflicts.length && !plan.actions.length &&
+        <Text weight="semibold">The project already has this version of the bot. There is nothing to publish.</Text>}
     </Callout>}
     {folders.length > 0 && <Callout title="Your visible backup folder">
       <Paged id="folders" items={folders} render={page => page.map(path => <Text key={path}>{short(path)}</Text>)}/>
@@ -82,7 +94,7 @@ export function Review({ value, busy, apply, back, savedBots }: {
     <Paged id="publish" items={plan.workspacePublications} size={2} render={page => page.map(pub =>
       <Callout key={pub.botSlug} tone="warning" title="This project may be public">
         <Text>Anyone with access can read the blueprint for {pub.botSlug}.</Text>
-        <Code block>{pub.repoUrl}</Code>
+        {request.kind !== 'publish-blueprint' && <Code block>{pub.repoUrl}</Code>}
         <Text>{pub.path}</Text>
         <Text>From {pub.branch} into {pub.baseRef}</Text>
         <Text>Starting revision</Text>
@@ -97,7 +109,9 @@ export function Review({ value, busy, apply, back, savedBots }: {
     </Stack>}/>
     {!plan.conflicts.length && rows.length > 0 && <Stack>
       {needsTrust(plan) && <Checkbox label="I trust these bot instructions, skills and tool commands"
-        description="They can change how bots act and run programs on this computer."
+        description={request.kind === 'publish-blueprint'
+          ? 'Anyone who imports this bot will use them. Check that they hold nothing private.'
+          : 'They can change how bots act and run programs on this computer.'}
         checked={read(trusted) === digest} onChange={yes => set(trusted, yes ? digest : null)}/>}
       <Checkbox label="I approve these changes" checked={read(approved) === digest}
         onChange={yes => set(approved, yes ? digest : null)}/>

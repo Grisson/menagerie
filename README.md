@@ -19,7 +19,7 @@ You need **Orca 1.4.328 or newer** and **Git** signed in to your Git host.
    - **Settings:** Private backup configuration, merged **Check setup** (items that need attention, **Connected** / **Connect**, **Backup folder**, **Changes**, and system/privacy checks), and collapsed **Advanced save** for multi-bot or project saves.
 3. To share or import a bot without setting up private backups: open a bot and choose a project on **Sync** to click **Share \<Bot\>**, or open **Restore** and click **Import \<Bot\>** under **Project bot blueprints**.
 
-For personal backups, open the **Settings** tab (or click the compact Settings link on **Sync**), enter your **Private backup repo URL**, and click **Save settings**.
+For personal backups, open the **Settings** tab (or click the compact Settings link on **Sync**), enter your **Private backup repo URL**, and click **Save settings**. Menagerie checks that the repo is private, then connects to it right away.
 
 **Save**, **Restore**, **Share**, **Import**, **Connect**, **Set up backup folder** and **Update backup folder** start with one click. Check your selections first. The job card shows progress, changes, warnings, errors and next steps. If a safety check blocks the action, the card says **Nothing was changed** and lists the problems to fix.
 
@@ -44,9 +44,9 @@ Menagerie saves your project list and your bots to a private repo you control. T
 
 **Want to see your backups as normal files?** Enter a **Backup folder location** on the **Settings** tab. Leave it blank to use Menagerie's default storage without an extra visible copy.
 
-For example, if your repo is called `my-backups.git`, Menagerie creates a folder called `my-backups` inside the location you choose. **Connect** can create an empty copy before your first save. Changing or clearing the setting leaves the old copy where it is.
+For example, if your repo is called `my-backups.git`, Menagerie creates a folder called `my-backups` inside the location you choose. Clicking **Save settings** connects to your repo and creates this copy right away, even if the repo is still empty. Changing or clearing the setting leaves the old copy where it is.
 
-After connecting, look under **Backup folder** on the **Settings** tab. Choose **Set up backup folder** if the copy is missing, or **Update backup folder** if it is behind. Saving and restoring can also update the copy when Git can bring it up to date without replacing your edits.
+If you were offline or Menagerie was busy with another job, finish by hand on the **Settings** tab. Click **Connect** if the repo is not connected yet. Under **Backup folder**, choose **Set up backup folder** if the copy is missing, or **Update backup folder** if it is behind. Saving and restoring can also update the copy when Git can bring it up to date without replacing your edits.
 
 **Can I edit files in the backup folder?** Yes. Menagerie leaves your edits untouched, but they are not in your backups yet. To add them, open a terminal in that folder and run:
 
@@ -57,6 +57,16 @@ git push
 ```
 
 `git commit` records your edits, and `git push` uploads them. Until then, the panel shows a reminder on **Settings** (and a compact Settings link on **Sync**). Saving and restoring keep working. Menagerie's secret scan does not check what you push by hand, so look for passwords and keys first.
+
+**What if a save hits a conflict?** This can happen when the same file changed both on this computer and in your backup. If this computer has the copy you want to keep:
+
+1. Open the bot, go to **Sync** and choose **Private backup**.
+2. Expand **Options** and turn on **Overwrite backup copy**.
+3. Click **Overwrite \<Bot\> in backup**.
+
+This replaces that bot's instructions, skills and memory in your private backup with this computer's copy, instead of combining the two. Your other bots in the backup are not touched. Secret scanning and the private repo check still run, and can still stop the save.
+
+The switch is off by default and works for one save, then turns itself off. To overwrite from a multi-bot save, open **Settings** → **Advanced save**, select the bot and turn on its own **Overwrite backup copy** switch. The switch is only for private backups, not for bots shared through a project.
 
 ### 2. Share a bot with your team (bot blueprints in a project repo)
 
@@ -112,10 +122,10 @@ Menagerie runs as a `trusted-worker` plugin, which means it runs with your norma
 
 1. **Create an empty private repo** (for example on GitHub) for your backups.
 2. In the **Menagerie** sidebar, open the **Settings** tab (or click the Settings link on **Sync**) and paste its address into **Private backup repo URL**. Leave passwords and tokens out of the URL.
-3. If you want a visible copy, enter a **Backup folder location** on the **Settings** tab. Click **Save settings**.
-4. Still on **Settings**, under **Check setup**, verify the repo is private and click **Connect**. Click **Check setup** anytime if you need help connecting or want to inspect **Connected**, **Backup folder**, **Changes**, and system checks.
+3. If you want a visible copy, enter a **Backup folder location** on the **Settings** tab. Click **Save settings**. Menagerie checks that the repo is private, connects to it and creates the visible copy if you asked for one.
+4. Still on **Settings**, look under **Check setup** for **Connected**. If you see **Connect** instead (for example, because you were offline), click it. Click **Check setup** anytime if you need help connecting or want to inspect **Connected**, **Backup folder**, **Changes**, and system checks.
 5. On your main computer, open a bot and go to **Sync**, choose **Private backup** in the **Project** dropdown, and click **Save \<Bot\>** (or **Restore \<Bot\>** to pull updates for that bot). To save multiple bots or your project list at once, open **Settings** and expand **Advanced save**, choose the items and click **Save selected**.
-6. On another computer, connect to the same repo on **Settings**, then open **Restore**. Choose what to bring back. If you select a missing code project, enter a **Folder for cloned projects** such as `~/Code`. Bots and projects already on the computer need no folder. Check the paths and click **Restore selected**.
+6. On another computer, enter the same repo URL on **Settings** and click **Save settings**, then open **Restore**. Choose what to bring back. If you select a missing code project, enter a **Folder for cloned projects** such as `~/Code`. Bots and projects already on the computer need no folder. Check the paths and click **Restore selected**.
 
 When you save a new bot from **Advanced save**, only its **Agent** is required (for example `claude` or `codex`). **Purpose** is optional. If you leave it blank, Menagerie fills it in from the bot's `SOUL.md`, or from the bot's name. First saves from **Sync** use Orca defaults automatically.
 
@@ -144,6 +154,7 @@ Because Menagerie never copies logins, do these once per machine (after Git sign
 - **Missing `menagerie.json` after a trial?** On **Sync**, click **Refresh** (or connect on **Settings** if needed). Click **Save \<Bot\>** (or **Advanced save** on **Settings**) to recreate the private repo’s index at its root. This works when the latest commit is empty or contains only Menagerie’s original, unchanged `.gitignore` and `.gitattributes`. If other files remain, including partial backups, restore the index from Git history or choose a new empty private repo.
 - **Project index missing?** Sharing a blueprint adds `.menagerie/menagerie.json` on the review branch, even if the blueprint is unchanged. Older blueprints still work without it.
 - **Restore works but Save or sharing is blocked?** Files such as `bots/<name>/memory/README.md` can look like private bot notes. Restore ignores those unrelated files. Menagerie blocks Save or publication involving that project to avoid sharing private data.
+- **Save stopped by a conflict?** If this computer has the copy you want to keep, turn on **Overwrite backup copy** and save again. See [Back up your own setup](#1-back-up-your-own-setup-private-backup-repo).
 - **Start with Check setup:** Open the **Settings** tab and click **Check setup** (or run the command **Menagerie: Check Setup**). It checks Git, Orca, your settings, repo privacy, the optional backup folder, and any changes or items that need attention.
 - **A shared bot does not appear?** Make sure the project is in Orca and its blueprint has been merged (accepted into the project's main branch). Update your local copy of that branch, click **Refresh** on **Sync**, and check **Project bot blueprints** on **Restore**.
 - **The backup folder shows a warning?** Menagerie found edits or a different setup there and left the folder alone. See [Back up your own setup](#1-back-up-your-own-setup-private-backup-repo).

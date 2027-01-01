@@ -93,6 +93,10 @@ export default defineCheck({
   'settings-unconfigured': scenario(sharer, 'settings'),
   'restore-unconfigured': scenario(sharer, 'restore'),
   settings: scenario(ready, 'settings'),
+  'restore-ready': scenario(ready, 'restore'),
+  'restore-no-match': scenario(ready, 'restore', { ...fern, bot: { ...fern.bot, orcaBotId: 'b2', name: 'Otto' } }),
+  'restore-not-bot': scenario(ready, 'restore', { kind: 'not_bot', workspaceId: null, reason: 'no_workspace' }),
+  'restore-unavailable': scenario(ready, 'restore', { kind: 'unavailable', workspaceId: null, reason: 'host_unavailable' }),
   'restore-missing': scenario(restore, 'restore'),
   ready: scenario(ready),
   'secret-blocked': scenario({ ...restore, job: blocked([

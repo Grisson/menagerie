@@ -48,7 +48,8 @@ export function choices(status: StatusSnapshot, mode: Mode) {
       return { item, bot, key, draft, change }
     })
   }
-  return [...group(status.projects, false), ...group(status.bots, true)]
+  const projects = group(status.projects, false)
+  return mode === 'restore' ? projects : [...projects, ...group(status.bots, true)]
 }
 
 export function needsDestination(status: StatusSnapshot) {
@@ -85,7 +86,7 @@ export function selection(status: StatusSnapshot, mode: Mode): {
     return { cloning, request: {
       kind: mode,
       projectSlugs: projects.map(row => row.draft.slug),
-      botSlugs: bots.map(row => row.draft.slug),
+      botSlugs: [],
       cloneRoot: cloning ? read(cloneRoot).trim() || null : null
     } }
   }
@@ -153,9 +154,9 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
   const rows = choices(status, mode)
   const save = mode === 'save'
   return <Stack>
-    <Heading>{save ? 'Save to your private repository' : 'Restore on this computer'}</Heading>
+    <Heading>{save ? 'Save to your private repository' : 'Restore projects on this computer'}</Heading>
     <Text>{save ? 'Choose projects and bots. Give each new item a short name with lowercase letters, numbers and hyphens.'
-      : 'Choose what to restore to this computer.'}</Text>
+      : 'Choose projects to restore.'}</Text>
     <Text>{rows.filter(row => row.draft.selected).length} of {rows.length} selected</Text>
     <Paged id={mode} items={rows} size={4} render={page => page.map(row => {
       const { item, key, draft, bot, change } = row
@@ -213,6 +214,56 @@ export function resetShare() {
   set(share, initial)
 }
 
+export const overwriteLocal = atom(false)
+
+function backupSlug(status: StatusSnapshot, bot: LocalBotSummary) {
+  const saved = status.bots.filter(item => item.slug !== null)
+  const bound = saved.filter(item => item.orcaId === bot.orcaBotId)
+  if (bound.length) return bound.length === 1 ? bound[0].slug : null
+  const named = saved.filter(item => item.name.toLowerCase() === bot.name.toLowerCase())
+  return named.length === 1 && !named[0].orcaId ? named[0].slug : null
+}
+
+function restoreRequest(slug: string, overwrite = false): PlanRequest {
+  return { kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null,
+    ...(overwrite ? { overwrite: true } : {}) }
+}
+
+export function RestoreBot({ status, bot, disabled, start }: {
+  status: StatusSnapshot; bot: LocalBotSummary | null; disabled: boolean
+  start: (request: PlanRequest) => void
+}) {
+  const slug = bot && backupSlug(status, bot)
+  const name = bot && short(bot.name, 200)
+  if (!slug) {
+    const saved = status.bots.filter(item => item.slug !== null)
+    return <Stack>
+      <Text>{bot ? 'No backup found for ' + name + '.' : 'Open a bot in Orca to restore it.'}</Text>
+      {saved.length > 0 && <Stack>
+        <Text>Saved bots in this backup:</Text>
+        <Paged id="saved-bots" items={saved} render={page => page.map(item =>
+          <Text key={item.slug!}>{short(item.name, 200)}</Text>)}/>
+        <Text muted>Create a bot in Orca with that name, open it, and restore here.</Text>
+      </Stack>}
+    </Stack>
+  }
+  const overwrite = read(overwriteLocal)
+  return <Card>
+    <Text muted>Bot</Text>
+    <Heading level={3}>{name}</Heading>
+    <Button icon="download" tone="accent" disabled={disabled} onPress={() => {
+      if (overwrite !== read(overwriteLocal)) return
+      set(overwriteLocal, false)
+      start(restoreRequest(slug, overwrite))
+    }}>{overwrite ? 'Overwrite ' + name + ' on this computer' : 'Restore ' + name}</Button>
+    <Collapsible title="Options">
+      <Switch label="Overwrite local copy" checked={overwrite} disabled={disabled}
+        onChange={value => set(overwriteLocal, value)}/>
+      {overwrite && <Text tone="warning">Replaces this computer's instructions, skills, and memory for {name} with the backup copy, including removing local-only skills and memory files. Overwritten files are backed up locally first.</Text>}
+    </Collapsible>
+  </Card>
+}
+
 export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   status: StatusSnapshot; bot: LocalBotSummary; disabled: boolean; blocked: boolean
   start: (request: PlanRequest) => void; settings: () => void
@@ -233,6 +284,7 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   const selected = options.find(option => option.value === draft.projectId) ?? options[0]
   const project = projects.find(item => item.orcaRepoId === selected?.value)
   const saved = status.bots.find(item => item.orcaId === bot.orcaBotId && item.slug)
+  const restoreSlug = backupSlug(status, bot)
   const canOverwrite = !saved || saved.source?.kind === 'private'
   const slug = project ? draft.slug ?? bot.suggestedSlug : saved?.slug ?? bot.suggestedSlug
   const baseRef = draft.baseRef ?? project?.baseRef ?? 'main'
@@ -262,8 +314,8 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
                 ...(overwrite ? { overwrite: true } : {})
               }] })
             }}>{canOverwrite && draft.overwrite ? 'Overwrite ' + name + ' in backup' : 'Save ' + name}</Button>
-          <Button icon="download" disabled={disabled || blocked || !saved}
-            onPress={() => start({ kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null })}>
+          <Button icon="download" disabled={disabled || blocked || !restoreSlug}
+            onPress={() => { if (restoreSlug) start(restoreRequest(restoreSlug)) }}>
             Restore {name}
           </Button>
         </Row>

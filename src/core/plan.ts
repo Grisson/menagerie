@@ -49,11 +49,14 @@ import {
 } from './paths.ts'
 import type { Platform } from './paths.ts'
 import {
+  factsToForget,
   isInitialBotSoul,
+  isStarterMemory,
   mergeMemoryIndex,
   mergePortableFiles,
   mergeTextFile,
-  normalizeLineEndings
+  normalizeLineEndings,
+  type PortableFilesMergeResult
 } from './merge.ts'
 import { resolveBotPurpose } from './purpose.ts'
 
@@ -317,6 +320,20 @@ function sameBotSource(a: BotSource, b: BotSource): boolean {
   if (a.kind !== b.kind) return false
   if (a.kind === 'private') return true
   return b.kind === 'workspace' && a.projectSlug === b.projectSlug && a.path === b.path
+}
+
+/** Takes every remote file and drops local-only ones. Only the remote files can collide. */
+function replacePortableFiles(
+  local: readonly PortableFile[],
+  remote: readonly PortableFile[]
+): PortableFilesMergeResult {
+  const { files, conflicts } = mergePortableFiles({ base: null, local: null, remote })
+  const before = new Map(local.map((file) => [file.path, canonicalJson(file)]))
+  const after = new Map(files.map((file) => [file.path, canonicalJson(file)]))
+  const localChangedPaths = sortStrings([...new Set([...before.keys(), ...after.keys()])]).filter(
+    (path) => before.get(path) !== after.get(path)
+  )
+  return { files, conflicts, localChangedPaths, remoteChangedPaths: [] }
 }
 
 /**
@@ -1352,6 +1369,8 @@ async function planBotApply(params: {
   remoteMemory: BotMemory | null
   projectSlugForAction: string | null
   offerMode: 'restore' | 'import'
+  /** Replace the local files with the remote ones instead of merging. */
+  overwrite?: boolean
   importRepoUrl?: string | null
   importBaseRef?: string | null
   digestFn: DigestFn
@@ -1366,6 +1385,7 @@ async function planBotApply(params: {
     remoteMemory,
     projectSlugForAction,
     offerMode,
+    overwrite = false,
     importRepoUrl = null,
     importBaseRef = null,
     digestFn,
@@ -1485,9 +1505,12 @@ async function planBotApply(params: {
         importRepoUrl,
         importBaseRef
       ))
-  const baseFiles = allowBaseReuse
-    ? resolveEffectiveBaseBotFiles(input, botSlug, existingBot.id)
-    : null
+  // An overwrite treats the local files as already synced, so every remote difference wins.
+  const baseFiles = overwrite
+    ? localFiles
+    : allowBaseReuse
+      ? resolveEffectiveBaseBotFiles(input, botSlug, existingBot.id)
+      : null
 
   // Exact raw digest matching `BotFileStore.write`'s `digestOf(read(...))` check.
   const expectedLocalDigest = await digestFn(localFilesRaw)
@@ -1497,9 +1520,13 @@ async function planBotApply(params: {
   const effectiveLocalSoul =
     baseFiles === null &&
     localFiles.soul !== blueprint.soul &&
-    isInitialBotSoul(localFiles.soul, { name: manifest.name, purpose: manifest.purpose })
+    isInitialBotSoul(localFiles.soul, { name: existingBot.name, purpose: manifest.purpose })
       ? null
       : localFiles.soul
+  // Likewise, do not merge the note Orca puts in a new bot's MEMORY.md into the remote one.
+  const starterMemory =
+    baseFiles === null && remoteMemory !== null && remoteMemory.index !== null &&
+    isStarterMemory(localFiles.memory.index)
 
   const soulMerge = mergeTextFile({
     path: 'SOUL.md',
@@ -1507,27 +1534,36 @@ async function planBotApply(params: {
     local: effectiveLocalSoul,
     remote: blueprint.soul
   })
-  const skillsMerge = mergePortableFiles({
-    base: baseFiles?.skills ?? null,
-    local: localFiles.skills,
-    remote: blueprint.skills
-  })
+  const skillsMerge = overwrite
+    ? replacePortableFiles(localFiles.skills, blueprint.skills)
+    : mergePortableFiles({
+        base: baseFiles?.skills ?? null,
+        local: localFiles.skills,
+        remote: blueprint.skills
+      })
   const memIndexMerge =
     remoteMemory === null
       ? null
       : mergeMemoryIndex({
           base: baseFiles?.memory.index ?? null,
-          local: localFiles.memory.index,
+          local: starterMemory ? null : localFiles.memory.index,
           remote: remoteMemory.index
         })
+  const memIndexChanged =
+    memIndexMerge !== null &&
+    (starterMemory
+      ? memIndexMerge.merged !== localFiles.memory.index
+      : memIndexMerge.localChanged)
   const memFilesMerge =
     remoteMemory === null
       ? null
-      : mergePortableFiles({
-          base: baseFiles?.memory.files ?? null,
-          local: localFiles.memory.files,
-          remote: remoteMemory.files
-        })
+      : overwrite
+        ? replacePortableFiles(localFiles.memory.files, remoteMemory.files)
+        : mergePortableFiles({
+            base: baseFiles?.memory.files ?? null,
+            local: localFiles.memory.files,
+            remote: remoteMemory.files
+          })
 
   let botHasFileConflict = false
   if (soulMerge.conflict !== null) {
@@ -1615,14 +1651,15 @@ async function planBotApply(params: {
     target: tool.kind === 'url' ? tool.url : tool.command
   }))
 
-  const forgetFacts = memIndexMerge?.forgetFacts ?? []
+  const forgetFacts =
+    memIndexMerge === null ? [] : factsToForget(memIndexMerge.forgetFacts, memIndexMerge.merged)
 
   // Changed local files + forgetFacts.
   const changedLocalPaths: string[] = []
   if (!botHasFileConflict) {
     if (soulMerge.localChanged) changedLocalPaths.push('SOUL.md')
     for (const p of skillsMerge.localChangedPaths) changedLocalPaths.push(p)
-    if (memIndexMerge !== null && (memIndexMerge.localChanged || forgetFacts.length > 0)) {
+    if (memIndexChanged || forgetFacts.length > 0) {
       changedLocalPaths.push('MEMORY.md')
     }
     if (memFilesMerge !== null) {
@@ -1639,7 +1676,7 @@ async function planBotApply(params: {
           memory:
             memIndexMerge !== null &&
             memFilesMerge !== null &&
-            (memIndexMerge.localChanged ||
+            (memIndexChanged ||
               forgetFacts.length > 0 ||
               memFilesMerge.localChangedPaths.length > 0)
               ? { index: memIndexMerge.merged, files: memFilesMerge.files }
@@ -2467,6 +2504,11 @@ async function buildRestorePlan(
 
     for (const entry of resolvedBots) {
       if (collidedBotSlugs.has(entry.botSlug)) continue
+      if (request.overwrite && entry.targetBot !== null) {
+        warnings.push(
+          `Replacing this computer’s files and memory for "${entry.botSlug}" with the backup copy. Files it replaces are backed up on this computer first.`
+        )
+      }
       await planBotApply({
         input,
         botSlug: entry.botSlug,
@@ -2474,6 +2516,7 @@ async function buildRestorePlan(
         remoteMemory: entry.privateBot.memory,
         projectSlugForAction: entry.projectSlugForAction,
         offerMode: 'restore',
+        overwrite: request.overwrite,
         digestFn,
         actions,
         conflicts,
@@ -2540,7 +2583,8 @@ async function buildRestorePlan(
       kind: 'restore',
       cloneRoot: request.cloneRoot ?? null,
       projectSlugs: sortedProjectSlugs,
-      botSlugs: sortedBotSlugs
+      botSlugs: sortedBotSlugs,
+      ...(request.overwrite ? { overwrite: true } : {})
     },
     baseCommit: input.repoStatus?.headCommit ?? null,
     localDigest,

@@ -263,7 +263,14 @@ async function createMachine(t: TestContext, world: World, name: string, options
     return { ...result, stdout: result.stdout.toString() }
   } }
 
-  const host = mockHost({ settings: { privateRepoUrl: PRIVATE, orcaCliPath: process.execPath },
+  /** The bot open in Orca, for jobs that start from its page. */
+  const focus = { path: botFolder('fern-id') }
+  const host = mockHost({ results: {
+    'workspace.readContext': () => ({ workspaceId: 'folder:open', branch: '', displayName: 'Bot', terminals: [] }),
+    'workspace.list': () => ({ truncated: false, workspaces: [
+      { id: 'folder:open', kind: 'folder', name: 'Bot', path: focus.path, branch: null, hostId: null }
+    ] })
+  }, settings: { privateRepoUrl: PRIVATE, orcaCliPath: process.execPath },
     storage: options.earlier?.storage ?? {} })
   const overrides: Record<string, string | null> = {}
   let workerOrca!: OrcaWorkerApi
@@ -301,6 +308,13 @@ async function createMachine(t: TestContext, world: World, name: string, options
     assert.equal(job.status, 'succeeded', JSON.stringify(job))
     return job
   }
+  /** Runs a job for the bot that is open in Orca and asserts it succeeded. */
+  async function applyForBot(request: PlanRequest, orcaBotId: string) {
+    const job = await finish(value(await worker.request('job.runForBot',
+      { workspaceId: 'folder:open', orcaBotId, request }) as Reply<JobRecord>))
+    assert.equal(job.status, 'succeeded', JSON.stringify(job))
+    return job
+  }
   /** A request with conflicts must fail cleanly and populate outcome.problems. */
   async function refused(request: PlanRequest) {
     const job = await finish(value(await runJob(request)))
@@ -312,7 +326,7 @@ async function createMachine(t: TestContext, world: World, name: string, options
   }
   const folder = botFolder('fern-id')
   return { overrides, name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot,
-    runJob, inspect, finish, apply, refused,
+    runJob, inspect, finish, apply, applyForBot, focus, refused,
     read: (path: string) => readFileSync(join(folder, path), 'utf8'),
     write: (files: Record<string, string | Buffer>) => write(folder, files),
     /** Everything Menagerie may only change in an approved job. */
@@ -1517,4 +1531,86 @@ test('private overwrite replaces only the selected bot and establishes a new mer
   b.write({ 'SOUL.md': 'Next edit.\n' })
   await b.apply(saveBot(null))
   assert.equal(show('blueprint/SOUL.md'), 'Next edit.\n')
+})
+
+const STARTER_MEMORY = '# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n'
+/** Exactly what Orca 1.4.329 puts in a new bot's folder. */
+const starter = (name: string) => ({
+  'SOUL.md': `# ${name}\n\nDescribe ${name} here: what it is for, how it talks, and what it must never do.\n`,
+  'MEMORY.md': STARTER_MEMORY
+})
+const forgotten = (calls: string[][]) => calls.filter(args => args[2] === 'forget').map(args => args[args.indexOf('--fact') + 1])
+
+test('v0.6.0: a bot made again in Orca is restored in one click', async t => {
+  const { world, a, b } = await createPair(t)
+  a.write({ 'MEMORY.md': STARTER_MEMORY + '\n' + MEMORY })
+  await a.apply(saveBot(null))
+  // The user deletes the bot, then makes it again in lowercase. It has a new ID and folder.
+  rmSync(b.folder, { recursive: true })
+  b.orca.bots = []
+  const folder = b.addBot(starter('fern'), { id: 'new-id', name: 'fern' })
+  b.focus.path = folder
+  const job = await b.applyForBot(RESTORE, 'new-id')
+  assert.deepEqual(job.outcome?.problems, [])
+  assert.equal(readFileSync(join(folder, 'SOUL.md'), 'utf8'), SOUL)
+  assert.equal(readFileSync(join(folder, 'MEMORY.md'), 'utf8'), STARTER_MEMORY + '\n' + MEMORY)
+  assert.deepEqual(forgotten(b.orca.calls), [])
+  assert.equal((await b.applyForBot(RESTORE, 'new-id')).progress?.message, 'Everything is already up to date.')
+
+  // The new bot now has a merge base, so its next edit saves cleanly.
+  write(folder, { 'SOUL.md': 'Next edit.\n' })
+  await b.apply({ kind: 'save', projects: [], bots: [
+    { slug: 'fern', orcaBotId: 'new-id', manifest: null, source: { kind: 'private' } }
+  ] })
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), 'Next edit.\n')
+})
+
+test('v0.6.0: restore overwrite replaces only the open bot, keeps the originals and sets a new merge base', async t => {
+  const { world, a, b } = await createPair(t)
+  a.write({ 'SOUL.md': 'Backup instructions.\n', 'memory/shared.md': 'Backup note.\n', 'skills/shared/SKILL.md': 'Backup skill.\n' })
+  await a.apply(saveBot(null))
+  const before = world.refs(PRIVATE)
+  const mine = {
+    'SOUL.md': 'My instructions.\n', 'MEMORY.md': STARTER_MEMORY + '\n- The cactus likes sun\n- Local only\n',
+    'memory/shared.md': 'My note.\n', 'memory/extra.md': 'Extra note.\n',
+    'skills/shared/SKILL.md': 'My skill.\n', 'skills/extra/SKILL.md': 'Extra skill.\n'
+  }
+  b.write(mine)
+  const otto = b.addBot({ 'SOUL.md': 'Leave me alone.\n', 'MEMORY.md': '- Mine\n' }, { id: 'otto-id', name: 'Otto' })
+  const peer = fingerprint(otto)
+  const blocked = await b.refused(RESTORE)
+  for (const file of ['SOUL.md', 'memory/shared.md', 'skills/shared/SKILL.md']) {
+    assert.ok(blocked.conflicts.some(issue => issue.path.endsWith(file)), JSON.stringify(blocked.conflicts))
+  }
+  assert.equal(b.read('SOUL.md'), mine['SOUL.md'])
+
+  const earlier = new Set(readdirSync(join(b.userData, 'backups')))
+  b.orca.calls.length = 0
+  const overwrite: PlanRequest = { ...RESTORE, overwrite: true } as PlanRequest
+  const job = await b.applyForBot(overwrite, 'fern-id')
+  assert.match(job.outcome!.warnings.join(' '), /Replacing.*"fern"/)
+  assert.equal(b.read('SOUL.md'), 'Backup instructions.\n')
+  assert.equal(b.read('MEMORY.md'), MEMORY)
+  assert.equal(b.read('memory/shared.md'), 'Backup note.\n')
+  assert.equal(b.read('skills/shared/SKILL.md'), 'Backup skill.\n')
+  for (const path of ['memory/extra.md', 'skills/extra/SKILL.md']) assert.equal(existsSync(join(b.folder, path)), false)
+  assert.deepEqual(forgotten(b.orca.calls), ['Local only'])
+  const [saved, ...others] = readdirSync(join(b.userData, 'backups')).filter(name => !earlier.has(name))
+  assert.deepEqual(others, [])
+  for (const [path, text] of Object.entries(mine)) {
+    assert.equal(readFileSync(join(b.userData, 'backups', saved, path), 'utf8'), text)
+  }
+  assert.deepEqual(fingerprint(otto), peer)
+  assert.equal(world.refs(PRIVATE), before)
+
+  // Both copies make the same edit. Overwriting writes nothing, but adopts the base for the next save.
+  a.write({ 'SOUL.md': 'Same edit.\n' })
+  await a.apply(saveBot(null))
+  b.write({ 'SOUL.md': 'Same edit.\n' })
+  const files = fingerprint(b.folder)
+  await b.applyForBot(overwrite, 'fern-id')
+  assert.deepEqual(fingerprint(b.folder), files)
+  b.write({ 'SOUL.md': 'Next edit.\n' })
+  await b.apply(saveBot(null))
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), 'Next edit.\n')
 })

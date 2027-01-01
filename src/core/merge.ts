@@ -114,9 +114,42 @@ function comparableMemory(text: string | null): string | null {
   return formatLines(splitLines(text))
 }
 
+const STARTER_MEMORY_NOTE =
+  'One line per fact, newest first. Longer notes go in memory/<topic>.md.'
+
+/** Orca's untouched `MEMORY.md` for a new bot. */
+export function isStarterMemory(index: string | null): boolean {
+  return index !== null && normalizeLineEndings(index) === `# Memory\n\n${STARTER_MEMORY_NOTE}\n`
+}
+
+/** The fact a `MEMORY.md` line states, without its bullet, date and source, or null for other lines. */
+function memoryFact(line: string): string | null {
+  const trimmed = line.trim()
+  // Headings, tables, comments and rules are not facts to Orca either.
+  if (trimmed === STARTER_MEMORY_NOTE || /^(?:#{1,6}(?:\s|$)|\||<!--|[\s*_=:-]*$)/.test(trimmed)) return null
+  const text = trimmed.replace(/^[-*]\s+/, '').replace(/^\d{4}-\d{2}-\d{2}[\s:\uFF1A\u2013\u2014-]+/, '')
+  const source = text.lastIndexOf(' \u00B7 from: ')
+  return (source > 0 ? text.slice(0, source) : text).replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Keeps only removed lines that are safe to pass to `orca bot memory forget` once `merged` is on disk.
+ * Orca ignores dates and sources when it matches a fact, so a fact that `merged` still states is skipped.
+ */
+export function factsToForget(removed: readonly string[], merged: string | null): string[] {
+  // Without a MEMORY.md there is nothing left to forget.
+  if (merged === null) return []
+  const kept = new Set(splitLines(merged).map(memoryFact))
+  return removed.filter((line) => {
+    const fact = memoryFact(line)
+    // The CLI would read a leading hyphen as an option.
+    return fact !== null && !kept.has(fact) && !/^\s*-(?:\s+-|\S)/.test(line)
+  })
+}
+
 /**
  * Returns true when a local `SOUL.md` contains no real user edits — only empty/whitespace text,
- * an initial `# <Name>` heading, Orca's generated placeholder (`Describe ... here`), or just the
+ * an initial `# <Name>` heading, Orca's starter text or a `Describe ... here` placeholder, or just the
  * bot's one-line `purpose`. Used on fresh-machine restore (`base === null`) so an initial local
  * `SOUL.md` fast-forwards cleanly to remote while real user edits still raise a conflict.
  */
@@ -124,8 +157,16 @@ export function isInitialBotSoul(
   soul: string,
   bot: { name: string; purpose: string }
 ): boolean {
-  const trimmed = normalizeLineEndings(soul).trim()
+  const normalized = normalizeLineEndings(soul)
+  const trimmed = normalized.trim()
   if (trimmed === '') return true
+  // Exactly what Orca writes for a new bot. Any edit must still raise a conflict.
+  if (
+    normalized ===
+    `# ${bot.name}\n\nDescribe ${bot.name} here: what it is for, how it talks, and what it must never do.\n`
+  ) {
+    return true
+  }
 
   const nonEmptyLines = trimmed
     .split('\n')

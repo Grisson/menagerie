@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { PortableFile } from './model.ts'
-import { isInitialBotSoul, mergeMemoryIndex, mergePortableFiles, mergeTextFile } from './merge.ts'
+import {
+  factsToForget,
+  isInitialBotSoul,
+  isStarterMemory,
+  mergeMemoryIndex,
+  mergePortableFiles,
+  mergeTextFile
+} from './merge.ts'
 
 function portable(path: string, content: string, overrides: Partial<PortableFile> = {}): PortableFile {
   return { path, encoding: 'utf8', content, executable: false, ...overrides }
@@ -268,6 +275,66 @@ test('B3: isInitialBotSoul recognizes empty, placeholder, and purpose-only SOUL.
   ]) {
     assert.equal(isInitialBotSoul(edited, bot), false, `expected edited: ${JSON.stringify(edited)}`)
   }
+})
+
+test('v0.6.0: isInitialBotSoul accepts only the exact starter Orca 1.4.329 writes for this bot', () => {
+  const bot = { name: 'Fern (v1.0)', purpose: 'Waters the imaginary plants.' }
+  const starter = (heading: string, name = heading) =>
+    `# ${heading}\n\nDescribe ${name} here: what it is for, how it talks, and what it must never do.\n`
+  const exact = starter(bot.name)
+  for (const soul of [exact, exact.replaceAll('\n', '\r\n')]) {
+    assert.equal(isInitialBotSoul(soul, bot), true, JSON.stringify(soul))
+  }
+  for (const soul of [
+    starter('Otto'),
+    starter(bot.name, 'Otto'),
+    starter('Otto', bot.name),
+    starter('Fern (v1x0)'),
+    exact + 'Always water succulents last.\n',
+    exact.replace('do.\n', 'do. Water at dawn.\n'),
+    exact.replace('do.\n', 'do!\n'),
+    exact.replace('here:', 'here;'),
+    exact.replace('how it talks', 'how it sings'),
+    exact.split('\n').slice(2).join('\n')
+  ]) {
+    assert.equal(isInitialBotSoul(soul, bot), false, JSON.stringify(soul))
+  }
+})
+
+test('v0.6.0: isStarterMemory accepts only the exact MEMORY.md Orca writes', () => {
+  const starter = '# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n'
+  assert.equal(isStarterMemory(starter), true)
+  assert.equal(isStarterMemory(starter.replaceAll('\n', '\r\n')), true)
+  for (const index of [null, '', '# Memory\n', starter + '- A fact\n', starter.replace('newest', 'oldest')]) {
+    assert.equal(isStarterMemory(index), false, JSON.stringify(index))
+  }
+})
+
+test('v0.6.0: factsToForget skips lines that are not facts and facts the merged file still states', () => {
+  const merged = '# Memory\n\n- 2026-05-01 The cactus likes sun\n- Water the orchid weekly\n'
+  assert.deepEqual(
+    factsToForget(
+      [
+        '# Memory',
+        '## Plants',
+        'One line per fact, newest first. Longer notes go in memory/<topic>.md.',
+        '---',
+        '| a | b |',
+        '<!-- note -->',
+        // Orca would match these to the restored cactus line and delete it.
+        '- The cactus likes sun',
+        '- 2026-04-02: The cactus  likes sun \u00B7 from: Otto',
+        // The CLI refuses these as options.
+        '- --all',
+        '-5 degrees is too cold',
+        '- Water the orchid',
+        'A plain fact'
+      ],
+      merged
+    ),
+    ['- Water the orchid', 'A plain fact']
+  )
+  assert.deepEqual(factsToForget(['- Water the orchid'], null), [])
 })
 
 test('B8: mergePortableFiles reports intra-side case-colliding files as conflicts instead of dropping one', () => {

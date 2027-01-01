@@ -97,7 +97,9 @@ export function Drift({ status }: { status: StatusSnapshot }) {
 export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () => void; cancelling: boolean }) {
   const p = job.progress
   const label = {
-    connect: 'Connection', save: 'Save', restore: 'Restore', 'import-blueprint': 'Bot blueprint import'
+    connect: 'Connection', save: 'Save', restore: 'Restore',
+    'import-blueprint': 'Bot blueprint import',
+    'publish-blueprint': 'Bot blueprint publish'
   }[job.kind]
   const state = { running: 'in progress', succeeded: 'complete', failed: 'failed',
     cancelled: 'cancelled', interrupted: 'interrupted' }[job.status]

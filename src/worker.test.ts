@@ -64,7 +64,8 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
   const calls: string[][] = []
   const state = { busy: false, visibility: 'auth_required', hold: false, agent: 'codex', failSet: false,
     otto: false, forgetError: 'No line in MEMORY.md states that fact. Pass its words as the line has them.',
-    failHeartbeat: false, largestWrite: 0 }
+    failHeartbeat: false, largestWrite: 0,
+    availableAgents: null as null | { agent: string; models: { id: string; resolvedModel?: string }[]; error?: string }[] }
   const real = createProcessRunner()
   const exec: ProcessRunner['exec'] = async (request, options) => {
     if (request.command === 'gh') return { exitCode: 0, stdout: Buffer.from('https://github.com/me/project/pull/7'), stderr: '' }
@@ -127,6 +128,9 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
         case 'bot memory':
           assert.equal(readFileSync(memory, 'utf8').includes('Forget this'), false)
           return JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: state.forgetError } })
+        case 'agent models':
+          if (state.availableAgents === null) throw new Error('Unexpected CLI command')
+          return reply(state.availableAgents)
         default: throw new Error('Unexpected CLI command')
       }
     }
@@ -201,10 +205,15 @@ test('private save, busy refusal, write before forget, manual work choices and i
   assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
   state.busy = false
   state.failSet = true
-  assert.equal((await apply(restore, 'failed')).error?.code, 'orca_cli_failed')
+  const failedLaunch = await apply(restore, 'failed')
+  assert.equal(failedLaunch.error?.code, 'orca_cli_failed')
+  assert.match(failedLaunch.error!.message, /agent "codex".*model "example"/)
+  // setBotLaunch runs before botFiles.write so local bot files remain byte-identical on failure.
+  assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
+  assert.equal(readFileSync(memory, 'utf8'), '- Remember\n- Forget this\n')
   const retry = (await preview(restore)).plan.actions
   assert.deepEqual(retry.map(item => [item.id, item.needsUser]),
-    [['configure-bot:fern', false], ['work-choices:fern', true]])
+    [['configure-bot:fern', false], ['work-choices:fern', true], ['write-bot-files:fern', false]])
   assert.equal(retry[1].summary,
     'In Bot Settings for "Fern", turn off "Use worker agents" and turn off "Track tasks and questions".')
   state.failSet = false
@@ -477,4 +486,64 @@ test('direct import rejects an invalid CLI path and unregistered sources', async
   overrides.orcaCliPath = process.execPath
   const missing = await worker.request('plan.create', request)
   assert.ok(!missing.ok && missing.error.code === 'conflict')
+})
+
+test('doctor reports installed agents and restore preview blocks missing agents or models', async t => {
+  const { apply, preview, worker, state } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  state.availableAgents = [
+    { agent: 'claude', models: [{ id: 'claude-opus-5-6', resolvedModel: 'claude-opus-5-6' }] },
+    { agent: 'copilot', models: [], error: 'Model list unavailable' }
+  ]
+  const checks = value(await worker.request('doctor.run')).checks
+  const agentsCheck = checks.find(check => check.id === 'agents')
+  assert.ok(agentsCheck)
+  assert.equal(agentsCheck.label, 'Installed agents')
+  assert.equal(agentsCheck.result, 'ok')
+  assert.equal(agentsCheck.detail, 'claude, copilot')
+
+  // Restore preview blocks missing agent ("codex" not in availableAgents).
+  const missingAgent = await preview(restore)
+  assert.ok(missingAgent.plan.conflicts.some(c => /Agent "codex"/.test(c.message)))
+  assert.equal(missingAgent.plan.actions.length, 0)
+
+  // Adding codex with different models blocks unavailable model ("example").
+  state.availableAgents.push({ agent: 'codex', models: [{ id: 'gpt-5-codex' }] })
+  const missingModel = await preview(restore)
+  assert.ok(missingModel.plan.conflicts.some(c => /Model "example".*agent "codex"/.test(c.message)))
+  assert.equal(missingModel.plan.actions.length, 0)
+
+  // Adding the expected model unblocks preview.
+  state.availableAgents[2].models.push({ id: 'example' })
+  const okPlan = await preview(restore)
+  assert.deepEqual(okPlan.plan.conflicts, [])
+})
+
+test('status exposes localBots and localProjects without privateRepoUrl and publish-blueprint validates CLI path', async t => {
+  const { overrides, worker, git, root, checkout } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  const snapshot = value(await worker.request('status.get'))
+  assert.equal(snapshot.repo, null)
+  assert.deepEqual(snapshot.localBots, [{ orcaBotId: 'bot1', name: 'Fern', agent: 'codex', suggestedSlug: 'fern' }])
+  assert.deepEqual(snapshot.localProjects, [{
+    orcaRepoId: 'repo1', name: 'Project', path: checkout, repoUrl: workspace, baseRef: 'main'
+  }])
+
+  overrides.orcaCliPath = 'relative'
+  const invalid = await worker.request('plan.create', {
+    kind: 'publish-blueprint',
+    projectRepoUrl: workspace,
+    baseRef: 'main',
+    botSlug: 'fern',
+    bot: { orcaBotId: 'bot1', manifest: { ...manifest, purpose: null } }
+  })
+  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
 })

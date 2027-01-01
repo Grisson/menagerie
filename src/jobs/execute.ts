@@ -54,6 +54,14 @@ export async function execute(r: Runtime, prepared: Prepared,
     for (const { slug, orcaRepoId } of request.projects) {
       project(slug, orcaRepoId, input.orcaRepos.find(repo => repo.id === orcaRepoId)!.path)
     }
+  } else if (request.kind === 'publish-blueprint') {
+    for (const { publication, blueprint } of effects.workspaceBlueprints) {
+      checkCancelled(options)
+      const result = await store.publishWorkspaceBlueprint(publication, blueprint, options)
+      await published({ ...result, botSlug: publication.botSlug })
+      pendingBlueprints[publication.botSlug] = await digestOf(blueprint)
+      await r.save()
+    }
   } else {
     for (const [slug, path] of targets) {
       checkCancelled(options)
@@ -85,10 +93,32 @@ export async function execute(r: Runtime, prepared: Prepared,
           throw new MenagerieError('conflict', 'Wait until the bot is idle, then ' + retry + '.', true)
         }
         checkCancelled(options)
+      }
+      if (launch) {
+        try {
+          await cli.setBotLaunch(botName, launch)
+        } catch (error) {
+          if (error instanceof MenagerieError && error.code === 'orca_cli_failed') {
+            const targetAgent = launch.agent ?? input.orcaBots.find(item => item.id === orcaBotId)?.agent ?? null
+            const detail = [
+              targetAgent ? `agent "${targetAgent}"` : null,
+              launch.model ? `model "${launch.model}"` : null
+            ].filter(Boolean).join(' and ')
+            throw new MenagerieError(
+              'orca_cli_failed',
+              detail
+                ? `Could not configure bot "${botName}" with ${detail}. Check that it is available in Orca, then ${retry}.`
+                : `Could not configure launch settings for bot "${botName}". Check that the agent and model are available in Orca, then ${retry}.`
+            )
+          }
+          throw error
+        }
+      }
+      if (filesToWrite || forgetFacts.length) {
+        checkCancelled(options)
         if (filesToWrite) await r.files.write(orcaBotId, filesToWrite, update.expectedLocalDigest)
         for (const line of forgetFacts) await cli.forgetBotMemory(botName, line.replace(/^\s*-\s+/, ''))
       }
-      if (launch) await cli.setBotLaunch(botName, launch)
       for (const tool of update.toolsToAdd) await cli.addBotTool(botName, tool)
     }
     const previous = localState.bots.find(item => item.slug === slug)
@@ -102,6 +132,11 @@ export async function execute(r: Runtime, prepared: Prepared,
       const { manifest, soul, skills } = input.projectBlueprint!.blueprint
       baseBotFiles[slug] = { soul, skills, memory: { index: null, files: [] } }
       baseBotManifests[slug] = manifest
+    } else if (request.kind === 'publish-blueprint') {
+      const current = workspaceSources[slug]?.blueprint ?? null
+      baseBotFiles[slug] = {
+        soul: current?.soul ?? '', skills: current?.skills ?? [], memory: { index: null, files: [] }
+      }
     } else if (request.kind === 'restore') {
       const blueprint = remote!.blueprint ?? workspaceSources[slug].blueprint!
       baseBotFiles[slug] = { soul: blueprint.soul, skills: blueprint.skills, memory: remote!.memory }
@@ -126,7 +161,7 @@ export async function execute(r: Runtime, prepared: Prepared,
     if (request.kind === 'restore') await r.save()
   }
   checkCancelled(options)
-  if (request.kind === 'import-blueprint') {
+  if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
     if (botIds.size) await r.save()
     return null
   }

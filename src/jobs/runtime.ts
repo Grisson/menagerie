@@ -58,9 +58,13 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   const settings = parsed.ok ? parsed.value : valid(parseSettings({}))
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.
-  // A contributor import never owns a private bot's merge base, even for identical slugs.
-  const importSource = request?.kind === 'import-blueprint'
-    ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug } : null
+  // A contributor import or standalone publish never owns a private bot's merge base, even for identical slugs.
+  const importSource =
+    request?.kind === 'import-blueprint'
+      ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug }
+      : request?.kind === 'publish-blueprint'
+        ? { repoUrl: request.projectRepoUrl, baseRef: request.baseRef, botSlug: request.botSlug }
+        : null
   const scope = importSource
     ? canonicalJson(['import', canonicalRemoteKey(importSource.repoUrl), importSource.baseRef]) : url ?? ''
   const key = createHash('sha256').update(scope).digest('hex')

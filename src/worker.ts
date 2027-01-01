@@ -114,7 +114,9 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     return journal.withLock(async () => {
       preview = null
       const request = valid(parsePlanRequest(input))
-      if (request.kind === 'import-blueprint') request.baseRef = bareBranch(request.baseRef)
+      if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
+        request.baseRef = bareBranch(request.baseRef)
+      }
       const shortId = randomUUID().slice(0, 8)
       const options = { signal: context.signal, onSpawn: null }
       const { plan, digest, effects, folder } = await prepare(await runtime(orca, deps, options, request), request, shortId)

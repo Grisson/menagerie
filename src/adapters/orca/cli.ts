@@ -1,5 +1,5 @@
 import { MenagerieError } from '../../core/model.ts'
-import type { OrcaBot, OrcaCli, OrcaRepo, RunOptions } from '../../core/ports.ts'
+import type { AvailableAgentInfo, OrcaBot, OrcaCli, OrcaRepo, RunOptions } from '../../core/ports.ts'
 import { alreadyForgotten, discover, failed, object, result, runCli, type Runner } from './discovery.ts'
 
 function string(value: unknown) {
@@ -124,6 +124,42 @@ export function createOrcaCli(options: Partial<RunOptions> & {
     },
     async setBaseRef(id, ref) {
       await call('repo', 'set-base-ref', '--repo', 'id:' + argument(id), '--ref', argument(ref))
+    },
+    async listAvailableAgents() {
+      try {
+        const { file } = await cli()
+        const raw = await runner(file, ['agent', 'models', '--environment', 'local', '--json'], runOptions)
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) } catch { return null }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+        const envelope = parsed as Record<string, unknown>
+        if (envelope.ok !== true || !Array.isArray(envelope.result)) return null
+        const agents: AvailableAgentInfo[] = []
+        for (const row of envelope.result) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+          const entry = row as Record<string, unknown>
+          if (typeof entry.agent !== 'string' || !entry.agent.trim()) continue
+          const agent = entry.agent.trim()
+          const hasError = entry.error !== undefined && entry.error !== null && entry.error !== false && entry.error !== ''
+          const seen = new Set<string>()
+          if (Array.isArray(entry.models)) {
+            for (const item of entry.models) {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+              const model = item as Record<string, unknown>
+              if (typeof model.id === 'string' && model.id.trim()) seen.add(model.id.trim())
+              if (typeof model.resolvedModel === 'string' && model.resolvedModel.trim()) {
+                seen.add(model.resolvedModel.trim())
+              }
+            }
+          }
+          const models = [...seen]
+          agents.push({ agent, models, modelsKnown: !hasError && models.length > 0 })
+        }
+        return agents
+      } catch (error) {
+        if (error instanceof MenagerieError && error.code === 'cancelled') throw error
+        return null
+      }
     }
   }
 }

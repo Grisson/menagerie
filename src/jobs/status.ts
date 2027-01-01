@@ -1,17 +1,59 @@
-import type { DoctorCheck, DoctorReport, ItemStatus, StatusSnapshot } from '../protocol.ts'
-import type { JobRecord, PrivateConfig } from '../core/model.ts'
+import { isAbsolute } from 'node:path'
+import type { DoctorCheck, DoctorReport, ItemStatus, LocalBotSummary, LocalProjectSummary, StatusSnapshot } from '../protocol.ts'
+import { parseSlug, type JobRecord, type PrivateConfig } from '../core/model.ts'
 import { botFilesDigest } from '../core/plan.ts'
-import { remotesEqual } from '../core/remotes.ts'
+import { parseRemote, remotesEqual } from '../core/remotes.ts'
 import { listProjectBlueprints } from '../adapters/git/project-blueprints.ts'
 import { backupFolder } from './backup.ts'
 import { bareBranch, configuration, matchBot } from './plan.ts'
 import { failure, type Runtime } from './runtime.ts'
 
+function suggestSlug(name: string): string {
+  const candidate = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/, '')
+  return parseSlug(candidate).ok ? candidate : 'bot'
+}
+
+async function detectLocalBranch(r: Runtime, path: string): Promise<string | null> {
+  if (!isAbsolute(path)) return null
+  const run = async (...args: string[]) => {
+    const res = await r.git.run({
+      cwd: path,
+      timeoutMs: 10_000,
+      args: [
+        '--no-optional-locks', '--no-replace-objects', '-c', 'protocol.allow=never',
+        '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0',
+        ...args
+      ]
+    }, r.options)
+    return res.exitCode === 0 ? res.stdout.trim() : ''
+  }
+  try {
+    const originHead = await run('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
+    if (originHead) {
+      const bare = bareBranch(originHead)
+      if (bare && bare !== 'HEAD') return bare
+    }
+    const headRef = await run('rev-parse', '--symbolic-full-name', 'HEAD')
+    if (headRef.startsWith('refs/heads/')) {
+      const bare = bareBranch(headRef)
+      if (bare && bare !== 'HEAD') return bare
+    }
+  } catch {
+    // Missing or unreadable checkout; leave baseRef null.
+  }
+  return null
+}
+
 export async function status(r: Runtime, job: JobRecord | null, refresh: boolean): Promise<StatusSnapshot> {
   const { url, store, settingsIssues, cli, host } = r
   const { localState } = host
   const snapshot: StatusSnapshot = {
-    backupFolder: null, projectBlueprints: [],
+    backupFolder: null, projectBlueprints: [], localBots: [], localProjects: [],
     repo: null, settingsIssues, job, configIssues: [], projects: [], bots: [],
     lastSyncedAt: localState.lastSyncedAt
   }
@@ -97,6 +139,29 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
       }
     }
   }
+  const localBots: LocalBotSummary[] = bots.map(bot => {
+    const savedSlug = snapshot.bots.find(item => item.orcaId === bot.id)?.slug ?? null
+    return {
+      orcaBotId: bot.id,
+      name: bot.name,
+      agent: bot.agent,
+      suggestedSlug: savedSlug ?? suggestSlug(bot.name)
+    }
+  })
+  const localProjects: LocalProjectSummary[] = []
+  for (const project of projects) {
+    if (project.kind !== 'git' || !project.remoteUrl || !parseRemote(project.remoteUrl).ok) continue
+    const baseRef = project.baseRef ?? await detectLocalBranch(r, project.path)
+    localProjects.push({
+      orcaRepoId: project.id,
+      name: project.name,
+      path: project.path,
+      repoUrl: project.remoteUrl,
+      baseRef
+    })
+  }
+  snapshot.localBots = localBots
+  snapshot.localProjects = localProjects
   return snapshot
 }
 
@@ -115,6 +180,18 @@ export async function doctor(r: Runtime): Promise<DoctorReport> {
     if (result.exitCode) throw new Error()
     return result.stdout.trim()
   })
+  const availableAgents = await (r.cli.listAvailableAgents?.() ?? Promise.resolve(null))
+  if (availableAgents !== null) {
+    checks.push({
+      id: 'agents',
+      label: 'Installed agents',
+      result: availableAgents.length > 0 ? 'ok' : 'warning',
+      detail: availableAgents.length > 0
+        ? availableAgents.map(entry => entry.agent).join(', ')
+        : 'No AI agents were reported by Orca.',
+      fix: availableAgents.length > 0 ? null : 'Install and sign in to at least one agent in Orca.'
+    })
+  }
   if (r.url) {
     const { result, confirmedPrivate } = await r.visibility(r.url)
     checks.push({ id: 'privacy', label: 'Repository privacy', detail: result.detail,

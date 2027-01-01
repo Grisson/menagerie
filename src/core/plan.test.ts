@@ -2522,3 +2522,593 @@ test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matchi
     )
   }
 })
+
+test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and projectsRoot: null, resolves optional purpose, excludes memory, guards unrelated bots, and binds revision + files into digest', async () => {
+  const noPrivateRepoSettings: MenagerieSettings = {
+    privateRepoUrl: null,
+    projectsRoot: null,
+    backupParentDir: null,
+    orcaCliPath: null
+  }
+  const localFern: OrcaBot = {
+    id: 'bot-fern-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const localFiles: LocalBotFiles = {
+    soul: '# Fern\n\nWaters the greenhouse plants.\n',
+    skills: [
+      {
+        path: 'skills/watering/SKILL.md',
+        encoding: 'utf8',
+        content: 'Water in the morning.\n',
+        executable: false
+      }
+    ],
+    memory: {
+      index: '- Secret private fact\n',
+      files: [
+        {
+          path: 'memory/diary.md',
+          encoding: 'utf8',
+          content: 'Private notes.\n',
+          executable: false
+        }
+      ]
+    }
+  }
+  const basePublishRequest = {
+    kind: 'publish-blueprint' as const,
+    projectRepoUrl: 'https://github.com/acme/teapot.git',
+    baseRef: 'main',
+    botSlug: 'fern',
+    bot: {
+      orcaBotId: 'bot-fern-1',
+      manifest: {
+        ...fernManifest(),
+        purpose: null
+      }
+    }
+  }
+
+  // 1) First publish with no privateRepoUrl / no projectsRoot -> plans ONLY publish-workspace-blueprint,
+  //    resolves purpose from SOUL.md, excludes memory, and binds workspaceBaseRevision + raw files into digest.
+  const first = await createPlan(
+    baseInput({
+      request: basePublishRequest,
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [localFern],
+      localBotFiles: { 'bot-fern-1': localFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: null,
+          shortId: 'pub12345'
+        }
+      }
+    })
+  )
+  assert.deepEqual(first.plan.conflicts, [])
+  assert.equal(first.plan.baseCommit, null)
+  assert.deepEqual(
+    first.plan.actions.map((a) => a.kind),
+    ['publish-workspace-blueprint']
+  )
+  assert.equal(first.effects.nextPrivateConfig, null)
+  assert.equal(first.plan.workspacePublications.length, 1)
+  assert.equal(first.plan.workspacePublications[0]!.branch, 'menagerie/fern-pub12345')
+  assert.equal(first.plan.workspacePublications[0]!.workspaceBaseRevision, COMMIT_WS)
+  assert.equal(first.effects.workspaceBlueprints.length, 1)
+  assert.equal(
+    first.effects.workspaceBlueprints[0]!.blueprint.manifest.purpose,
+    'Waters the greenhouse plants.'
+  )
+  assert.equal(
+    JSON.stringify(first.effects.workspaceBlueprints[0]!.blueprint).includes('Secret private fact'),
+    false
+  )
+  assert.ok(first.plan.warnings.some((w) => /MEMORY\.md/.test(w)))
+
+  // Digest changes when workspaceBaseRevision moves or local bot files change.
+  const movedBase = await createPlan(
+    baseInput({
+      request: basePublishRequest,
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [localFern],
+      localBotFiles: { 'bot-fern-1': localFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_B,
+          blueprint: null,
+          shortId: 'pub12345'
+        }
+      }
+    })
+  )
+  assert.notEqual(movedBase.digest, first.digest)
+
+  const editedLocal = await createPlan(
+    baseInput({
+      request: basePublishRequest,
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [localFern],
+      localBotFiles: {
+        'bot-fern-1': { ...localFiles, soul: '# Fern\n\nWaters orchids.\n' }
+      },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: null,
+          shortId: 'pub12345'
+        }
+      }
+    })
+  )
+  assert.notEqual(editedLocal.digest, first.digest)
+
+  // 2) Existing blueprint in project repo belonging to an UNRELATED bot (different display name) -> blocked!
+  const unrelatedBot: OrcaBot = {
+    id: 'bot-sage-1',
+    name: 'Sage',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const unrelatedBlocked = await createPlan(
+    baseInput({
+      request: {
+        ...basePublishRequest,
+        bot: {
+          orcaBotId: 'bot-sage-1',
+          manifest: { ...fernManifest({ name: 'Sage' }), purpose: null }
+        }
+      },
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [unrelatedBot],
+      localBotFiles: { 'bot-sage-1': localFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: fernBlueprint(),
+          shortId: 'pub12345'
+        }
+      }
+    })
+  )
+  assert.equal(unrelatedBlocked.plan.actions.length, 0)
+  assert.equal(unrelatedBlocked.plan.conflicts.length, 1)
+  assert.match(unrelatedBlocked.plan.conflicts[0]!.message, /Fern.*Sage/)
+
+  // 3) Existing blueprint for same bot with verified base -> warns about existing blueprint and 3-way merges cleanly,
+  //    reusing existing blueprint's purpose when draft purpose is null.
+  const existingBp = fernBlueprint('Old soul.\n')
+  const updatedLocalFiles: LocalBotFiles = {
+    ...localFiles,
+    soul: 'New soul.\n',
+    skills: existingBp.skills
+  }
+  const updateSameBot = await createPlan(
+    baseInput({
+      request: basePublishRequest,
+      settings: noPrivateRepoSettings,
+      repoStatus: null,
+      remoteConfig: null,
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: null,
+        lastSyncedAt: null,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern-1', syncedDigest: null }]
+      },
+      importBaseProvenance: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'fern'
+      },
+      baseBotFiles: {
+        fern: { soul: existingBp.soul, skills: existingBp.skills, memory: { index: null, files: [] } }
+      },
+      orcaBots: [localFern],
+      localBotFiles: { 'bot-fern-1': updatedLocalFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: existingBp,
+          shortId: 'pub99999'
+        }
+      }
+    })
+  )
+  assert.deepEqual(updateSameBot.plan.conflicts, [])
+  assert.equal(updateSameBot.plan.actions.length, 1)
+  assert.ok(updateSameBot.plan.warnings.some((w) => /already exists/.test(w)))
+  assert.equal(
+    updateSameBot.effects.workspaceBlueprints[0]!.blueprint.manifest.purpose,
+    existingBp.manifest.purpose
+  )
+  assert.equal(updateSameBot.effects.workspaceBlueprints[0]!.blueprint.soul, 'New soul.\n')
+})
+
+test('v0.2.1: save slug collision guard blocks unrelated bots (even with identical SOUL.md or destination switch) while preserving same-bot and B2 recreated same-name updates', async () => {
+  const existingSoul = 'Waters the imaginary plants.\n'
+  const identicalFiles: LocalBotFiles = {
+    soul: existingSoul,
+    skills: fernBlueprint().skills,
+    memory: { index: null, files: [] }
+  }
+  const sageBot: OrcaBot = {
+    id: 'bot-sage',
+    name: 'Sage',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const fernBot: OrcaBot = {
+    id: 'bot-fern-live',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+
+  // 1) Unrelated bot ("Sage") claiming taken private slug "fern" even with identical SOUL.md -> BLOCKED!
+  const privateCollision = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-sage',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: { ...fernManifest({ name: 'Sage' }), purpose: null }
+          }
+        ]
+      },
+      orcaBots: [sageBot],
+      localBotFiles: { 'bot-sage': identicalFiles }
+    })
+  )
+  assert.equal(privateCollision.plan.actions.length, 0)
+  assert.equal(privateCollision.plan.conflicts.length, 1)
+  assert.match(privateCollision.plan.conflicts[0]!.message, /Slug "fern".*"Fern".*"Sage"/)
+
+  // 2) Unrelated bot switching private -> workspace on taken slug "fern" -> BLOCKED!
+  const switchToWorkspaceCollision = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-sage',
+            slug: 'fern',
+            source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' },
+            manifest: { ...fernManifest({ name: 'Sage' }), purpose: null }
+          }
+        ]
+      },
+      orcaBots: [sageBot],
+      localBotFiles: { 'bot-sage': identicalFiles },
+      workspaceSources: {
+        fern: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: null,
+          shortId: 'abcd1234'
+        }
+      }
+    })
+  )
+  assert.equal(switchToWorkspaceCollision.plan.actions.length, 0)
+  assert.equal(switchToWorkspaceCollision.plan.conflicts.length, 1)
+  assert.match(switchToWorkspaceCollision.plan.conflicts[0]!.message, /Slug "fern".*"Fern".*"Sage"/)
+
+  // 3) Unrelated bot switching workspace -> private on taken workspace slug "otto" -> BLOCKED!
+  const switchToPrivateCollision = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-sage',
+            slug: 'otto',
+            source: { kind: 'private' },
+            manifest: { ...ottoManifest({ name: 'Sage' }), purpose: null }
+          }
+        ]
+      },
+      orcaBots: [sageBot],
+      localBotFiles: { 'bot-sage': identicalFiles },
+      workspaceSources: {
+        otto: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: ottoBlueprint(),
+          shortId: 'abcd1234'
+        }
+      }
+    })
+  )
+  assert.equal(switchToPrivateCollision.plan.actions.length, 0)
+  assert.equal(switchToPrivateCollision.plan.conflicts.length, 1)
+  assert.match(switchToPrivateCollision.plan.conflicts[0]!.message, /Slug "otto".*"Otto".*"Sage"/)
+
+  // 4) Second live bot ALSO named "Fern" while original bot-fern-live is still alive in localState -> BLOCKED!
+  const secondLiveFern: OrcaBot = {
+    id: 'bot-fern-duplicate',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const duplicateLiveBot = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern-duplicate',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: null
+          }
+        ]
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern-live', syncedDigest: null }]
+      },
+      orcaBots: [fernBot, secondLiveFern],
+      localBotFiles: { 'bot-fern-duplicate': identicalFiles }
+    })
+  )
+  assert.equal(duplicateLiveBot.plan.actions.length, 0)
+  assert.equal(duplicateLiveBot.plan.conflicts.length, 1)
+  assert.match(duplicateLiveBot.plan.conflicts[0]!.message, /Slug "fern"/)
+
+  // 5) Legitimate same-bot update (matching localState.orcaBotId, even if renamed) -> SUCCEEDS!
+  const renamedSameBot: OrcaBot = { ...fernBot, name: 'Fern v2' }
+  const sameBotUpdate = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern-live',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: { ...fernManifest({ name: 'Fern v2' }), purpose: null }
+          }
+        ]
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern-live', syncedDigest: null }]
+      },
+      baseBotFiles: { fern: identicalFiles },
+      orcaBots: [renamedSameBot],
+      localBotFiles: { 'bot-fern-live': { ...identicalFiles, soul: 'Updated.\n' } }
+    })
+  )
+  assert.deepEqual(sameBotUpdate.plan.conflicts, [])
+  assert.ok(sameBotUpdate.plan.actions.some((a) => a.kind === 'write-config'))
+
+  // 6) B2 recreated same-name bot (old orcaBotId no longer exists in orcaBots, case-insensitive name match) -> SUCCEEDS!
+  const recreatedFern: OrcaBot = {
+    id: 'bot-fern-new',
+    name: 'fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const recreatedUpdate = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-fern-new',
+            slug: 'fern',
+            source: { kind: 'private' },
+            manifest: null
+          }
+        ]
+      },
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: COMMIT_A,
+        lastSyncedAt: 1000,
+        projects: [],
+        bots: [{ slug: 'fern', orcaBotId: 'bot-fern-deleted', syncedDigest: null }]
+      },
+      orcaBots: [recreatedFern],
+      localBotFiles: { 'bot-fern-new': identicalFiles }
+    })
+  )
+  assert.deepEqual(recreatedUpdate.plan.conflicts, [])
+})
+
+test('v0.2.1: restore blocks duplicate display-name saved bots and ambiguous multiple local bots', async () => {
+  const duplicateSavedConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern-a', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint('Soul A.\n'),
+          manifest: fernManifest({ slug: 'fern-a', name: 'Fern' })
+        },
+        memory: { index: null, files: [] }
+      },
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern-b', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint('Soul B.\n'),
+          manifest: fernManifest({ slug: 'fern-b', name: 'fern' })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const singleLocalFern: OrcaBot = {
+    id: 'bot-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+
+  // 1) Two saved bots resolving to the same existing local bot -> BLOCKED!
+  const sameTargetCollision = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern-a', 'fern-b'] },
+      remoteConfig: duplicateSavedConfig,
+      orcaBots: [singleLocalFern],
+      localBotFiles: { 'bot-1': { soul: '', skills: [], memory: { index: null, files: [] } } }
+    })
+  )
+  assert.equal(sameTargetCollision.plan.actions.length, 0)
+  assert.equal(sameTargetCollision.plan.conflicts.length, 2)
+  assert.match(sameTargetCollision.plan.conflicts[0]!.message, /fern-a.*fern-b.*Fern/)
+
+  // 2) Two saved bots sharing the same display name when neither exists locally yet -> BLOCKED!
+  const duplicateOfferCollision = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern-a', 'fern-b'] },
+      remoteConfig: duplicateSavedConfig,
+      orcaBots: []
+    })
+  )
+  assert.equal(duplicateOfferCollision.plan.actions.length, 0)
+  assert.equal(duplicateOfferCollision.plan.conflicts.length, 2)
+  assert.match(duplicateOfferCollision.plan.conflicts[0]!.message, /share the same display name/)
+
+  // 3) Multiple local Orca bots sharing the same case-insensitive display name with no localState match -> BLOCKED!
+  const ambiguousLocal = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      orcaBots: [
+        { id: 'bot-1', name: 'Fern', agent: 'claude', paused: false, choices: null },
+        { id: 'bot-2', name: 'fern', agent: 'claude', paused: false, choices: null }
+      ]
+    })
+  )
+  assert.equal(ambiguousLocal.plan.actions.length, 0)
+  assert.equal(ambiguousLocal.plan.conflicts.length, 1)
+  assert.match(ambiguousLocal.plan.conflicts[0]!.message, /Multiple local Orca bots/)
+})
+
+test('v0.2.1: restore and import-blueprint block missing agents and unavailable models, while respecting modelsKnown: false', async () => {
+  const available = [
+    { agent: 'claude', models: ['claude-opus-5-6', 'claude-sonnet-5-6'], modelsKnown: true },
+    { agent: 'copilot', models: [], modelsKnown: false }
+  ]
+
+  // 1) Missing agent on restore -> blocked naming the exact agent
+  const missingAgent = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['otto'] },
+      workspaceSources: {
+        otto: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: ottoBlueprint(),
+          shortId: 'abcd1234'
+        }
+      },
+      availableAgents: available
+    })
+  )
+  assert.equal(missingAgent.plan.actions.length, 0)
+  assert.equal(missingAgent.plan.conflicts.length, 1)
+  assert.match(missingAgent.plan.conflicts[0]!.message, /Agent "codex".*"Otto"/)
+
+  // 2) Unavailable model on restore -> blocked naming both model and agent
+  const missingModel = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      availableAgents: available
+    })
+  )
+  assert.equal(missingModel.plan.actions.length, 0)
+  assert.equal(missingModel.plan.conflicts.length, 1)
+  assert.match(
+    missingModel.plan.conflicts[0]!.message,
+    /Model "example-model-1".*agent "claude".*"Fern"/
+  )
+
+  // 3) Agent with modelsKnown: false (e.g. copilot returning empty models + error) -> NOT a false positive!
+  const copilotConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint(),
+          manifest: fernManifest({ agent: 'copilot', model: 'some-copilot-model' })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const unknownModelsAllowed = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig: copilotConfig,
+      availableAgents: available
+    })
+  )
+  assert.deepEqual(unknownModelsAllowed.plan.conflicts, [])
+  assert.equal(unknownModelsAllowed.plan.actions[0]!.kind, 'offer-bot')
+
+  // 4) Missing agent on import-blueprint -> blocked naming the exact agent
+  const importMissingAgent = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      repoStatus: null,
+      remoteConfig: null,
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: ottoBlueprint()
+      },
+      availableAgents: available
+    })
+  )
+  assert.equal(importMissingAgent.plan.actions.length, 0)
+  assert.equal(importMissingAgent.plan.conflicts.length, 1)
+  assert.match(importMissingAgent.plan.conflicts[0]!.message, /Agent "codex".*"Otto"/)
+})

@@ -151,7 +151,9 @@ async function createMachine(t: TestContext, world: World, name: string, options
     offers: [] as Record<string, string>[], calls: [] as string[][], forgetErrors: [] as string[] }
   const state = {
     visibility: 'private' as 'private' | 'public',
-    before: null as ((request: ExecRequest) => void) | null
+    before: null as ((request: ExecRequest) => void) | null,
+    failSet: false,
+    availableAgents: null as null | { agent: string; models: { id: string; resolvedModel?: string }[]; error?: string }[]
   }
   const botFolder = (id: string) => join(botsRoot, 'local-' + id)
 
@@ -179,6 +181,10 @@ async function createMachine(t: TestContext, world: World, name: string, options
         orca.offers.push(flags)
         return reply({})
       }
+      case 'agent models': {
+        if (state.availableAgents === null) throw new Error('Unexpected Orca command: agent models')
+        return reply(state.availableAgents)
+      }
     }
     assert.ok(bot, 'Unexpected Orca command: ' + command)
     switch (command) {
@@ -189,6 +195,9 @@ async function createMachine(t: TestContext, world: World, name: string, options
         return reply({})
       }
       case 'bot set': {
+        if (state.failSet) {
+          return JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Unavailable model' } })
+        }
         for (const key of ['agent', 'model', 'effort', 'code-work', 'questions']) {
           if (flags[key]) bot.settings[key] = flags[key]
         }
@@ -217,10 +226,17 @@ async function createMachine(t: TestContext, world: World, name: string, options
     return repo
   }
   /** What Orca leaves on disk once the user has made a bot. */
-  function addBot(files: Record<string, string | Buffer> = { 'SOUL.md': PURPOSE + '\n' }) {
-    orca.bots.push({ id: 'fern-id', name: 'Fern', agent: 'claude', tools: [], settings: {} })
-    write(botFolder('fern-id'), { 'bot.json': '{"id":"fern-id"}', 'AGENTS.md': 'Made by Orca for ' + name,
+  function addBot(
+    files: Record<string, string | Buffer> = { 'SOUL.md': PURPOSE + '\n' },
+    info: { id?: string; name?: string; agent?: string } = {}
+  ) {
+    const id = info.id ?? 'fern-id'
+    const botName = info.name ?? 'Fern'
+    const agent = info.agent ?? 'claude'
+    orca.bots.push({ id, name: botName, agent, tools: [], settings: {} })
+    write(botFolder(id), { 'bot.json': JSON.stringify({ id }), 'AGENTS.md': 'Made by Orca for ' + name,
       'CLAUDE.md': 'Made by Orca for ' + name, ...files })
+    return botFolder(id)
   }
 
   // --- Real Git, except for the questions that would go to the internet ---
@@ -1009,4 +1025,237 @@ test('only imports from the same project and branch reuse a saved bot base', asy
   const privateBot = await b.refused(request)
   assert.ok(privateBot.conflicts.some(c => c.message.includes('both_added')))
   assert.equal(b.read('SOUL.md'), SOUL)
+})
+
+test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or projectsRoot, protects dirty checkout, excludes memory, blocks secrets, and rejects stale approvals', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  // Even if private repo visibility would be public, standalone publish does not use a private repo!
+  a.state.visibility = 'public'
+
+  const checkout = world.clone(TEAPOT, join(a.home, 'teapot'))
+  a.addRepo(checkout)
+  // Make the user's local checkout dirty on a different branch.
+  world.git(checkout, 'switch', '--quiet', '-c', 'feature/dirty')
+  write(checkout, { 'staged.txt': 'Staged.\n' })
+  world.git(checkout, 'add', 'staged.txt')
+  write(checkout, { 'README.md': 'Dirty local edit.\n', 'untracked.txt': 'Untracked.\n' })
+  const checkoutBefore = fingerprint(checkout)
+
+  a.addBot({
+    'SOUL.md': SOUL,
+    'MEMORY.md': MEMORY,
+    'memory/notes.md': 'Very private note.\n',
+    'skills/watering/SKILL.md': 'Water the driest plant first.\n'
+  })
+
+  // 1) Status discovers local bot & registered project even when repo === null.
+  const status = value(await a.worker.request('status.get'))
+  assert.equal(status.repo, null)
+  assert.deepEqual(status.localBots, [{ orcaBotId: 'fern-id', name: 'Fern', agent: 'claude', suggestedSlug: 'fern' }])
+  assert.deepEqual(status.localProjects, [{
+    orcaRepoId: 'teapot', name: 'teapot', path: checkout, repoUrl: TEAPOT, baseRef: 'main'
+  }])
+
+  const publishRequest: PlanRequest = {
+    kind: 'publish-blueprint',
+    projectRepoUrl: TEAPOT,
+    baseRef: 'origin/main',
+    botSlug: 'fern',
+    bot: { orcaBotId: 'fern-id', manifest: { ...manifest, purpose: null } }
+  }
+
+  // 2) Secrets in SOUL.md or skills or tools block publish without leaking the secret.
+  const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  a.write({ 'SOUL.md': `Token ${secret}\n` })
+  const secretPlan = await a.refused(publishRequest)
+  assert.equal(JSON.stringify(secretPlan).includes(secret), false)
+  assert.ok(secretPlan.conflicts.some(c => c.message.includes('secret_detected')))
+  a.write({ 'SOUL.md': SOUL })
+
+  // 3) Memory-named skill inside blueprint is strictly blocked.
+  a.write({ 'skills/watering/MEMORY.md': 'Nope.\n' })
+  await a.refused(publishRequest)
+  rmSync(join(a.folder, 'skills/watering/MEMORY.md'))
+
+  // 4) Preview shows PR branch, files, resolved purpose, and local-memory exclusion warning.
+  const mainBefore = world.git(world.bare(TEAPOT), 'rev-parse', 'main')
+  const preview1 = await a.preview(publishRequest)
+  assert.deepEqual(preview1.plan.conflicts, [])
+  assert.deepEqual(preview1.plan.actions.map(act => act.kind), ['publish-workspace-blueprint'])
+  assert.equal(preview1.plan.workspacePublications.length, 1)
+  assert.equal(preview1.plan.workspacePublications[0]!.baseRef, 'main')
+  assert.equal(preview1.plan.workspacePublications[0]!.workspaceBaseRevision, mainBefore)
+  assert.ok(preview1.plan.warnings.some(w => /MEMORY\.md/.test(w)))
+
+  // 5) Stale digest when local bot files change between preview and apply -> rejected with plan_stale.
+  a.write({ 'SOUL.md': SOUL + 'Late edit.\n' })
+  const staleLocal = await a.finish(value(await a.start(preview1.digest)))
+  assert.equal(staleLocal.status, 'failed')
+  assert.equal(staleLocal.error?.code, 'plan_stale')
+  a.write({ 'SOUL.md': SOUL })
+
+  // 6) Stale approval when remote base branch moves between preview and apply -> rejected with plan_stale.
+  const preview2 = await a.preview(publishRequest)
+  const other = world.clone(TEAPOT, join(world.root, 'other-mover'))
+  write(other, { 'moved.txt': 'upstream change\n' })
+  world.commit(other, 'Move main')
+  const staleBase = await a.finish(value(await a.start(preview2.digest)))
+  assert.equal(staleBase.status, 'failed')
+  assert.equal(staleBase.error?.code, 'plan_stale')
+
+  // 7) Fresh preview & apply publishes PR branch via managed clone, leaves dirty checkout untouched,
+  //    excludes MEMORY.md / memory/*, writes zero private repo refs, and records PR URL.
+  const job = await a.apply(publishRequest)
+  assert.equal(job.kind, 'publish-blueprint')
+  assert.equal(job.publications.length, 1)
+  const { branch, prUrl } = job.publications[0]!
+  assert.match(branch, /^menagerie\/fern-[a-z0-9]{6,12}$/)
+  assert.equal(prUrl, 'https://github.com/acme/teapot/pull/7')
+  assert.deepEqual(
+    world.files(TEAPOT, branch).filter(p => p.startsWith('.menagerie/')),
+    [
+      '.menagerie/bots/fern/SOUL.md',
+      '.menagerie/bots/fern/bot.json',
+      '.menagerie/bots/fern/skills/watering/SKILL.md'
+    ]
+  )
+  const publishedManifest = parseBotManifest(JSON.parse(world.show(TEAPOT, '.menagerie/bots/fern/bot.json', branch)))
+  assert.ok(publishedManifest.ok)
+  assert.equal(publishedManifest.value.purpose, PURPOSE)
+  assert.equal(world.refs(PRIVATE), '')
+  assert.deepEqual(fingerprint(checkout), checkoutBefore)
+
+  // 8) Merge the PR; an unrelated bot trying to publish under slug "fern" is blocked, while Fern updates cleanly!
+  world.git(other, 'fetch', 'origin')
+  world.git(other, 'merge', '--quiet', '--no-ff', '-m', 'Merge Fern blueprint', 'origin/' + branch)
+  world.git(other, 'push', '--quiet', 'origin', 'HEAD:main')
+
+  a.addBot({ 'SOUL.md': SOUL }, { id: 'sage-id', name: 'Sage', agent: 'claude' })
+  const unrelatedConflict = await a.refused({
+    kind: 'publish-blueprint',
+    projectRepoUrl: TEAPOT,
+    baseRef: 'main',
+    botSlug: 'fern',
+    bot: { orcaBotId: 'sage-id', manifest: { ...manifest, name: 'Sage', purpose: null } }
+  })
+  assert.ok(unrelatedConflict.conflicts.some(c => /Fern.*Sage/.test(c.message)))
+
+  a.write({ 'SOUL.md': SOUL + 'Check humidity too.\n' })
+  const secondPreview = await a.preview(publishRequest)
+  assert.deepEqual(secondPreview.plan.conflicts, [])
+  assert.ok(secondPreview.plan.warnings.some(w => /already exists/.test(w)))
+  const secondJob = await a.apply(publishRequest)
+  assert.equal(
+    world.show(TEAPOT, '.menagerie/bots/fern/SOUL.md', secondJob.publications[0]!.branch),
+    SOUL + 'Check humidity too.\n'
+  )
+  assert.deepEqual(fingerprint(checkout), checkoutBefore)
+})
+
+test('v0.2.1: save blocks unrelated bot slug collisions (including destination switches) and preserves recreated same-name bots', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  await a.apply(CONNECT)
+  await a.apply(saveBot())
+
+  // Add unrelated local bot "Sage" with identical SOUL.md.
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY }, { id: 'sage-id', name: 'Sage', agent: 'claude' })
+  const privateCollision = await a.refused({
+    kind: 'save',
+    projects: [],
+    bots: [{
+      slug: 'fern',
+      orcaBotId: 'sage-id',
+      source: { kind: 'private' },
+      manifest: { ...manifest, name: 'Sage', purpose: null }
+    }]
+  })
+  assert.ok(privateCollision.conflicts.some(c => /Slug "fern".*"Fern".*"Sage"/.test(c.message)))
+
+  // Switching private -> workspace on taken slug "fern" by unrelated bot "Sage" is also blocked.
+  const switchCollision = await a.refused({
+    kind: 'save',
+    projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }],
+    bots: [{
+      slug: 'fern',
+      orcaBotId: 'sage-id',
+      source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' },
+      manifest: { ...manifest, name: 'Sage', purpose: null }
+    }]
+  })
+  assert.ok(switchCollision.conflicts.some(c => /Slug "fern".*"Fern".*"Sage"/.test(c.message)))
+
+  // Recreated same-name bot (B2: fresh machine with no localState and new orcaBotId, same name "Fern") still succeeds!
+  const b = await createMachine(t, world, 'b')
+  b.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': '- Recreated bot fact\n' }, { id: 'fern-recreated', name: 'Fern', agent: 'claude' })
+  await b.apply(CONNECT)
+  await b.apply({
+    kind: 'save',
+    projects: [],
+    bots: [{ slug: 'fern', orcaBotId: 'fern-recreated', source: { kind: 'private' }, manifest: null }]
+  })
+  assert.match(world.show(PRIVATE, 'bots/fern/MEMORY.md'), /Recreated bot fact/)
+})
+
+test('v0.2.1: restore blocks duplicate/ambiguous bots, missing agents/models, and leaves files byte-identical if setBotLaunch fails', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  await a.apply(CONNECT)
+  await a.apply(saveBot())
+
+  // 1) Missing agent blocks restore preview naming the agent.
+  await b.apply(CONNECT)
+  b.state.availableAgents = [
+    { agent: 'codex', models: [{ id: 'gpt-5-codex' }] },
+    { agent: 'copilot', models: [], error: 'No models returned' }
+  ]
+  const noClaude = await b.refused(RESTORE)
+  assert.ok(noClaude.conflicts.some(c => /Agent "claude".*"Fern"/.test(c.message)))
+
+  // 2) Unavailable model blocks restore preview naming model and agent.
+  b.state.availableAgents.push({ agent: 'claude', models: [{ id: 'claude-opus-5-6' }] })
+  const wrongModel = await b.refused(RESTORE)
+  assert.ok(wrongModel.conflicts.some(c => /Model "example-model-1".*agent "claude".*"Fern"/.test(c.message)))
+
+  // 3) Ambiguous multiple local bots with the same display name block restore.
+  b.state.availableAgents = [{ agent: 'claude', models: [{ id: 'example-model-1' }] }]
+  b.addBot({ 'SOUL.md': PURPOSE + '\n' }, { id: 'fern-1', name: 'Fern', agent: 'claude' })
+  b.addBot({ 'SOUL.md': PURPOSE + '\n' }, { id: 'fern-2', name: 'fern', agent: 'claude' })
+  const ambiguous = await b.refused(RESTORE)
+  assert.ok(ambiguous.conflicts.some(c => /Multiple local Orca bots/.test(c.message)))
+
+  // 4) Single local bot, but setBotLaunch fails at apply time -> local bot files stay byte-identical!
+  b.orca.bots = b.orca.bots.filter(bot => bot.id === 'fern-1')
+  const fernDir = join(b.botsRoot, 'local-fern-1')
+  const beforeFiles = fingerprint(fernDir)
+  b.state.failSet = true
+  const { digest } = await b.preview(RESTORE)
+  const failedJob = await b.finish(value(await b.start(digest)))
+  assert.equal(failedJob.status, 'failed')
+  assert.equal(failedJob.error?.code, 'orca_cli_failed')
+  assert.match(failedJob.error!.message, /agent "claude".*model "example-model-1"/)
+  assert.deepEqual(fingerprint(fernDir), beforeFiles)
+
+  // 5) Once setBotLaunch succeeds, restore completes cleanly.
+  b.state.failSet = false
+  await b.apply(RESTORE)
+  assert.equal(readFileSync(join(fernDir, 'SOUL.md'), 'utf8'), SOUL)
+  assert.equal(readFileSync(join(fernDir, 'MEMORY.md'), 'utf8'), MEMORY)
+
+  // 6) Two saved bots with the same display name in the backup are blocked on restore.
+  const other = world.clone(PRIVATE, join(world.root, 'dup-edit'))
+  write(other, {
+    'bots/fern-two/binding.json': JSON.stringify({ schemaVersion: 1, slug: 'fern-two', source: { kind: 'private' } }),
+    'bots/fern-two/blueprint/bot.json': JSON.stringify({ ...manifest, slug: 'fern-two', name: 'fern' }),
+    'bots/fern-two/blueprint/SOUL.md': 'Second fern.\n'
+  })
+  world.commit(other, 'Add duplicate display name bot')
+  const dupRestore = await b.refused({ kind: 'restore', projectSlugs: [], botSlugs: ['fern', 'fern-two'] })
+  assert.ok(dupRestore.conflicts.length > 0)
 })

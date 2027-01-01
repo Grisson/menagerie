@@ -209,3 +209,60 @@ test('known Orca rejections give safe guidance and unknown errors stay redacted'
       { code: 'orca_cli_failed', message })
   }
 })
+
+test('listAvailableAgents parses orca agent models --json including error entries and falls back to null', async () => {
+  const { calls, cli } = fake([
+    {
+      agent: 'claude',
+      origin: 'probe',
+      models: [
+        { id: 'claude-opus-5-6', resolvedModel: 'claude-opus-5-6', label: 'Opus 5.6' },
+        { id: 'claude-sonnet', resolvedModel: 'claude-sonnet-5-6', label: 'Sonnet' }
+      ]
+    },
+    {
+      agent: 'copilot',
+      models: [],
+      error: 'The provider did not return a model listing for this host and workspace.'
+    },
+    {
+      agent: 'empty-agent',
+      models: []
+    }
+  ])
+  const agents = await cli.listAvailableAgents!()
+  assert.deepEqual(agents, [
+    {
+      agent: 'claude',
+      models: ['claude-opus-5-6', 'claude-sonnet', 'claude-sonnet-5-6'],
+      modelsKnown: true
+    },
+    {
+      agent: 'copilot',
+      models: [],
+      modelsKnown: false
+    },
+    {
+      agent: 'empty-agent',
+      models: [],
+      modelsKnown: false
+    }
+  ])
+  assert.deepEqual(calls.at(-1), ['agent', 'models', '--environment', 'local', '--json'])
+
+  // Unsupported/failing/malformed responses degrade gracefully to null so older Orca versions work.
+  for (const reply of [
+    new MenagerieError('orca_cli_failed', 'unknown command'),
+    'not json',
+    '{"ok":false,"error":{"code":"unknown_command","message":"unsupported"}}',
+    json({ notAnArray: true })
+  ]) {
+    assert.equal(await fake(reply).cli.listAvailableAgents!(), null)
+  }
+
+  // Cancellation still propagates rather than being swallowed.
+  await assert.rejects(
+    fake(new MenagerieError('cancelled', 'Cancelled.')).cli.listAvailableAgents!(),
+    { code: 'cancelled' }
+  )
+})

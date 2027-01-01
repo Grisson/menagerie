@@ -781,9 +781,13 @@ test('sharing explains what is missing when there is no bot or project', async (
   clean(q)
 })
 
-test('Sync replaces Save and Checklist and shows only the current bot and destinations', async () => {
+test('Sync replaces Save and shows only the current bot and destinations', async () => {
   for (const scenario of ['legacy-save', 'legacy-checklist', 'share-bot-connected'] as const) {
     const p = await open(scenario)
+    if (scenario === 'legacy-checklist') {
+      expect(p.valueOf(tabs) === 'restore' && p.find({ text: 'After restoring or importing' }), 'checklist lost')
+      await p.select(tabs, 'sync')
+    }
     expect(p.valueOf(tabs) === 'sync' && p.findAll({ type: 'Tab' }).map(tab => tab.label).join() === 'Sync,Restore,Settings',
       'legacy navigation')
     expect(p.find({ type: 'Heading', text: 'Fern' }) && !p.find({ type: 'Select', label: 'Bot' }) &&
@@ -822,6 +826,7 @@ test('first save uses focused bot defaults in empty and generated-only private r
 test('single restore uses the saved slug and shows worker focus changes verbatim', async () => {
   const message = 'Selected bot changed since preview. Preview again.'
   const p = await open('ready', {
+    'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: 'original' }] }),
     'plan.createForBot': ({ workspaceId, orcaBotId, request }) => {
       expect(workspaceId === 'A' && orcaBotId === 'b1' && request.kind === 'restore' &&
@@ -835,6 +840,10 @@ test('single restore uses the saved slug and shows worker focus changes verbatim
   await p.toggle(trust)
   await p.press(apply)
   expect(p.find({ text: message }) && !p.find(apply), 'lost stale message')
+  await workspace(p, 'B')
+  expect(p.find(button('Save Otto')) && p.find({ text: message }), 'trailing event erased the stale message')
+  await workspace(p, 'A')
+  expect(p.find(save) && !p.find({ text: message }), 'stale message survived a second switch')
   clean(p)
 })
 
@@ -920,14 +929,22 @@ test('a workspace mismatch never falls back to a local bot and retry checks agai
 test('Check setup refreshes status and keeps connection and changes visible if diagnostics fail', async () => {
   let reads = 0
   let checks = 0
+  let verified = 0
   const p = await open('settings', {
+    'repo.checkVisibility': () => {
+      verified++
+      return scenarios.ready.requests['repo.checkVisibility']()
+    },
     'status.get': () => {
       reads++
       return ok({ ...dirtyFolder, configIssues: [{ path: 'repo', message: 'Broken config' }] })
     },
-    'doctor.run': () => ++checks === 1
-      ? { ok: false, error: { code: 'io_failed', message: 'Check failed', retryable: true } }
-      : scenarios.settings.requests['doctor.run']
+    'doctor.run': () => {
+      expect(verified === checks + 2, 'diagnostics started before refresh completed')
+      return ++checks === 1
+        ? { ok: false, error: { code: 'io_failed', message: 'Check failed', retryable: true } }
+        : scenarios.settings.requests['doctor.run']
+    }
   })
   await p.press(button('Check setup'))
   expect(reads === 2 && checks === 1 && p.find({ text: 'Check failed' }) && p.find({ label: 'Needs attention' }) &&
@@ -952,5 +969,42 @@ test('a missing saved source cannot silently switch the bot to private', async (
     'status.get': ok({ ...ready, bots: [{ slug: 'fern', orcaId: 'b1', name: 'Fern', state: 'unknown', detail: null }] })
   })
   expect(p.find(save)?.disabled && p.find(attention), 'implicit destination change')
+  clean(p)
+})
+
+test('configuration issues allow connection and folder previews with verified private access', async () => {
+  for (const connected of [false, true]) {
+    const p = await open('settings', {
+      'status.get': ok({ ...ready, repo: connected ? ready.repo : null,
+        configIssues: [{ path: 'repo', message: 'Broken config' }],
+        backupFolder: { ...dirtyFolder.backupFolder!, state: 'behind' } }),
+      'plan.create': request => {
+        expect(request.kind === 'connect', 'wrong preview request')
+        return ok({ plan: folderPlan, digest })
+      }
+    })
+    const action = button(connected ? 'Preview folder update' : 'Preview connection')
+    expect(p.find({ text: 'Broken config' }) && p.find(action)?.disabled === false, 'connection blocked')
+    await p.press(action)
+    expect(p.find(apply)?.disabled, 'connection skipped review')
+    clean(p)
+  }
+})
+
+test('Restore waits for a running job without suggesting backup repairs', async () => {
+  const p = await open('running-job')
+  await p.select(tabs, 'restore')
+  expect(p.find({ text: /Wait for the current job/ }) && !p.find(button('Check private backup · Open Settings')),
+    'healthy backup shown as broken')
+  clean(p)
+})
+
+test('an unidentified workspace can still be reported as a non-bot worktree', async () => {
+  const p = await open('ready', {
+    'bot.current': ok({ kind: 'not_bot', workspaceId: 'project', reason: 'not_bot_workspace' })
+  })
+  expect(p.find({ text: 'Open a bot in Orca to sync it.' }), 'initial worktree misidentified')
+  await p.emit('workspace.changed', { context: null })
+  expect(p.find(button('Open Restore')) && !p.find(button('Try again')), 'non-bot worktree shown as unavailable')
   clean(p)
 })

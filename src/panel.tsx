@@ -27,7 +27,8 @@ async function checkBot() {
   let next: CurrentBotResult | null = null
   try {
     const reply = await plugin.request('bot.current', { workspaceId: workspaceId ?? null })
-    if (reply.ok && (workspaceId === undefined || reply.value.workspaceId === workspaceId)) next = reply.value
+    if (reply.ok && (workspaceId === undefined || reply.value.workspaceId === workspaceId ||
+        (workspaceId === null && reply.value.kind === 'not_bot'))) next = reply.value
   } catch {
     // A failed lookup is never permission to reuse an earlier bot.
   }
@@ -52,7 +53,7 @@ const saved = atom(false)
 const notice = atom(false)
 const cancelling = atom<string | null>(null)
 const busy = atom(false)
-const error = atom<string | null>(null)
+const error = atom<string | { stale: string } | null>(null)
 
 function navigate(next: string) {
   discard()
@@ -78,8 +79,9 @@ async function run(action: () => Promise<void>) {
 
 function result<T>(reply: Reply<T>) {
   if (reply.ok) return reply.value
-  set(error, reply.error.code === 'plan_stale' && !reply.error.message
-    ? 'Things changed since your preview. Preview again before applying.' : reply.error.message)
+  const { code, message } = reply.error
+  set(error, code === 'plan_stale'
+    ? { stale: message || 'Things changed since your preview. Preview again before applying.' } : message)
   return null
 }
 
@@ -92,7 +94,7 @@ async function cancel(jobId: string) {
       if (next.status === 'running') return
     }
   } catch {
-    set(error, 'Could not cancel the job. Check status and try again.')
+    set(error, 'Could not cancel the job. Refresh and try again.')
   }
   set(cancelling, null)
 }
@@ -104,7 +106,7 @@ async function verify(repoUrl: string) {
     const reply = await plugin.request('repo.checkVisibility', { repoUrl })
     if (read(target) === repoUrl) set(visibility, result(reply))
   } catch {
-    if (read(target) === repoUrl) set(error, 'Could not check repository privacy. Try Check Status again.')
+    if (read(target) === repoUrl) set(error, 'Could not check repository privacy. Try Refresh again.')
   }
 }
 
@@ -156,10 +158,8 @@ async function saveSettings(fields: MenagerieSettings) {
 
 async function diagnose() {
   set(report, null)
-  const [statusCheck, systemCheck] = await Promise.allSettled([refresh(), plugin.request('doctor.run')])
-  if (systemCheck.status === 'fulfilled') set(report, result(systemCheck.value))
-  if (statusCheck.status === 'rejected') throw statusCheck.reason
-  if (systemCheck.status === 'rejected') throw systemCheck.reason
+  await refresh()
+  set(report, result(await plugin.request('doctor.run')))
 }
 
 /** Importing or publishing a standalone bot blueprint reads only the project's repository, so it needs no private one. */
@@ -231,7 +231,8 @@ export function setup(ctx: PanelContext) {
   workspaceId = undefined
   const legacy = read(view)
   if (legacy === 'doctor') set(view, 'settings')
-  if (legacy === 'save' || legacy === 'checklist') set(view, 'sync')
+  if (legacy === 'save') set(view, 'sync')
+  if (legacy === 'checklist') set(view, 'restore')
   ctx.subscriptions.push(
     on('workspace.changed', ({ context }) => {
       const id = context?.workspaceId ?? null
@@ -240,7 +241,9 @@ export function setup(ctx: PanelContext) {
       resetShare()
       if (read(view) === 'sync') {
         discard()
-        set(error, null)
+        // job.start can report the focus change before Orca delivers this event.
+        const problem = read(error)
+        set(error, problem && typeof problem === 'object' ? problem.stale : null)
       }
       void checkBot()
     }),
@@ -278,7 +281,9 @@ export default function Panel() {
   const value = read(preview)
   const diagnostics = read(report)
   const loading = read(busy)
+  const problem = read(error)
   const disabled = loading || !allowed('save')
+  const connectDisabled = loading || !allowed('connect')
   const privateReview = value && value.plan.request.kind !== 'import-blueprint' && value.plan.request.kind !== 'publish-blueprint'
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
   const form = snapshot && current !== 'sync' ? selection(snapshot, current === 'restore' ? 'restore' : 'save') : null
@@ -305,7 +310,7 @@ export default function Panel() {
     </Tabs>
     {latest && <Job job={latest} cancel={() => cancel(latest.id)} cancelling={read(cancelling) === latest.id}/>}
     {loading && <Spinner label="Checking…"/>}
-    {read(error) && <Problem message={read(error)!}/>}
+    {problem && <Problem message={typeof problem === 'string' ? problem : problem.stale}/>}
     {privateReview && snapshot && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
     {value ? <Review value={value}
       savedBots={snapshot?.bots.flatMap(bot => bot.slug && bot.orcaId ? [bot.orcaId] : []) ?? []} apply={() => run(apply)}
@@ -329,6 +334,8 @@ export default function Panel() {
       </Stack>}
       {current === 'restore' && (snapshot ? <Stack>
         {selectionForm || (!configured ? <PrivateBackupNotice disabled={loading} openSettings={openSettings}/>
+          : latest?.status === 'running' && snapshot.repo && !issues.length && read(visibility)?.visibility === 'auth_required'
+          ? <Text>Wait for the current job to finish before restoring.</Text>
           : <Button disabled={loading} onPress={openSettings}>Check private backup · Open Settings</Button>)}
         {snapshot.projectBlueprints.length > 0 && <Blueprints items={snapshot.projectBlueprints}
           disabled={loading || !allowed('import-blueprint')} preview={importBlueprint}/>}
@@ -346,9 +353,9 @@ export default function Panel() {
         <Paged id="issues" items={issues} render={page => page.map((issue, i) => <Problem key={i} {...issue}/>)}/>
         {snapshot && (configured ? <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>
           : <PrivateBackupNotice disabled={loading}/>)}
-        {snapshot && configured && !snapshot.repo && <Button disabled={disabled}
+        {snapshot && configured && !snapshot.repo && <Button disabled={connectDisabled}
           onPress={() => run(() => prepare({ kind: 'connect' }))}>Preview connection</Button>}
-        {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={disabled}
+        {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={connectDisabled}
           update={snapshot.repo ? () => run(() => prepare({ kind: 'connect' })) : null}/>}
         {snapshot?.repo && <Drift status={snapshot}/>}
         {diagnostics && <SetupReport report={diagnostics}/>}

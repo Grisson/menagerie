@@ -6,9 +6,10 @@ import { createJournal } from './adapters/files/journal.ts'
 import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
   type JobRecord, type PlanRequest } from './core/model.ts'
 import { normalizeAbsolutePath, type Platform } from './core/paths.ts'
+import { resolveCurrentBot } from './jobs/current-bot.ts'
 import { execute } from './jobs/execute.ts'
-import { bareBranch, prepare, type FolderApproval } from './jobs/plan.ts'
-import { checkCancelled, defaults, failure, readSettings, runtime, valid, type Dependencies } from './jobs/runtime.ts'
+import { bareBranch, prepare, type FolderApproval, type Prepared } from './jobs/plan.ts'
+import { checkCancelled, defaults, failure, readSettings, runtime, valid, type Dependencies, type Runtime } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
 import type { Reply } from './protocol.ts'
 
@@ -18,11 +19,26 @@ declare module 'orca' {
   }
 }
 
-type Preview = { folder: FolderApproval | null; request: PlanRequest; digest: string; shortId: string }
+/** The focused bot a preview was made for. null for bulk previews. */
+type Scope = { workspaceId: string; orcaBotId: string }
+type Preview = { folder: FolderApproval | null; request: PlanRequest; digest: string; shortId: string; scope: Scope | null }
 
-function stale(): never {
-  throw new MenagerieError('plan_stale', 'Review a new plan before applying changes.', true)
+function stale(message = 'Review a new plan before applying changes.'): never {
+  throw new MenagerieError('plan_stale', message, true)
 }
+
+function onlyBot(request: PlanRequest, { orcaBotId }: Scope) {
+  switch (request.kind) {
+    case 'save': return !request.projects.length && request.bots.length === 1 && request.bots[0].orcaBotId === orcaBotId
+    // Only the saved files tell whose slug this is. `resolvesTo` checks it.
+    case 'restore': return !request.projectSlugs.length && request.botSlugs.length === 1
+    case 'publish-blueprint': return request.bot.orcaBotId === orcaBotId
+    default: return false
+  }
+}
+
+const resolvesTo = ({ botIds }: Prepared, { orcaBotId }: Scope) =>
+  botIds.size === 1 && [...botIds.values()][0] === orcaBotId
 
 export default function activate(orca: OrcaWorkerApi) {
   register(orca, defaults())
@@ -142,23 +158,53 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     })
   }))
 
-  orca.panels.handle('plan.create', (input, context) => reply(async () => {
+  const currentBot = (r: Runtime, workspaceId: string | null) =>
+    resolveCurrentBot({ host: orca.host, cli: r.cli, files: r.files, localState: r.host.localState }, workspaceId)
+  async function isFocused(r: Runtime, { workspaceId, orcaBotId }: Scope) {
+    const current = await currentBot(r, workspaceId)
+    return current.kind === 'bot' && current.bot.orcaBotId === orcaBotId
+  }
+
+  orca.panels.handle('bot.current', input => reply(async () => {
+    const workspaceId = input?.workspaceId ?? null
+    if (workspaceId !== null && typeof workspaceId !== 'string') throw new MenagerieError('invalid_input', 'Check the workspace.')
+    return currentBot(await runtime(orca, deps), workspaceId)
+  }))
+
+  async function createPreview(input: unknown, signal: AbortSignal, scope: Scope | null) {
     if ((await latest())?.status === 'running') running()
     return journal.withLock(async () => {
       preview = null
       const request = valid(parsePlanRequest(input))
+      if (scope && !onlyBot(request, scope)) throw new MenagerieError('invalid_input', 'Choose only the selected bot.')
       if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
         request.baseRef = bareBranch(request.baseRef)
       }
       const shortId = randomUUID().slice(0, 8)
-      const options = { signal: context.signal, onSpawn: null }
-      const { plan, digest, effects, folder } = await prepare(await runtime(orca, deps, options, request), request, shortId)
+      const options = { signal, onSpawn: null }
+      const r = await runtime(orca, deps, options, request)
+      if (scope && !await isFocused(r, scope)) {
+        throw new MenagerieError('conflict', 'Could not confirm the selected bot. Open it in Orca and try again.', true)
+      }
+      const prepared = await prepare(r, request, shortId)
+      const { plan, digest, effects, folder } = prepared
       checkCancelled(options)
+      if (scope && !resolvesTo(prepared, scope)) {
+        throw new MenagerieError('conflict', 'This backup does not belong to the selected bot.')
+      }
       if (!plan.conflicts.length && plan.actions.length) {
-        preview = { request, shortId, digest, folder: folder && { snapshot: folder, update: !!effects.backupFolderUpdate } }
+        preview = { request, shortId, digest, scope, folder: folder && { snapshot: folder, update: !!effects.backupFolderUpdate } }
       }
       return { plan, digest }
     })
+  }
+  orca.panels.handle('plan.create', (input, context) => reply(() => createPreview(input, context.signal, null)))
+  orca.panels.handle('plan.createForBot', (input, context) => reply(async () => {
+    const { workspaceId, orcaBotId, request } = input ?? {}
+    if (!workspaceId || typeof workspaceId !== 'string' || !orcaBotId || typeof orcaBotId !== 'string') {
+      throw new MenagerieError('invalid_input', 'Choose a bot.')
+    }
+    return createPreview(request, context.signal, { workspaceId, orcaBotId })
   }))
 
   async function run(approved: Preview, started: (job: JobRecord) => void) {
@@ -213,6 +259,7 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         }
         stale()
       }
+      if (approved.scope && !resolvesTo(next, approved.scope)) stale()
       const note = await execute(r, next, async result => {
         job.publications = [...job.publications, result]
         await persist()
@@ -248,6 +295,10 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       void journal.withLock(async () => {
         if (preview !== approved) stale()
         preview = null
+        // After this check the job belongs to the approved bot, whatever the user opens next.
+        if (approved.scope && !await isFocused(await runtime(orca, deps), approved.scope)) {
+          stale('Selected bot changed since preview. Preview again.')
+        }
         await run(approved, resolve)
       }).then(async () => {
         const next = await snapshot(false)

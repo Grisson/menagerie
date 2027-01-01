@@ -106,6 +106,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   if (request.kind === 'import-blueprint') {
     const { repoUrl, botSlug } = request
     const baseRef = request.baseRef
+    checkProject(repoUrl)
     const matches = orcaRepos.filter(repo => repo.kind === 'git' && repo.remoteUrl && remotesEqual(repo.remoteUrl, repoUrl))
     if (matches.length !== 1) throw new MenagerieError('conflict', 'Choose a project registered exactly once in Orca.')
     const { manifest, soul, skills } = await readProjectBlueprint({

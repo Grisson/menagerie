@@ -142,6 +142,8 @@ export type OrcaBotWorkChoices = {
   questions: 'chat' | 'needs-you' | 'default' | null
 }
 
+export type OrcaWorktree = { id: string; path: string; hostId: string | null; botHome: boolean }
+
 /** Public `orca` CLI commands only; never Orca's database or internal files. */
 export interface OrcaCli {
   version(): Promise<string>
@@ -168,6 +170,8 @@ export interface OrcaCli {
   /** Names of the bot's own tools, without those inherited from the user's agent setup. */
   listBotToolNames(botName: string): Promise<string[]>
   listRepos(): Promise<OrcaRepo[]>
+  /** `orca worktree ps`: every workspace, including the folders that are bots' homes. */
+  listWorktrees(): Promise<{ worktrees: OrcaWorktree[]; truncated: boolean }>
   /** `orca repo add` */
   addRepo(path: string): Promise<OrcaRepo>
   /** `orca repo set-base-ref` */
@@ -178,6 +182,9 @@ export interface OrcaCli {
    */
   listAvailableAgents?(): Promise<AvailableAgentInfo[] | null>
 }
+
+/** What a workspace folder is: `outside` the bots folder, a bot's home, or a home that cannot be trusted. */
+export type BotHome = { kind: 'outside' | 'invalid' | 'ambiguous' } | { kind: 'bot'; orcaBotId: string }
 
 /** The files a user writes in a local bot's folder. */
 export type LocalBotFiles = {
@@ -195,6 +202,8 @@ export type LocalBotFiles = {
 export interface BotFileStore {
   /** null when no folder has this bot id. */
   read(orcaBotId: string): Promise<LocalBotFiles | null>
+  /** Whose home a folder is, by its `bot.json`. Follows no link out of the bots folder. */
+  identify(path: string): Promise<BotHome>
   /**
    * Replaces the given parts; null leaves a part alone. Rejects with `conflict` and writes nothing
    * unless `digestOf(read(...))` still equals `expectedDigest`.

@@ -1417,3 +1417,83 @@ test('v0.2.1: an import saved by v0.2.0 still owns its bot when another branch i
   await c.apply({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'other', botSlug: 'otto' })
   assert.deepEqual(c.host.data().storage[legacyKey], legacy[legacyKey])
 })
+
+test('v0.3.0: a single-bot save leaves other saved bots and projects in the private backup byte-identical', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  a.addRepo(world.clone(GARDEN, join(a.projectsRoot, 'moon-garden')))
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY, 'memory/plants/cactus.md': 'Once a month.\n' })
+  const sageFolder = a.addBot(
+    { 'SOUL.md': 'Tends the herbs.\n', 'MEMORY.md': '- Basil likes warmth\n', 'skills/trim/SKILL.md': 'Trim weekly.\n' },
+    { id: 'sage-id', name: 'Sage', agent: 'codex' }
+  )
+  const sageManifest: BotManifest = {
+    schemaVersion: 1, slug: 'sage', name: 'Sage', purpose: 'Tends the herbs.', agent: 'codex',
+    model: null, effort: null, codeWork: null, questions: null, tools: []
+  }
+
+  await a.apply(CONNECT)
+  await a.apply({
+    kind: 'save',
+    projects: [
+      { slug: 'teapot', orcaRepoId: 'teapot' },
+      { slug: 'moon-garden', orcaRepoId: 'moon-garden' }
+    ],
+    bots: [
+      { slug: 'fern', orcaBotId: 'fern-id', manifest, source: { kind: 'private' } },
+      { slug: 'sage', orcaBotId: 'sage-id', manifest: sageManifest, source: { kind: 'private' } }
+    ]
+  })
+
+  const sageTreeBefore = world.git(world.bare(PRIVATE), 'rev-parse', 'main:bots/sage')
+  const projectsTreeBefore = world.git(world.bare(PRIVATE), 'rev-parse', 'main:projects')
+
+  // Edit both bots locally, then run a single-bot save for Fern only (projects: []).
+  const updatedSoul = SOUL + 'Check the soil moisture twice.\n'
+  const updatedMemory = MEMORY + '- The fern likes mist\n'
+  a.write({ 'SOUL.md': updatedSoul, 'MEMORY.md': updatedMemory })
+  write(sageFolder, { 'SOUL.md': 'Unsaved local edit to Sage.\n', 'MEMORY.md': '- Unsaved herb note\n' })
+
+  await a.apply(saveBot(null))
+
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), updatedSoul)
+  assert.equal(world.show(PRIVATE, 'bots/fern/MEMORY.md'), updatedMemory)
+  assert.equal(world.git(world.bare(PRIVATE), 'rev-parse', 'main:bots/sage'), sageTreeBefore)
+  assert.equal(world.git(world.bare(PRIVATE), 'rev-parse', 'main:projects'), projectsTreeBefore)
+  assert.equal(world.show(PRIVATE, 'bots/sage/blueprint/SOUL.md'), 'Tends the herbs.\n')
+  assert.equal(world.show(PRIVATE, 'bots/sage/MEMORY.md'), '- Basil likes warmth\n')
+  assert.ok(world.files(PRIVATE).includes('projects/teapot.json'))
+  assert.ok(world.files(PRIVATE).includes('projects/moon-garden.json'))
+})
+
+test('v0.3.0: a single-bot save safely recreates a missing menagerie.json on a recoverable empty backup after approval', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
+  await a.apply(CONNECT)
+  await a.apply(saveBot())
+
+  // Simulate deleting trial data while keeping only Menagerie's original .gitignore and .gitattributes.
+  const trial = world.clone(PRIVATE, join(world.root, 'trial-cleanup'))
+  world.git(trial, 'rm', '-r', 'bots', 'menagerie.json')
+  world.git(trial, 'commit', '--quiet', '-m', 'Remove trial backup files')
+  world.git(trial, 'push', '--quiet', 'origin', 'HEAD:main')
+  const deletedRef = world.git(world.bare(PRIVATE), 'rev-parse', 'main')
+  assert.equal(world.files(PRIVATE).includes('menagerie.json'), false)
+
+  const status = value(await a.worker.request('status.get'))
+  assert.deepEqual(status.configIssues, [])
+
+  const { plan, digest } = await a.preview(saveBot())
+  assert.deepEqual(plan.conflicts, [])
+  assert.ok(plan.actions.find(action => action.kind === 'write-config')?.paths.includes('menagerie.json'))
+  assert.equal(world.git(world.bare(PRIVATE), 'rev-parse', 'main'), deletedRef)
+
+  const job = await a.finish(value(await a.start(digest)))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.deepEqual(JSON.parse(world.show(PRIVATE, 'menagerie.json')), { schemaVersion: 1, kind: 'menagerie' })
+  assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), SOUL)
+  assert.equal(world.show(PRIVATE, 'bots/fern/MEMORY.md'), MEMORY)
+  assert.deepEqual((await a.preview(saveBot(null))).plan.actions, [])
+})

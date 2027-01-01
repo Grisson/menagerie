@@ -8,7 +8,7 @@ import { backupFolder } from './backup.ts'
 import { bareBranch, configuration, matchBot } from './plan.ts'
 import { failure, type Runtime } from './runtime.ts'
 
-function suggestSlug(name: string): string {
+export function suggestSlug(name: string): string {
   const candidate = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -85,7 +85,9 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
   }
   const installedBotSlugs = localState.bots.filter(row => bots.some(bot => bot.id === row.orcaBotId))
     .map(row => row.slug)
-  const projects = repos.map(repo => {
+  // The private repository is a backup destination, never a project to share bots with.
+  const others = repos.filter(repo => !url || !repo.remoteUrl || !remotesEqual(repo.remoteUrl, url))
+  const projects = others.map(repo => {
     const ref = repo.baseRef ?? config?.projects.find(p => repo.remoteUrl && remotesEqual(repo.remoteUrl, p.repoUrl))?.baseRef
     return { ...repo, baseRef: ref ? bareBranch(ref) : null }
   })
@@ -116,7 +118,7 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
       }
     }
     const local = matchBot(bot, bots, r, blueprint?.manifest.name)
-    const item: ItemStatus & { source: typeof source } = { slug, source, orcaId: local?.id ?? null,
+    const item: ItemStatus = { slug, source, orcaId: local?.id ?? null,
       name: local?.name ?? blueprint?.manifest.name ?? slug, detail,
       state: local ? 'unknown' : 'not_installed' }
     snapshot.bots.push(item)
@@ -132,7 +134,7 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
         : current === base ? 'remote_changes' : remote === base ? 'local_changes' : base ? 'conflict' : 'unknown'
     } catch (error) { item.detail = failure(error).message }
   }
-  for (const [items, locals] of [[snapshot.projects, repos], [snapshot.bots, bots]] as const) {
+  for (const [items, locals] of [[snapshot.projects, others], [snapshot.bots, bots]] as const) {
     for (const local of locals) {
       if (!items.some(item => item.orcaId === local.id)) {
         items.push({ slug: null, orcaId: local.id, name: local.name, state: 'not_saved', detail: null })

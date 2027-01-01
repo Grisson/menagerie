@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs'
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { canonicalJson, MenagerieError, parseBlueprint, parseBotMemory, type PortableFile } from '../../core/model.ts'
-import type { BotFileStore, LocalBotFiles } from '../../core/ports.ts'
+import { isContainedWithin, type Platform } from '../../core/paths.ts'
+import type { BotFileStore, BotHome, LocalBotFiles } from '../../core/ports.ts'
 import { atomic, bytes, directory, inspect, io, isAtomicTemp } from './io.ts'
 
 function conflict(): never {
@@ -28,6 +29,24 @@ function locate(root: string, id: string) {
     found = dir
   }
   return found
+}
+
+function identify(root: string, path: string): BotHome {
+  const platform = process.platform as Platform
+  const real = realpathSync.native
+  if (!lstatSync(root, { throwIfNoEntry: false })) return { kind: 'outside' }
+  // Orca may name the same folder with or without links above the bots folder, as in macOS's /tmp.
+  if (![root, real(root)].some(parent => isContainedWithin(path, parent, platform))) return { kind: 'outside' }
+  try {
+    if (!inspect(path)?.isDirectory() || !isContainedWithin(real(path), real(root), platform)) return { kind: 'invalid' }
+    const id = JSON.parse(bytes(join(path, 'bot.json')).toString('utf8'))?.id
+    if (typeof id !== 'string' || !id) return { kind: 'invalid' }
+    // Save and Restore find the folder by id, so it must be this one.
+    const dir = locate(root, id)
+    return dir && real(dir) === real(path) ? { kind: 'bot', orcaBotId: id } : { kind: 'invalid' }
+  } catch (error) {
+    return { kind: error instanceof MenagerieError && error.code === 'conflict' ? 'ambiguous' : 'invalid' }
+  }
 }
 
 function allowed(path: string) {
@@ -132,6 +151,9 @@ export function createBotFileStore(userData: string, root = join(homedir(), '.or
         const dir = locate(root, id)
         return dir ? snapshot(dir).files : null
       })
+    },
+    async identify(path) {
+      return io(() => identify(root, path))
     },
     async write(id, patch, expectedDigest) {
       return io(() => {

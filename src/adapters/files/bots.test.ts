@@ -160,3 +160,14 @@ test('a late conflict after a replace reports partial failure and the backup loc
   })
   assert.equal(readFileSync(join(dir, 'skills/one'), 'utf8'), 'live edit')
 })
+
+test('identifies only a bot home directly inside the bots folder', async t => {
+  const { dir, temp, store } = setup(t)
+  assert.deepEqual(await store.identify(dir), { kind: 'bot', orcaBotId: 'actual' })
+  assert.deepEqual(await store.identify(temp), { kind: 'outside' })
+  assert.deepEqual(await store.identify(join(temp, 'bots')), { kind: 'outside' })
+  writeFileSync(join(dir, 'skills', 'bot.json'), '{"id":"actual"}')
+  assert.deepEqual(await store.identify(join(dir, 'skills')), { kind: 'invalid' })
+  assert.deepEqual(await store.identify(join(temp, 'bots', 'gone')), { kind: 'invalid' })
+  assert.deepEqual(await createBotFileStore(temp, join(temp, 'none')).identify(dir), { kind: 'outside' })
+})

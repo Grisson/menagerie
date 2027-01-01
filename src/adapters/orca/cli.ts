@@ -118,6 +118,13 @@ export function createOrcaCli(options: Partial<RunOptions> & {
       await call('bot', 'memory', 'forget', ...flags({ bot, fact }))
     },
     async listRepos() { return rows((await call('repo', 'list')).repos).map(repo) },
+    async listWorktrees() {
+      const ps = await call('worktree', 'ps')
+      return { truncated: ps.truncated !== false, worktrees: rows(ps.worktrees).map(tree => ({
+        id: string(tree.worktreeId), path: string(tree.path), botHome: tree.botHome === true,
+        hostId: tree.hostId == null ? null : string(tree.hostId)
+      })) }
+    },
     async addRepo(path) {
       const added = await call('repo', 'add', '--path', argument(path))
       return repo(added.repo ?? added)

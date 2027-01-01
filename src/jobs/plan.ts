@@ -92,7 +92,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     if (!repoUrl) return null
     checkProject(repoUrl)
     const snapshot = await store.readWorkspaceBlueprint({ repoUrl, baseRef: project?.baseRef ?? null,
-      path: source.path }, options)
+      path: source.path, readOnly: request.kind === 'restore' }, options)
     return { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
   }
 

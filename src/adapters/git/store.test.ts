@@ -676,11 +676,15 @@ test('missing or bad backup indexes cannot overwrite partial data or custom supp
 
 test('project publication refuses conflicting indexes and private backup roots', async t => {
   const { store, checkout, commitFiles, publication, git, pushes, commitLink } = setupProject(t)
-  const reject = async (workspaceBaseRevision: string) => {
+  const reject = async (workspaceBaseRevision: string, blockRead = true) => {
+    const read = store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER, readOnly: true }, NONE)
+    if (blockRead) await refuses(read, 'invalid_config')
+    else assert.equal(value((await read).blueprint).soul, 'Reviews changes to the fictional teapot.\n')
     await refuses(store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }, NONE), 'invalid_config')
     await refuses(store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision }), blueprint('otto'), NONE), 'invalid_config')
   }
-  for (const path of ['menagerie.json', 'bots/otto/binding.json', '.menagerie/Menagerie.json', '.menagerie/menagerie.json', '.menagerie/menagerie.json/x']) {
+  for (const path of ['menagerie.json', 'bots/otto/binding.json', 'bots/otto/MEMORY.md', 'bots/otto/blueprint/bot.json',
+    '.menagerie/Menagerie.json', '.menagerie/menagerie.json', '.menagerie/menagerie.json/x']) {
     await reject(commitFiles(checkout, { [path]: '{"schemaVersion":1,"kind":"menagerie"}' }))
     git(checkout, 'rm', path)
   }
@@ -689,7 +693,7 @@ test('project publication refuses conflicting indexes and private backup roots',
     await reject(commitFiles(checkout, { '.menagerie/menagerie.json': invalid }))
   }
   git(checkout, 'rm', '.menagerie/menagerie.json')
-  await reject(commitFiles(checkout, { 'bots/otto/memory/notes.md': 'private' }))
+  await reject(commitFiles(checkout, { 'bots/otto/memory/notes.md': 'private' }), false)
   git(checkout, 'rm', 'bots/otto/memory/notes.md')
   await reject(commitLink(checkout, 'bots/discord/memory/store.ts', '../other'))
   git(checkout, 'rm', 'bots/discord/memory/store.ts')
@@ -750,3 +754,20 @@ test('a valid backup index never permits a Git support file link', async t => {
   await refuses(store.write(config()), 'invalid_config')
   await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
 })
+
+for (const name of ['README.md', 'schema.sql', 'data.json']) {
+  test('read-only project lookup ignores unrelated ' + name + ' without loading or publishing it', async t => {
+    const { store, checkout, commitFiles, git, state, publication, pushes } = setupProject(t)
+    const path = 'bots/discord/memory/' + name
+    const base = commitFiles(checkout, { 'bots/discord/memory/store.ts': 'export const store = {}', [path]: 'unrelated' })
+    const oid = git(checkout, 'rev-parse', 'HEAD:' + path)
+    const source = { repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }
+    const snapshot = await store.readWorkspaceBlueprint({ ...source, readOnly: true }, NONE)
+    assert.equal(value(snapshot.blueprint).soul, 'Reviews changes to the fictional teapot.\n')
+    assert.ok(!JSON.stringify(snapshot).includes('unrelated'))
+    assert.ok(!state.requests.some(req => req.args.includes('cat-file') && String(req.input).includes(oid)))
+    await refuses(store.readWorkspaceBlueprint(source, NONE), 'invalid_config')
+    await refuses(store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision: base }), blueprint('otto'), NONE), 'invalid_config')
+    assert.equal(pushes().length, 0)
+  })
+}

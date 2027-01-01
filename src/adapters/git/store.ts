@@ -287,7 +287,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     return { repo, commit }
   }
 
-  async function projectManifestMissing(repo: ManagedRepo, revision: string, options: RunOptions) {
+  async function projectManifestMissing(repo: ManagedRepo, revision: string, options: RunOptions, readOnly = false) {
     const root = await repo.must('inspect the project', ['ls-tree', '-z', '--name-only', revision], options)
     const names = root.toString('utf8').split('\0')
     // A project can contain source code under bots/<name>/memory/. Only inspect names,
@@ -296,7 +296,9 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
       .some(({ path, type }) => {
         if (/^bots\/[^/]+\/(binding\.json|MEMORY\.md|blueprint\/bot\.json)$/i.test(path)) return true
         if (!/^bots\/[^/]+\/memory(?:\/|$)/i.test(path)) return false
-        return type !== 'file' || !/\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|c|cpp|h|cs|swift)$/i.test(path)
+        // Only publication needs to classify ordinary files outside the blueprint.
+        if (type !== 'file') return true
+        return !readOnly && !/\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|c|cpp|h|cs|swift)$/i.test(path)
       })
     if (privateBots || names.some(name => name.toLowerCase() === repoPaths.manifest)) {
       throw new MenagerieError('invalid_config', 'This looks like a private backup. Choose a separate project.')
@@ -494,7 +496,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         const loaded = await loadBlueprint(repo, commit, slug, options)
         return {
           baseRef, workspaceBaseRevision: commit, blueprint: loaded && loaded.result,
-          projectManifestMissing: await projectManifestMissing(repo, commit, options)
+          projectManifestMissing: await projectManifestMissing(repo, commit, options, source.readOnly)
         }
       }),
 

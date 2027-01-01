@@ -386,6 +386,9 @@ test('workspace PR goes through a managed clone and leaves the dirty checkout un
   // Restore from a project with a reformatted index and an unrelated source directory.
   mkdirSync(join(other, 'bots/discord/memory'), { recursive: true })
   writeFileSync(join(other, 'bots/discord/memory/store.ts'), 'export const store = {}')
+  for (const name of ['README.md', 'schema.sql', 'data.json']) {
+    writeFileSync(join(other, 'bots/discord/memory', name), 'Unrelated project data')
+  }
   writeFileSync(join(other, '.menagerie/menagerie.json'), '{"schemaVersion":1, "kind":"menagerie-project"}\r\n')
   writeFileSync(join(other, '.menagerie/bots/fern/SOUL.md'), 'Restore this update.\n')
   git(other, 'add', '-A')
@@ -397,7 +400,9 @@ test('workspace PR goes through a managed clone and leaves the dirty checkout un
   writeFileSync(join(backup, '.gitattributes'), '*.md text eol=lf\n')
   git(backup, 'commit', '-am', 'Customize Git files')
   git(backup, 'push')
-  assert.deepEqual(value(await worker.request('status.get')).configIssues, [])
+  const refreshed = value(await worker.request('status.get'))
+  assert.deepEqual(refreshed.configIssues, [])
+  assert.equal(refreshed.bots[0].detail, null)
   await apply(restore)
   assert.equal(readFileSync(soul, 'utf8'), 'Restore this update.\n')
   assert.equal(git(checkout, 'status', '--porcelain', '-b'), before)

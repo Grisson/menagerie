@@ -1,5 +1,5 @@
 import {
-  atom, Button, Collapsible, Heading, on, plugin, read, set, settings, Spinner, Stack, Tab, Tabs, Text,
+  atom, Button, Collapsible, Heading, on, plugin, read, set, settings, Spinner, Stack, Tab, Tabs, Text, update,
   type PanelContext
 } from 'orca'
 import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings, type PlanRequest,
@@ -11,7 +11,9 @@ import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, PrivateBac
 
 const tabs = [
   { value: 'sync', label: 'Sync' }, { value: 'restore', label: 'Restore' }, { value: 'settings', label: 'Settings' }
-]
+] as const
+type TabId = (typeof tabs)[number]['value']
+type TabError = string | { stale: string }
 type Focus = Extract<CurrentBotResult, { kind: 'bot' }>
 const currentBot = atom<CurrentBotResult | null>(null)
 let workspaceId: string | null | undefined
@@ -41,7 +43,7 @@ async function checkBot() {
   const localBots = read(status)?.localBots
   if (next?.kind === 'bot' && localBots && !localBots.some(bot => bot.orcaBotId === next.bot.orcaBotId)) {
     // A recreated bot can leave its old ID in the saved bindings until status is refreshed.
-    await run(async () => { await refresh() })
+    await run(async tab => { await refresh(tab) })
     if (ticket !== sequence) return
   }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
@@ -52,68 +54,92 @@ const status = atom<StatusSnapshot | null>(null)
 const visibility = atom<RepoVisibilityResult | null>(null)
 const target = atom<string | null>(null)
 const job = atom<JobRecord | null>(null)
+const jobTabs = atom<Record<string, TabId>>({})
 const report = atom<DoctorReport | null>(null)
 const edits = atom<Partial<MenagerieSettings>>({})
 const saved = atom(false)
 const notice = atom(false)
 const cancelling = atom<string | null>(null)
-const busy = atom(false)
-const error = atom<string | { stale: string } | null>(null)
+const busy = atom<TabId | null>(null)
+const errors = atom<Partial<Record<TabId, TabError>>>({})
+
+function currentTab(): TabId {
+  const value = read(view)
+  return value === 'restore' || value === 'settings' ? value : 'sync'
+}
+
+function defaultJobTab(kind: JobRecord['kind']): TabId {
+  if (kind === 'connect') return 'settings'
+  if (kind === 'restore' || kind === 'import-blueprint') return 'restore'
+  return 'sync'
+}
+
+function setTabError(tab: TabId, value: TabError | null) {
+  update(errors, old => {
+    if (value === null) {
+      if (!(tab in old)) return old
+      const next = { ...old }
+      delete next[tab]
+      return next
+    }
+    return { ...old, [tab]: value }
+  })
+}
 
 function navigate(next: string) {
   resetPages()
   set(overwriteLocal, false)
-  set(error, null)
   set(saved, false)
   if (next !== 'restore') set(cloneRoot, '')
   set(view, next)
 }
 
-async function run(action: () => Promise<void>) {
+async function run(action: (tab: TabId) => Promise<void>, tab: TabId = currentTab()) {
   if (read(busy)) return
-  set(busy, true)
-  set(error, null)
+  set(busy, tab)
+  setTabError(tab, null)
   try {
-    await action()
+    await action(tab)
   } catch {
-    set(error, 'Menagerie could not reach its background service. Refresh or reopen the panel.')
+    setTabError(tab, 'Menagerie could not reach its background service. Refresh or reopen the panel.')
   } finally {
-    set(busy, false)
+    set(busy, null)
   }
 }
 
-function result<T>(reply: Reply<T>) {
+function result<T>(reply: Reply<T>, tab: TabId = currentTab()) {
   if (reply.ok) return reply.value
-  set(error, reply.error.message)
+  setTabError(tab, reply.error.message)
   return null
 }
 
 async function cancel(jobId: string) {
+  const tab = currentTab()
   set(cancelling, jobId)
   try {
-    const next = result(await plugin.request('job.cancel', { jobId }))
+    const next = result(await plugin.request('job.cancel', { jobId }), tab)
     if (next && read(job)?.id === jobId && read(job)?.status === 'running') {
       set(job, next)
       if (next.status === 'running') return
     }
   } catch {
-    set(error, 'Could not cancel the job. Refresh and try again.')
+    setTabError(tab, 'Could not cancel the job. Refresh and try again.')
   }
   set(cancelling, null)
 }
 
-async function verify(repoUrl: string) {
+async function verify(repoUrl: string, tab: TabId = currentTab()) {
   set(target, repoUrl)
   set(visibility, null)
   try {
     const reply = await plugin.request('repo.checkVisibility', { repoUrl })
-    if (read(target) === repoUrl) set(visibility, result(reply))
+    if (read(target) === repoUrl) set(visibility, result(reply, tab))
   } catch {
-    if (read(target) === repoUrl) set(error, 'Could not check repository privacy. Try Refresh again.')
+    if (read(target) === repoUrl) setTabError(tab, 'Could not check repository privacy. Try Refresh again.')
   }
 }
 
-function receive(next: StatusSnapshot) {
+function receive(next: StatusSnapshot, tab: TabId = currentTab()) {
   if (read(status)?.repo?.url !== next.repo?.url && next.repo?.url !== read(target)) {
     set(visibility, null)
     set(target, null)
@@ -121,30 +147,30 @@ function receive(next: StatusSnapshot) {
   set(status, next)
   set(overwriteLocal, false)
   set(job, next.job)
-  if (next.repo && next.repo.url !== read(target)) return verify(next.repo.url)
+  if (next.repo && next.repo.url !== read(target)) return verify(next.repo.url, tab)
 }
 
-async function refresh(): Promise<StatusSnapshot | null> {
+async function refresh(tab: TabId = currentTab()): Promise<StatusSnapshot | null> {
   set(visibility, null)
   set(target, null)
-  const next = result(await plugin.request('status.get'))
+  const next = result(await plugin.request('status.get'), tab)
   if (!next) return null
   set(notice, false)
-  await receive(next)
+  await receive(next, tab)
   if (!next.repo) {
     const url = parseRepoUrl(next.settings.privateRepoUrl)
-    if (url.ok && !read(status)?.repo) await verify(url.value)
+    if (url.ok && !read(status)?.repo) await verify(url.value, tab)
   }
   return next
 }
 
-async function saveSettings(fields: MenagerieSettings) {
+async function saveSettings(fields: MenagerieSettings, tab: TabId = currentTab()) {
   if (read(job)?.status === 'running') return
   const value = result(await plugin.request('settings.save', {
     privateRepoUrl: fields.privateRepoUrl?.trim() || null,
     backupParentDir: fields.backupParentDir?.trim() || null,
     orcaCliPath: fields.orcaCliPath?.trim() || null
-  }))
+  }), tab)
   if (!value) return
   resetShare()
   clearOverwrite()
@@ -152,7 +178,7 @@ async function saveSettings(fields: MenagerieSettings) {
   set(saved, true)
   set(report, null)
   set(status, { ...read(status)!, settings: value })
-  const fresh = await refresh()
+  const fresh = await refresh(tab)
   const live = read(status)
   const freshFolder = fresh?.backupFolder?.state
   const liveFolder = live?.backupFolder?.state
@@ -178,14 +204,14 @@ async function saveSettings(fields: MenagerieSettings) {
     read(job)?.status !== 'running' &&
     needsConnect
   ) {
-    await start({ kind: 'connect' }, undefined, true)
+    await start({ kind: 'connect' }, undefined, true, tab)
   }
 }
 
-async function diagnose() {
+async function diagnose(tab: TabId = currentTab()) {
   set(report, null)
-  await refresh()
-  set(report, result(await plugin.request('doctor.run')))
+  await refresh(tab)
+  set(report, result(await plugin.request('doctor.run'), tab))
 }
 
 /** Importing or publishing a standalone bot blueprint reads only the project's repository, so it needs no private one. */
@@ -196,14 +222,14 @@ function allowed(kind: PlanRequest['kind']) {
       (kind === 'connect' || !read(status)?.configIssues.length))
 }
 
-async function start(request: PlanRequest, focus?: Focus, keepSaved = false) {
+async function start(request: PlanRequest, focus?: Focus, keepSaved = false, tab: TabId = currentTab()) {
   if (!allowed(request.kind) || (focus && read(currentBot) !== focus) ||
       (!focus && request.kind === 'save' && needsDestination(read(status)!))) return
   if (!keepSaved) set(saved, false)
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
-    set(error, path.endsWith('.cloneRoot')
+    setTabError(tab, path.endsWith('.cloneRoot')
       ? 'Enter a full path for cloned projects, such as ~/Code.'
       : request.kind === 'publish-blueprint' && path.endsWith('.baseRef')
       ? 'Enter the name of a branch in the project, such as main.'
@@ -222,15 +248,16 @@ async function start(request: PlanRequest, focus?: Focus, keepSaved = false) {
   const reply = focus ? await plugin.request('job.runForBot', {
     workspaceId: focus.workspaceId, orcaBotId: focus.bot.orcaBotId, request: parsed.value
   }) : await plugin.request('job.run', parsed.value)
-  const started = result(reply)
+  const started = result(reply, tab)
   if (started) {
+    update(jobTabs, old => ({ ...old, [started.id]: tab }))
     // The job belongs to the bot it was started for, so show it even if the user has since switched.
     const latest = read(job)
     if (latest?.id !== started.id || (latest.status === 'running' && latest.heartbeatAt < started.heartbeatAt)) {
       set(job, started)
     }
   } else if (!reply.ok && reply.error.code === 'conflict' && focus && focus.workspaceId === workspaceId) {
-    set(error, { stale: reply.error.message })
+    setTabError(tab, { stale: reply.error.message })
   }
 }
 
@@ -249,10 +276,10 @@ export function setup(ctx: PanelContext) {
       workspaceId = id
       resetShare()
       clearOverwrite()
-      if (read(view) !== 'settings') {
+      for (const tab of ['sync', 'restore'] as const) {
         // job.runForBot can report the focus change before Orca delivers this event.
-        const problem = read(error)
-        set(error, problem && typeof problem === 'object' ? problem.stale : null)
+        const problem = read(errors)[tab]
+        if (problem) setTabError(tab, typeof problem === 'object' ? problem.stale : null)
       }
       void checkBot()
     }),
@@ -262,15 +289,15 @@ export function setup(ctx: PanelContext) {
       set(notice, true)
       set(overwriteLocal, false)
     }),
-    plugin.on('status.changed', receive),
+    plugin.on('status.changed', next => void receive(next)),
     plugin.on('job.changed', next => set(job, next))
   )
   void checkBot()
-  void run(legacy === 'doctor' ? diagnose : async () => { await refresh() })
+  void run(legacy === 'doctor' ? diagnose : async tab => { await refresh(tab) })
 }
 
 function importBlueprint({ repoUrl, baseRef, botSlug }: ProjectBlueprintSummary) {
-  return run(() => start({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }))
+  return run(tab => start({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }, undefined, false, tab))
 }
 
 function hasItems(request: ReturnType<typeof selection>['request']) {
@@ -285,11 +312,13 @@ export default function Panel() {
   wasVisible = visible
   const focus = read(currentBot)
   const snapshot = read(status)
-  const current = read(view)
+  const current = currentTab()
   const latest = read(job)
+  const jobOwner = latest ? (read(jobTabs)[latest.id] ?? defaultJobTab(latest.kind)) : null
   const diagnostics = read(report)
-  const loading = read(busy)
-  const problem = read(error)
+  const busyTab = read(busy)
+  const loading = busyTab !== null
+  const problem = read(errors)[current] ?? null
   const disabled = loading || !allowed('save')
   const connectDisabled = loading || !allowed('connect')
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
@@ -311,9 +340,9 @@ export default function Panel() {
     <Button disabled={disabled || !hasItems(choice) ||
       (choice.kind === 'restore' && (!focus || (form.cloning && !choice.cloneRoot))) ||
       (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
-      onPress={() => run(async () => {
+      onPress={() => run(async tab => {
         if (choice.kind === 'save') clearOverwrite()
-        await start(choice)
+        await start(choice, undefined, false, tab)
       })}>
       {choice.kind === 'save' ? 'Save selected' : 'Restore projects'}
     </Button>
@@ -322,8 +351,8 @@ export default function Panel() {
     <Tabs label="Menagerie" value={current} onChange={navigate}>
       {tabs.map(tab => <Tab key={tab.value} {...tab} disabled={loading}/>)}
     </Tabs>
-    {latest && <Job job={latest} cancel={() => cancel(latest.id)} cancelling={read(cancelling) === latest.id}/>}
-    {loading && <Spinner label="Checking…"/>}
+    {latest && jobOwner === current && <Job job={latest} cancel={() => cancel(latest.id)} cancelling={read(cancelling) === latest.id}/>}
+    {busyTab === current && <Spinner label="Checking…"/>}
     {problem && <Problem message={typeof problem === 'string' ? problem : problem.stale}/>}
     <Stack>
       {current === 'sync' && <Stack>
@@ -331,7 +360,7 @@ export default function Panel() {
           <Text>Open a bot in Orca to sync it.</Text>
           <Button disabled={loading} onPress={() => navigate('restore')}>Open Restore</Button>
         </Stack> : snapshot && focus?.kind === 'bot' && <SyncBot status={snapshot} bot={focus.bot} disabled={loading || !allowed('publish-blueprint')}
-          blocked={disabled} settings={openSettings} start={request => run(() => start(request, focus))}/>)}
+          blocked={disabled} settings={openSettings} start={request => run(tab => start(request, focus, false, tab))}/>)}
         {snapshot && hint && <Button size="sm" variant="ghost" disabled={loading} onPress={openSettings}>
           {hint} · Open Settings
         </Button>}
@@ -340,7 +369,7 @@ export default function Panel() {
         {configured && selectionForm ? <Stack>
           {focusNotice || <RestoreBot status={snapshot} bot={focus?.kind === 'bot' ? focus.bot : null}
             disabled={disabled} start={request => {
-              if (focus?.kind === 'bot') return run(() => start(request, focus))
+              if (focus?.kind === 'bot') return run(tab => start(request, focus, false, tab))
             }}/>}
           {snapshot.projects.some(item => item.slug) && <Collapsible title="Projects">{selectionForm}</Collapsible>}
         </Stack> : !configured ? <PrivateBackupNotice disabled={loading} openSettings={openSettings}/>
@@ -354,15 +383,15 @@ export default function Panel() {
         <Checklist status={snapshot} steps={latest?.outcome?.steps ?? []}/>
       </Stack> : !loading && <Text>Refresh to load your projects and bots.</Text>)}
       {(current === 'sync' || current === 'restore') && <Button size="sm" icon="refresh" disabled={loading}
-        onPress={() => run(async () => {
-          await Promise.all([checkBot(), refresh()])
+        onPress={() => run(async tab => {
+          await Promise.all([checkBot(), refresh(tab)])
         })}>Refresh</Button>}
       {current === 'settings' && <Stack>
         {fields && <SettingsForm fields={fields} disabled={loading || latest?.status === 'running'}
           change={patch => {
             set(saved, false)
             set(edits, { ...read(edits), ...patch })
-          }} save={() => run(() => saveSettings(fields))}/>}
+          }} save={() => run(tab => saveSettings(fields, tab))}/>}
         {read(saved) && <Text>Settings saved.</Text>}
         <Heading>Check setup</Heading>
         <Button icon="wrench" disabled={loading} onPress={() => run(diagnose)}>{diagnostics ? 'Re-check' : 'Check setup'}</Button>
@@ -370,9 +399,9 @@ export default function Panel() {
         {snapshot && (configured ? <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>
           : <PrivateBackupNotice disabled={loading}/>)}
         {snapshot && configured && !snapshot.repo && <Button disabled={connectDisabled}
-          onPress={() => run(() => start({ kind: 'connect' }))}>Connect</Button>}
+          onPress={() => run(tab => start({ kind: 'connect' }, undefined, false, tab))}>Connect</Button>}
         {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={connectDisabled}
-          update={snapshot.repo ? () => run(() => start({ kind: 'connect' })) : null}/>}
+          update={snapshot.repo ? () => run(tab => start({ kind: 'connect' }, undefined, false, tab)) : null}/>}
         {snapshot?.repo && <Drift status={snapshot}/>}
         {diagnostics && <SetupReport report={diagnostics}/>}
         {selectionForm && <Collapsible title="Advanced save">{selectionForm}</Collapsible>}

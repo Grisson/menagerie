@@ -254,8 +254,10 @@ export function RestoreBot({ status, bot, disabled, start }: {
   }
   const overwrite = read(overwriteLocal)
   return <Card>
-    <Text muted>Bot</Text>
-    <Heading level={3}>{name}</Heading>
+    <Row gap="sm" align="center">
+      <Text muted>Bot</Text>
+      <Heading level={3}>{name}</Heading>
+    </Row>
     <Button icon="download" tone="accent" disabled={disabled} onPress={() => {
       if (overwrite !== read(overwriteLocal)) return
       set(overwriteLocal, false)
@@ -289,7 +291,6 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   const selected = options.find(option => option.value === draft.projectId) ?? options[0]
   const project = projects.find(item => item.orcaRepoId === selected?.value)
   const saved = status.bots.find(item => item.orcaId === bot.orcaBotId && item.slug)
-  const restoreSlug = backupMatch(status, bot).slug
   const canOverwrite = !saved || saved.source?.kind === 'private'
   const slug = project ? draft.slug ?? bot.suggestedSlug : saved?.slug ?? bot.suggestedSlug
   const baseRef = draft.baseRef ?? project?.baseRef ?? 'main'
@@ -300,30 +301,26 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
     model: null, effort: null, codeWork: null, questions: null, tools: []
   }
   return <Stack>
-    <Text muted>Bot</Text>
-    <Heading level={3}>{name}</Heading>
+    <Row gap="sm" align="center">
+      <Text muted>Bot</Text>
+      <Heading level={3}>{name}</Heading>
+    </Row>
     {selected ? <Select label="Project" value={selected.value} options={options} disabled={disabled}
       onChange={projectId => set(share, { ...initial, projectId })}/>
       : <Text muted>To share a bot, first add a project with an online Git repository to Orca.</Text>}
     {selected?.value === backupKey && (!status.repo
       ? <Button disabled={disabled} onPress={settings}>Finish setup</Button>
       : <Stack>
-        <Row wrap>
-          <Button icon="upload" disabled={disabled || blocked || !!saved && !saved.source}
-            onPress={() => {
-              const overwrite = canOverwrite && draft.overwrite
-              if (draft.overwrite) change({ overwrite: false })
-              start({ kind: 'save', projects: [], bots: [{
-                orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
-                manifest: saved ? null : manifest,
-                ...(overwrite ? { overwrite: true } : {})
-              }] })
-            }}>{canOverwrite && draft.overwrite ? 'Overwrite ' + name + ' in backup' : 'Save ' + name}</Button>
-          <Button icon="download" disabled={disabled || blocked || !restoreSlug}
-            onPress={() => { if (restoreSlug) start(restoreRequest(restoreSlug)) }}>
-            Restore {name}
-          </Button>
-        </Row>
+        <Button icon="upload" disabled={disabled || blocked || !!saved && !saved.source}
+          onPress={() => {
+            const overwrite = canOverwrite && draft.overwrite
+            if (draft.overwrite) change({ overwrite: false })
+            start({ kind: 'save', projects: [], bots: [{
+              orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
+              manifest: saved ? null : manifest,
+              ...(overwrite ? { overwrite: true } : {})
+            }] })
+          }}>{canOverwrite && draft.overwrite ? 'Overwrite ' + name + ' in backup' : 'Save ' + name}</Button>
         {!saved && <Text muted>First save uses Orca defaults.</Text>}
         {canOverwrite && <Collapsible title="Options">
           <Switch label="Overwrite backup copy" checked={draft.overwrite}

@@ -26,9 +26,27 @@ type Scope = { workspaceId: string; orcaBotId: string }
 const MAX_OUTCOME_ITEMS = 100
 const MAX_OUTCOME_TEXT = 500
 
+function truncateUtf16(value: string, max: number): string {
+  if (value.length <= max) return value
+  let cut = max - 1
+  if (cut > 0) {
+    const code = value.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff) cut--
+  }
+  return value.slice(0, cut) + '…'
+}
+
 function safeOutcomeText(value: string, fallback = 'Sensitive details hidden.'): string {
   const clean = hasCredential(value) || scanText('outcome', value).length > 0 ? fallback : value
-  return clean.length > MAX_OUTCOME_TEXT ? clean.slice(0, MAX_OUTCOME_TEXT - 1) + '…' : clean
+  return truncateUtf16(clean, MAX_OUTCOME_TEXT)
+}
+
+function safeBotSlug(value: string | null): string | null {
+  if (value === null) return null
+  if (value.length > MAX_OUTCOME_TEXT || hasCredential(value) || scanText('outcome', value).length > 0) {
+    return null
+  }
+  return value
 }
 
 function capStrings(items: readonly string[]): string[] {
@@ -51,7 +69,7 @@ function capProblems(items: readonly { path: string; message: string }[]): { pat
 function capSteps(items: readonly { botSlug: string | null; summary: string }[]): { botSlug: string | null; summary: string }[] {
   const limit = items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1
   const mapped = items.slice(0, limit).map(({ botSlug, summary }) => ({
-    botSlug,
+    botSlug: safeBotSlug(botSlug),
     summary: safeOutcomeText(summary)
   }))
   if (items.length <= MAX_OUTCOME_ITEMS) return mapped

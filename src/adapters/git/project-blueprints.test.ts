@@ -181,18 +181,29 @@ test('unsafe bots are rejected independently, including links stored in the Git 
   await assert.rejects(readProjectBlueprint({ ...input, repoUrl: repoUrl + '-other' }), /does not match/)
 })
 
-test('listProjectBlueprints redacts tool commands matching scanText tokens', async t => {
+test('listProjectBlueprints redacts tool names and commands matching scanText and truncates Unicode safely', async t => {
   const { add, commit, project, runner } = setup(t)
   const folder = add('otto')
   const npmToken = ['npm', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  // Prefix "long: " is 6 chars; 492 ASCII + 2-unit emoji crosses the 499-code-unit cut boundary.
+  const longCommand = 'a'.repeat(492) + '🌿' + 'tail'
   writeFileSync(join(folder, 'bot.json'), JSON.stringify({
     schemaVersion: 1, slug: 'otto', name: 'Reviewer', agent: 'codex', purpose: 'Review code.',
     codeWork: null, effort: null, questions: null, model: null,
-    tools: [{ kind: 'command', name: 'review', command: `npx review ${npmToken}` }]
+    tools: [
+      { kind: 'command', name: 'review', command: `npx review ${npmToken}` },
+      { kind: 'command', name: npmToken, command: 'npx safe' },
+      { kind: 'command', name: 'long', command: longCommand }
+    ]
   }))
   commit()
   const list = await listProjectBlueprints({ projects: [project], runner })
   assert.equal(list.length, 1)
-  assert.deepEqual(list[0]!.tools, ['review (command hidden)'])
+  assert.equal(list[0]!.tools![0], 'review (command hidden)')
+  assert.equal(list[0]!.tools![1], '[redacted]: npx safe')
+  const truncated = list[0]!.tools![2]!
+  assert.ok(truncated.length <= 500)
+  assert.ok(truncated.endsWith('…'))
+  assert.equal(/\p{Surrogate}/u.test(truncated), false)
   assert.equal(JSON.stringify(list).includes(npmToken), false)
 })

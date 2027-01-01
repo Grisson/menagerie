@@ -110,13 +110,29 @@ export async function readProjectBlueprint(input: Source & { botSlug: string }):
   return load(input, input.botSlug, entries)
 }
 
-function summarizeTool(tool: BotTool): string {
-  if (tool.kind === 'command') {
-    return hasCredential(tool.command) || scanText('tool', tool.command).length > 0
-      ? `${tool.name} (command hidden)` : `${tool.name}: ${tool.command}`
+const MAX_TOOL_SUMMARY = 500
+
+function truncateUtf16(value: string, max: number): string {
+  if (value.length <= max) return value
+  let cut = max - 1
+  if (cut > 0) {
+    const code = value.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff) cut--
   }
-  return hasCredential(tool.url) || scanText('tool', tool.url).length > 0
-    ? `${tool.name} (URL hidden)` : `${tool.name}: ${tool.url}`
+  return value.slice(0, cut) + '…'
+}
+
+function hasSecret(value: string): boolean {
+  return hasCredential(value) || scanText('tool', value).length > 0
+}
+
+function summarizeTool(tool: BotTool): string {
+  const name = hasSecret(tool.name) ? '[redacted]' : tool.name
+  const target = tool.kind === 'command' ? tool.command : tool.url
+  const raw = hasSecret(target)
+    ? `${name} (${tool.kind === 'command' ? 'command' : 'URL'} hidden)`
+    : `${name}: ${target}`
+  return truncateUtf16(raw, MAX_TOOL_SUMMARY)
 }
 
 /** Only registered local checkouts are scanned. No network fallback or reads of uncommitted files. */

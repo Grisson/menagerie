@@ -974,3 +974,29 @@ test('job.outcome redacts scanText tokens in blueprint tool warnings and never p
   const serialized = JSON.stringify([job, worker.posts, worker.logs, host.data().storage.job])
   assert.equal(serialized.includes(npmToken), false)
 })
+
+test('job.outcome truncates surrogate pairs at the 500-char boundary cleanly for parseJob', async t => {
+  const { overrides, apply, git, root, checkout } = await setup(t)
+  // Warning prefix before command is 84 chars ("This bot blueprint configures MCP tool(s) from the project repository: pkg (command: ").
+  // 414 ASCII + 2-unit emoji places the high surrogate at index 498 (cut boundary 499).
+  const longCmd = 'a'.repeat(414) + '🌿' + 'tail'
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  mkdirSync(join(checkout, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(checkout, '.menagerie/bots/fern/bot.json'), JSON.stringify({
+    ...manifest, model: null, effort: null,
+    tools: [{ kind: 'command', name: 'pkg', command: longCmd }]
+  }))
+  writeFileSync(join(checkout, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(checkout, 'add', '--all')
+  git(checkout, 'commit', '-m', 'Add blueprint with long unicode tool command')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null })
+  const job = await apply({ kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' })
+  const toolWarning = job.outcome?.warnings.find(item => item.includes('MCP tool(s)'))
+  assert.ok(toolWarning, JSON.stringify(job.outcome))
+  assert.ok(toolWarning.length <= 500)
+  assert.ok(toolWarning.endsWith('…'))
+  assert.equal(/\p{Surrogate}/u.test(toolWarning), false)
+})

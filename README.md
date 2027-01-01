@@ -14,7 +14,7 @@ You need **Orca 1.4.328 or newer** and **Git** signed in to your Git host.
 2. Open **Menagerie** in the sidebar. All setup happens in this panel.
 3. On **Sync**, choose **Share a bot in a project** or find a bot under **Project bot blueprints** and click **Preview import**. Both work without any backup setup.
 
-For personal backups, enter your **Private backup repo URL** on **Sync** and click **Save settings**. You can change it later on the panel's **Settings** tab.
+For personal backups, open the **Settings** tab (or click **Open Settings** from the notice on **Sync**), enter your **Private backup repo URL**, and click **Save settings**.
 
 ## Why Menagerie exists
 
@@ -35,7 +35,7 @@ You can use either one, or both.
 
 Menagerie saves your project list and your bots to a private repo you control. That includes each bot's instructions (`SOUL.md`), memory (`MEMORY.md` and `memory/`), skills (`skills/`) and settings. On another computer, Menagerie copies down missing projects, links the ones you already have, and restores your bots.
 
-**Want to see your backups as normal files?** Enter a **Backup folder location** on **Sync** during setup or on the **Settings** tab. Leave it blank to use Menagerie's default storage without an extra visible copy.
+**Want to see your backups as normal files?** Enter a **Backup folder location** on the **Settings** tab. Leave it blank to use Menagerie's default storage without an extra visible copy.
 
 For example, if your repo is called `my-backups.git`, Menagerie creates a folder called `my-backups` inside the location you choose. **Connect** can create an empty copy before your first **Save**. Changing or clearing the setting leaves the old copy where it is.
 
@@ -104,8 +104,8 @@ Menagerie runs as a `trusted-worker` plugin, which means it runs with your norma
 *Only here to use a bot your team shared? Follow [Share a bot with your team](#2-share-a-bot-with-your-team-bot-blueprints-in-a-project-repo) instead.*
 
 1. **Create an empty private repo** (for example on GitHub) for your backups.
-2. In the **Menagerie** sidebar, paste its address into **Private backup repo URL** on **Sync** or **Settings**. Leave passwords and tokens out of the URL.
-3. If you want a visible copy, enter a **Backup folder location**. Click **Save settings**.
+2. In the **Menagerie** sidebar, open the **Settings** tab (or click **Open Settings** from the notice on **Sync**) and paste its address into **Private backup repo URL**. Leave passwords and tokens out of the URL.
+3. If you want a visible copy, enter a **Backup folder location** on the **Settings** tab. Click **Save settings**.
 4. On **Sync**, choose **Preview connection**, review it and approve. Use **Check setup** if you need help connecting.
 5. On your main computer, choose **Save**, select the items to back up, then preview and approve.
 6. On another computer, connect to the same repo and open **Restore**. Choose what to bring back. If you select a missing code project, enter a **Folder for cloned projects** such as `~/Code`. Bots and projects already on the computer need no folder. Click **Preview Restore**, check the paths and approve.

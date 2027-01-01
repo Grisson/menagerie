@@ -152,6 +152,8 @@ function choosing(snapshot: StatusSnapshot) {
 
 export default defineCheck({
   fresh: scenario({ ...sharer, projectBlueprints: [blueprint] }),
+  'settings-unconfigured': scenario(sharer, 'settings'),
+  'save-unconfigured': scenario(sharer, 'save'),
   settings: scenario(ready, 'settings'),
   'restore-missing': scenario(restore, 'restore'),
   ready: scenario(ready),

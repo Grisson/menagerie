@@ -636,6 +636,16 @@ test('save plans workspace blueprint PR bound to workspaceBaseRevision and menag
   assert.equal(idempotent.plan.conflicts.length, 0)
   assert.equal(idempotent.plan.actions.length, 0)
   assert.equal(idempotent.plan.workspacePublications.length, 0)
+
+  const repair = await createPlan({
+    ...saveInput,
+    remoteConfig: first.effects.nextPrivateConfig!,
+    workspaceSources: { otto: { baseRef: 'main', workspaceBaseRevision: COMMIT_WS,
+      blueprint: published.blueprint, shortId: null, projectManifestMissing: true } },
+    baseBotFiles: { otto: updatedOttoFiles }
+  })
+  assert.deepEqual(repair.plan.actions.map(action => action.paths), [['.menagerie/menagerie.json']])
+  assert.notEqual(repair.digest, idempotent.digest)
 })
 
 test('save captures projects and private bots, preserves canonical URLs across SSH/HTTPS, and supports custom digestFn', async () => {
@@ -3525,4 +3535,17 @@ test('v0.2.1 review: switching workspace bot from project A (Otto) to project B 
   const importNullAgents = await createPlan(baseInput({ ...importBase, availableAgents: null }))
   assert.equal(importEmptyAgents.effects.botUpdates[0]!.launch, null)
   assert.equal(importEmptyAgents.digest, importNullAgents.digest)
+})
+
+test('Save previews and approves a missing private index even without data changes', async () => {
+  const input = baseInput({
+    request: { kind: 'save', bots: [], projects: [] },
+    remoteConfig: { manifest: { schemaVersion: 1, kind: 'menagerie' }, bots: [], projects: [] }
+  })
+  const repair = await createPlan({ ...input, privateManifestMissing: true })
+  assert.deepEqual(repair.effects.privateConfigChangedPaths, ['menagerie.json'])
+  assert.deepEqual(repair.effects.nextPrivateConfig, input.remoteConfig)
+  const existing = await createPlan(input)
+  assert.deepEqual(existing.plan.actions, [])
+  assert.notEqual(repair.digest, existing.digest)
 })

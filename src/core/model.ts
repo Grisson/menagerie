@@ -153,6 +153,7 @@ export type PrivateConfig = {
 /** Repository-relative locations. Slugs must already be validated. */
 export const repoPaths = {
   manifest: 'menagerie.json',
+  projectManifest: '.menagerie/menagerie.json',
   project: (slug: string) => `projects/${slug}.json`,
   botBinding: (slug: string) => `bots/${slug}/binding.json`,
   /** Holds `bot.json`, `SOUL.md` and `skills/`. */

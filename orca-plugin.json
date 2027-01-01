@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "menagerie",
   "name": "Menagerie",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Sync and restore your Orca bots and projects across Linux, macOS and Windows.",
   "license": "MIT",
   "repository": "https://github.com/Grisson/menagerie",

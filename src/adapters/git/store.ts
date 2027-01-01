@@ -7,6 +7,7 @@ import { isAbsolute, join } from 'node:path'
 import {
   MenagerieError,
   SCHEMA_VERSION,
+  canonicalJson,
   parseBlueprint,
   parsePrivateConfig,
   parseRepoUrl,
@@ -15,12 +16,14 @@ import {
   repoPaths
 } from '../../core/model.ts'
 import type { BotBlueprint, PrivateConfig, ValidationResult } from '../../core/model.ts'
+import { normalizeBlueprint } from '../../core/plan.ts'
 import type { Clock, ConfigRepoStatus, ConfigStore, RunOptions } from '../../core/ports.ts'
 import { checkPath } from '../../security/allowlist.ts'
 import type { AllowlistTarget } from '../../security/allowlist.ts'
 import { assertNoSecrets, scanText } from '../../security/scanner.ts'
 import { evaluatePrivatePushPolicy, inspectRepoVisibility } from '../../security/visibility.ts'
 import {
+  PROJECT_MANIFEST,
   SUPPORT_FILES,
   allowedPaths,
   blueprintFiles,
@@ -49,7 +52,7 @@ export type ConfigStoreDeps = {
 
 export interface GitConfigStore extends ConfigStore {
   /** The private repository as of a commit it already has, e.g. a plan's `baseCommit`. */
-  readAt(revision: string, options: RunOptions): Promise<ValidationResult<PrivateConfig>>
+  readAt(revision: string, options: RunOptions): Promise<ValidationResult<PrivateConfig> & { manifestMissing?: boolean }>
 }
 
 function valid<T>(result: ValidationResult<T>, what: string): T {
@@ -159,9 +162,31 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     )
   }
 
-  async function loadPrivate(repo: ManagedRepo, tree: string, options: RunOptions) {
+  async function loadPrivate(repo: ManagedRepo, tree: string, options: RunOptions, allowEmpty = false) {
     const entries = await repo.list(tree, null, options)
     const { allowed, issues } = allowedPaths(entries, PRIVATE)
+    const marker = entries.find(entry => entry.path === repoPaths.manifest)
+    const support = entries.filter(entry => SUPPORT_FILES.some(file => file.path === entry.path))
+    const regular = support.every(entry => entry.type === 'file' && !entry.executable)
+    const generated = regular && (await repo.load(support, options)).every(entry =>
+      SUPPORT_FILES.some(file => file.path === entry.path && file.data.equals(entry.data)))
+    if (allowEmpty && !marker && generated && (entries.length === 0 ||
+        (support.length === SUPPORT_FILES.length && entries.length === support.length))) {
+      const value: PrivateConfig = { manifest: { schemaVersion: SCHEMA_VERSION, kind: 'menagerie' }, projects: [], bots: [] }
+      return { entries, files: [], result: { ok: true as const, value, manifestMissing: true } }
+    }
+    if (!marker) {
+      issues.unshift({ path: repoPaths.manifest,
+        message: 'Missing menagerie.json alongside other files. Restore the backup index from Git or choose an empty private repository.' })
+      return { entries, files: [], result: { ok: false as const, issues } }
+    }
+    if (marker.executable || !generated || entries.some(({ path }) => {
+      const root = path.split('/')[0].toLowerCase()
+      return root === '.menagerie' || (path !== root &&
+        (root === repoPaths.manifest || SUPPORT_FILES.some(file => file.path === root)))
+    })) {
+      issues.push({ path: repoPaths.manifest, message: 'Conflicting project or Git files. Choose a dedicated private backup repository.' })
+    }
     const wanted = new Set(allowed)
     const files = await repo.load(entries.filter(({ path }) => wanted.has(path)), options)
     const result = readPrivateFiles(files)
@@ -194,7 +219,9 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     assertNoSecrets(scanPrivateAddresses(config))
 
     const head = await repo.commitAt('HEAD', options)
-    const before = head === null ? [] : await repo.list(head, null, options)
+    const existing = head ? await loadPrivate(repo, head, options, true) : null
+    if (existing && !existing.result.ok) throw new MenagerieError('invalid_config', existing.result.issues[0].message)
+    const before = existing ? existing.entries : []
     const kept = new Set(files.map(({ path }) => path))
     // Files Menagerie does not manage, such as a README, stay.
     const removed = allowedPaths(before, PRIVATE).allowed.filter((path) => !kept.has(path))
@@ -249,6 +276,28 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     const commit = await repo.commitAt(ref, options)
     if (commit === null) throw new MenagerieError('git_failed', "Could not read the project's repository.")
     return { repo, commit }
+  }
+
+  async function projectManifestMissing(repo: ManagedRepo, revision: string, options: RunOptions) {
+    const root = await repo.must('inspect the project', ['ls-tree', '-z', '--name-only', revision], options)
+    const names = root.toString('utf8').split('\0')
+    const privateBots = names.includes('bots') && (await repo.list(revision, 'bots', options))
+      .some(({ path }) => /^bots\/[^/]+\/(binding\.json|MEMORY\.md|memory\/.*)$/.test(path))
+    if (privateBots || names.some(name => name.toLowerCase() === repoPaths.manifest)) {
+      throw new MenagerieError('invalid_config', 'This looks like a private backup. Choose a separate project.')
+    }
+    if (names.some(name => name.toLowerCase() === '.menagerie' && name !== '.menagerie')) {
+      throw new MenagerieError('invalid_config', 'A project path conflicts with .menagerie. Check its spelling.')
+    }
+    const entries = await repo.list(revision, '.menagerie', options)
+    const conflicts = entries.filter(({ path }) => path.toLowerCase().split('/')[1] === repoPaths.manifest)
+    if (!conflicts.length) return true
+    const [entry] = conflicts
+    if (conflicts.length !== 1 || entry.path !== PROJECT_MANIFEST.path || entry.type !== 'file' || entry.executable ||
+        !(await repo.load(conflicts, options))[0].data.equals(PROJECT_MANIFEST.data)) {
+      throw new MenagerieError('invalid_config', 'Check .menagerie/menagerie.json. The project index conflicts with an existing file, folder or link.')
+    }
+    return false
   }
 
   async function loadBlueprint(repo: ManagedRepo, revision: string, slug: string, options: RunOptions) {
@@ -335,13 +384,9 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
               options
             )
           } else {
-            const marker = await repo.list(remote, repoPaths.manifest, options)
-            if (marker.length === 0) {
-              throw new MenagerieError(
-                'invalid_config',
-                'This repository already holds something else. Choose an empty one, or one Menagerie made.'
-              )
-            }
+            const { result } = await loadPrivate(repo, remote, options, true)
+            if (!result.ok) throw new MenagerieError('invalid_config',
+              `Check the private backup repository. ${result.issues[0].path} ${result.issues[0].message}`)
             await repo.checkOut(remote, options)
             await repo.setRef(`refs/heads/${branch}`, remote, options)
           }
@@ -370,7 +415,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     read: () =>
       guarded(async () => {
         const { repo } = await connected(UNTRACKED)
-        return (await loadPrivate(repo, await repo.stagedTree(UNTRACKED), UNTRACKED)).result
+        return (await loadPrivate(repo, await repo.stagedTree(UNTRACKED), UNTRACKED, true)).result
       }),
 
     readAt: (revision, options) =>
@@ -378,7 +423,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         const { repo } = await connected(options)
         const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(revision) ? await repo.commitAt(revision, options) : null
         if (commit === null) throw new MenagerieError('not_found', 'The private repository has no such version.')
-        return (await loadPrivate(repo, commit, options)).result
+        return (await loadPrivate(repo, commit, options, true)).result
       }),
 
     /** `changedPaths` compares with the current commit, so it lists what `publish` would save. */
@@ -430,7 +475,10 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         }
         const { repo, commit } = await fetchWorkspace(url, baseRef, tip, options)
         const loaded = await loadBlueprint(repo, commit, slug, options)
-        return { baseRef, workspaceBaseRevision: commit, blueprint: loaded && loaded.result }
+        return {
+          baseRef, workspaceBaseRevision: commit, blueprint: loaded && loaded.result,
+          projectManifestMissing: await projectManifestMissing(repo, commit, options)
+        }
       }),
 
     publishWorkspaceBlueprint: (input, inputBlueprint, options) =>
@@ -442,7 +490,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
           throw new MenagerieError('invalid_input', 'The publication does not match the bot blueprint.')
         }
         const files = blueprintFiles(folder, blueprint)
-        assertPublishable(files, { kind: 'workspace-blueprint', botSlug })
+        assertPublishable([PROJECT_MANIFEST, ...files], { kind: 'workspace-blueprint', botSlug })
         assertNoSecrets(scanBlueprintTools(folder, blueprint))
 
         const stale = () =>
@@ -461,9 +509,16 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         if (before?.blocked) {
           throw new MenagerieError('invalid_config', "The project's bot blueprint folder is a file or a link, so it was left alone.")
         }
-        const removed = (before?.allowed ?? []).filter((path) => !kept.has(path))
-        const tree = await repo.buildTree(base, files, removed, options)
-        if (tree === (await repo.treeOf(base, options))) {
+        if (before && !before.result.ok) throw new MenagerieError('invalid_config', before.result.issues[0].message)
+        const missing = await projectManifestMissing(repo, base, options)
+        const unchanged = before?.result.ok &&
+          canonicalJson(normalizeBlueprint(before.result.value)) === canonicalJson(normalizeBlueprint(blueprint))
+        const removed = unchanged ? [] : (before?.allowed ?? []).filter((path) => !kept.has(path))
+        const writes = unchanged ? [] : files
+        if (missing) writes.push(PROJECT_MANIFEST)
+        const baseTree = await repo.treeOf(base, options)
+        const tree = writes.length ? await repo.buildTree(base, writes, removed, options) : baseTree
+        if (tree === baseTree) {
           throw new MenagerieError('invalid_input', 'The project already has this bot blueprint, so there is nothing to publish.')
         }
         // Also catches files already there that must not be, such as a MEMORY.md.

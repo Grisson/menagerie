@@ -76,6 +76,7 @@ export interface ConfigStore {
   ): Promise<{
     baseRef: string
     workspaceBaseRevision: string
+    projectManifestMissing: boolean
     /** null when the folder does not exist at that commit. */
     blueprint: ValidationResult<BotBlueprint> | null
   }>

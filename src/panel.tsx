@@ -6,7 +6,7 @@ import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings,
   type RepoVisibilityResult } from './core/model.ts'
 import type { CurrentBotResult, DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
-import { clearOverwrite, cloneRoot, needsDestination, resetShare, selection, Selection, SyncBot } from './ui/selection.tsx'
+import { clearOverwrite, cloneRoot, needsDestination, overwriteLocal, resetShare, RestoreBot, selection, Selection, SyncBot } from './ui/selection.tsx'
 import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, PrivateBackupNotice, SettingsForm, SetupReport } from './ui/status.tsx'
 
 const tabs = [
@@ -23,6 +23,7 @@ async function checkBot() {
   const ticket = ++sequence
   const previous = read(currentBot)
   set(currentBot, null)
+  set(overwriteLocal, false)
   let next: CurrentBotResult | null = null
   try {
     const reply = await plugin.request('bot.current', { workspaceId: workspaceId ?? null })
@@ -36,6 +37,12 @@ async function checkBot() {
   if (next?.kind !== 'bot' || (previous?.kind === 'bot' && previous.bot.orcaBotId !== next.bot.orcaBotId)) {
     resetShare()
     clearOverwrite()
+  }
+  const localBots = read(status)?.localBots
+  if (next?.kind === 'bot' && localBots && !localBots.some(bot => bot.orcaBotId === next.bot.orcaBotId)) {
+    // A recreated bot can leave its old ID in the saved bindings until status is refreshed.
+    await run(async () => { await refresh() })
+    if (ticket !== sequence) return
   }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
 }
@@ -55,6 +62,7 @@ const error = atom<string | { stale: string } | null>(null)
 
 function navigate(next: string) {
   resetPages()
+  set(overwriteLocal, false)
   set(error, null)
   set(saved, false)
   if (next !== 'restore') set(cloneRoot, '')
@@ -111,6 +119,7 @@ function receive(next: StatusSnapshot) {
     set(target, null)
   }
   set(status, next)
+  set(overwriteLocal, false)
   set(job, next.job)
   if (next.repo && next.repo.url !== read(target)) return verify(next.repo.url)
 }
@@ -240,7 +249,7 @@ export function setup(ctx: PanelContext) {
       workspaceId = id
       resetShare()
       clearOverwrite()
-      if (read(view) === 'sync') {
+      if (read(view) !== 'settings') {
         // job.runForBot can report the focus change before Orca delivers this event.
         const problem = read(error)
         set(error, problem && typeof problem === 'object' ? problem.stale : null)
@@ -251,6 +260,7 @@ export function setup(ctx: PanelContext) {
       set(visibility, null)
       set(target, null)
       set(notice, true)
+      set(overwriteLocal, false)
     }),
     plugin.on('status.changed', receive),
     plugin.on('job.changed', next => set(job, next))
@@ -292,16 +302,20 @@ export default function Panel() {
     (configured && !loading && read(visibility)?.visibility !== 'auth_required') ||
     (focus?.kind === 'bot' && snapshot?.bots.some(item => item.orcaId === focus.bot.orcaBotId && item.slug && !item.source))
   const hint = read(notice) ? 'Settings changed' : !configured ? 'Set up private backup' : attention ? 'Setup needs attention' : null
+  const focusNotice = !focus ? <Text>Checking bot…</Text> : focus.kind === 'unavailable' ? <Stack>
+    <Text>Menagerie could not tell which bot is open.</Text>
+    <Button onPress={checkBot}>Try again</Button>
+  </Stack> : null
   const selectionForm = snapshot && choice && snapshot.repo && allowed(choice.kind) && <Stack>
     <Selection status={snapshot} mode={choice.kind} cloning={form.cloning}/>
     <Button disabled={disabled || !hasItems(choice) ||
-      (choice.kind === 'restore' && form.cloning && !choice.cloneRoot) ||
+      (choice.kind === 'restore' && (!focus || (form.cloning && !choice.cloneRoot))) ||
       (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
       onPress={() => run(async () => {
         if (choice.kind === 'save') clearOverwrite()
         await start(choice)
       })}>
-      {choice.kind === 'save' ? 'Save selected' : 'Restore selected'}
+      {choice.kind === 'save' ? 'Save selected' : 'Restore projects'}
     </Button>
   </Stack>
   return <Stack gap="md">
@@ -313,30 +327,36 @@ export default function Panel() {
     {problem && <Problem message={typeof problem === 'string' ? problem : problem.stale}/>}
     <Stack>
       {current === 'sync' && <Stack>
-        {!focus ? <Text>Checking bot…</Text> : focus.kind === 'not_bot' ? <Stack>
+        {focusNotice || (focus?.kind === 'not_bot' ? <Stack>
           <Text>Open a bot in Orca to sync it.</Text>
           <Button disabled={loading} onPress={() => navigate('restore')}>Open Restore</Button>
-        </Stack> : focus.kind === 'unavailable' ? <Stack>
-          <Text>Menagerie could not tell which bot is open.</Text>
-          <Button onPress={checkBot}>Try again</Button>
-        </Stack> : snapshot && <SyncBot status={snapshot} bot={focus.bot} disabled={loading || !allowed('publish-blueprint')}
-          blocked={disabled} settings={openSettings} start={request => run(() => start(request, focus))}/>}
+        </Stack> : snapshot && focus?.kind === 'bot' && <SyncBot status={snapshot} bot={focus.bot} disabled={loading || !allowed('publish-blueprint')}
+          blocked={disabled} settings={openSettings} start={request => run(() => start(request, focus))}/>)}
         {snapshot && hint && <Button size="sm" variant="ghost" disabled={loading} onPress={openSettings}>
           {hint} · Open Settings
         </Button>}
-        <Button size="sm" icon="refresh" disabled={loading} onPress={() => run(async () => {
-          await Promise.all([checkBot(), refresh()])
-        })}>Refresh</Button>
       </Stack>}
       {current === 'restore' && (snapshot ? <Stack>
-        {selectionForm || (!configured ? <PrivateBackupNotice disabled={loading} openSettings={openSettings}/>
+        {configured && selectionForm ? <Stack>
+          {focusNotice || <RestoreBot status={snapshot} bot={focus?.kind === 'bot' ? focus.bot : null}
+            disabled={disabled} start={request => {
+              if (focus?.kind === 'bot') return run(() => start(request, focus))
+            }}/>}
+          {snapshot.projects.some(item => item.slug) && <Collapsible title="Projects">{selectionForm}</Collapsible>}
+        </Stack> : !configured ? <PrivateBackupNotice disabled={loading} openSettings={openSettings}/>
           : latest?.status === 'running' && snapshot.repo && !issues.length && read(visibility)?.visibility === 'auth_required'
           ? <Text>Wait for the current job to finish before restoring.</Text>
-          : <Button disabled={loading} onPress={openSettings}>Check private backup · Open Settings</Button>)}
-        {snapshot.projectBlueprints.length > 0 && <Blueprints items={snapshot.projectBlueprints}
-          disabled={loading || !allowed('import-blueprint')} start={importBlueprint}/>}
+          : <Button disabled={loading} onPress={openSettings}>Check private backup · Open Settings</Button>}
+        {snapshot.projectBlueprints.length > 0 && <Collapsible title="Project bot blueprints">
+          <Blueprints items={snapshot.projectBlueprints}
+            disabled={loading || !focus || !allowed('import-blueprint')} start={importBlueprint}/>
+        </Collapsible>}
         <Checklist status={snapshot} steps={latest?.outcome?.steps ?? []}/>
-      </Stack> : !loading && <Text>Refresh Sync to load your projects and bots.</Text>)}
+      </Stack> : !loading && <Text>Refresh to load your projects and bots.</Text>)}
+      {(current === 'sync' || current === 'restore') && <Button size="sm" icon="refresh" disabled={loading}
+        onPress={() => run(async () => {
+          await Promise.all([checkBot(), refresh()])
+        })}>Refresh</Button>}
       {current === 'settings' && <Stack>
         {fields && <SettingsForm fields={fields} disabled={loading || latest?.status === 'running'}
           change={patch => {

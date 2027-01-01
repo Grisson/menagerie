@@ -330,7 +330,8 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         throw new MenagerieError('conflict', conflictHeadline(prepared.plan.conflicts))
       }
       // Even identical copies can have a stale merge base or a different local owner.
-      const overwrite = request.kind === 'save' && request.bots.some(bot => bot.overwrite)
+      const overwrite = request.kind === 'save' ? request.bots.some(bot => bot.overwrite)
+        : request.kind === 'restore' && request.overwrite
       if (prepared.plan.actions.length === 0 && !overwrite) {
         clearInterval(timer)
         await writes
@@ -394,6 +395,10 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     if ((await latest())?.status === 'running') running()
     const request = valid(parsePlanRequest(input))
     if (scope && !onlyBot(request, scope)) throw new MenagerieError('invalid_input', 'Choose only the selected bot.')
+    // Only a scoped job proves which local bot would be replaced.
+    if (!scope && request.kind === 'restore' && request.overwrite) {
+      throw new MenagerieError('invalid_input', 'Open the bot in Orca to overwrite its local copy.')
+    }
     if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
       request.baseRef = bareBranch(request.baseRef)
     }

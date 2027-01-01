@@ -639,3 +639,23 @@ test('overwrite is an optional boolean for private bot saves only', () => {
     rejects(model.parsePlanRequest(request), '$.bots[0].overwrite')
   }
 })
+
+test('v0.6.0: overwrite is an optional boolean for restoring one bot on its own', () => {
+  const restore = { kind: 'restore', projectSlugs: [] as string[], botSlugs: ['fern'] }
+  for (const overwrite of [true, false]) {
+    for (const input of [{ ...restore, overwrite }, { ...restore, overwrite, cloneRoot: null }]) {
+      assert.deepEqual(value(model.parsePlanRequest(input)), { ...restore, overwrite, cloneRoot: null })
+    }
+  }
+  const bulk = { ...restore, botSlugs: ['fern', 'otto'], projectSlugs: ['teapot'], cloneRoot: '~/Code' }
+  assert.deepEqual(value(model.parsePlanRequest(bulk)), bulk)
+  assert.deepEqual(value(model.parsePlanRequest({ ...bulk, overwrite: false })), { ...bulk, overwrite: false })
+  for (const input of [
+    { botSlugs: [] }, { botSlugs: ['fern', 'otto'] }, { projectSlugs: ['teapot'] }, { cloneRoot: '~/Code' }
+  ]) {
+    rejects(model.parsePlanRequest({ ...restore, overwrite: true, ...input }), '$.overwrite')
+  }
+  for (const overwrite of ['true', null, 1]) {
+    rejects(model.parsePlanRequest({ ...restore, overwrite }), '$.overwrite')
+  }
+})

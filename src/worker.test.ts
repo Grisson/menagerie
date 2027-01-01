@@ -1065,3 +1065,57 @@ test('overwrite refuses to publish incidental formatting changes to another proj
   assert.match(failed.error!.message, /another bot or project/)
   assert.equal(git(bare, 'rev-parse', 'main'), before)
 })
+
+test('restore overwrite needs the focused bot, an idle bot and unchanged files', async t => {
+  const { apply, worker, inspect, finish, state, focus, soul, memory, calls, userData } = await setup(t)
+  await apply(connect)
+  writeFileSync(memory, '- Remember\n')
+  await apply(save)
+  const overwrite: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: [], overwrite: true }
+  const local = 'My own instructions.\n'
+  writeFileSync(soul, local)
+  writeFileSync(memory, '# Memory\n\n- Remember\n- Local only\n')
+  const untouched = () => {
+    assert.equal(readFileSync(soul, 'utf8'), local)
+    assert.equal(readdirSync(userData).includes('backups'), false)
+  }
+
+  const refuse = async (event: 'job.run' | 'job.runForBot', input: unknown, code: string) => {
+    const result = await worker.request(event, input as never) as Reply<JobRecord>
+    assert.ok(!result.ok && result.error.code === code, JSON.stringify([input, result]))
+    untouched()
+  }
+  await refuse('job.run', overwrite, 'invalid_input')
+  for (const extra of [{ botSlugs: ['fern', 'otto'] }, { projectSlugs: ['project'] }, { cloneRoot: '~/Code' }]) {
+    const request = { ...overwrite, ...extra } as PlanRequest
+    await refuse('job.run', request, 'invalid_input')
+    await refuse('job.runForBot', scoped(request), 'invalid_input')
+  }
+  focus.workspaceId = 'folder:otto'
+  await refuse('job.runForBot', scoped(overwrite), 'conflict')
+  focus.workspaceId = 'folder:fern'
+
+  state.busy = true
+  const busy = await finish(value(await worker.request('job.runForBot', scoped(overwrite))))
+  assert.match(busy.error!.message, /until the bot is idle/)
+  untouched()
+  state.busy = false
+
+  const stale = await inspect(overwrite)
+  writeFileSync(memory, '- Written by the bot meanwhile\n')
+  await assert.rejects(execute(stale.r, stale.prepared, async () => {}), { code: 'conflict' })
+  untouched()
+  assert.equal(readFileSync(memory, 'utf8'), '- Written by the bot meanwhile\n')
+
+  writeFileSync(memory, '# Memory\n\n- Remember\n- Local only\n')
+  const job = await finish(value(await worker.request('job.runForBot', scoped(overwrite))))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.equal(job.outcome?.subject, 'Fern')
+  assert.match(job.outcome!.warnings.join(' '), /Replacing.*fern/)
+  assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
+  assert.equal(readFileSync(memory, 'utf8'), '- Remember\n')
+  assert.deepEqual(calls.filter(args => args[2] === 'forget').map(args => args[args.indexOf('--fact') + 1]), ['Local only'])
+  const [backup] = readdirSync(join(userData, 'backups'))
+  assert.equal(readFileSync(join(userData, 'backups', backup, 'SOUL.md'), 'utf8'), local)
+  assert.match(readFileSync(join(userData, 'backups', backup, 'MEMORY.md'), 'utf8'), /Local only/)
+})

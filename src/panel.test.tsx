@@ -29,7 +29,9 @@ function open(name: keyof typeof scenarios = 'ready', overrides: MockRequests = 
 
 const button = (text: string) => ({ type: 'Button', text })
 const tabs = { type: 'Tabs' }
-const restoreSelected = button('Restore selected')
+const restoreProjects = button('Restore projects')
+const projects = { type: 'Collapsible', label: 'Projects' }
+const blueprints = { type: 'Collapsible', label: 'Project bot blueprints' }
 const saveSelected = button('Save selected')
 const importOtto = button('Import Otto')
 const setupLink = button('Set up private backup · Open Settings')
@@ -170,20 +172,23 @@ test('Restore asks for a folder only for selected missing projects', async () =>
       return ok(running)
     }
   })
-  expect(p.find(cloneField) && p.find(restoreSelected)?.disabled, 'folder required')
+  expect(p.find(projects) && !p.find(cloneField) && !p.find(restoreProjects), 'projects not collapsed')
+  await p.toggle(projects)
+  expect(p.find(cloneField) && p.find(restoreProjects)?.disabled, 'folder required')
   await p.type(cloneField, '  ')
-  expect(p.find(restoreSelected)?.disabled, 'blank folder accepted')
+  expect(p.find(restoreProjects)?.disabled, 'blank folder accepted')
   await p.type(cloneField, 'Code', { replace: true })
-  await p.press(restoreSelected)
+  await p.press(restoreProjects)
   expect(!requests.length && p.find({ text: /Enter a full path/ }), 'relative folder sent')
   await p.type(cloneField, '~/Code ', { replace: true })
-  await p.press(restoreSelected)
+  await p.press(restoreProjects)
   const request = requests[0]
   expect(request.kind === 'restore' && request.cloneRoot === '~/Code' &&
-    request.projectSlugs[0] === 'teapot', 'wrong clone destination')
+    request.projectSlugs.join() === 'teapot' && !request.botSlugs.length, 'wrong clone destination')
   await p.post('status.changed', ready)
-  expect(!p.find(cloneField) && p.find(restoreSelected)?.disabled === false, 'existing project blocked')
-  await p.press(restoreSelected)
+  if (!p.find(restoreProjects)) await p.toggle(projects)
+  expect(!p.find(cloneField) && p.find(restoreProjects)?.disabled === false, 'existing project blocked')
+  await p.press(restoreProjects)
   expect(requests[1].kind === 'restore' && requests[1].cloneRoot === null, 'stale clone path')
   clean(p)
 })
@@ -195,7 +200,7 @@ test('public and unknown repositories block saves and restores', async () => {
     })
     expect(p.find(save)?.disabled && p.find(restoreBot)?.disabled && p.find(attention), 'private actions enabled')
     await p.select(tabs, 'restore')
-    expect(!p.find(restoreSelected), 'restore enabled')
+    expect(!p.find(projects) && !p.find(restoreBot), 'restore enabled')
     clean(p)
   }
 })
@@ -204,20 +209,24 @@ test('restore honors clone selection, starts once in place and keeps its manual 
   const requests: PlanRequest[] = []
   const p = await open('ready', {
     'status.get': ok(restore),
-    'job.run': request => {
+    'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
+      expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong focus')
       requests.push(request)
       return ok(running)
     }
   })
   await p.select(tabs, 'restore')
+  expect(p.find({ text: 'Bot' }) && p.find({ type: 'Heading', text: 'Fern' }) && !p.find({ type: 'Select' }), 'missing read-only bot')
+  await p.toggle(projects)
+  expect(!p.find({ label: /Bot ·/ }), 'bot checkbox offered')
   await p.toggle({ label: /Clone project/ })
   expect(!p.find(cloneField), 'folder shown for bot only')
-  await p.press(restoreSelected)
+  await p.press(restoreBot)
   const [req] = requests
   expect(requests.length === 1 && req.kind === 'restore' && req.cloneRoot === null && !req.projectSlugs.length &&
-    req.botSlugs[0] === 'fern', 'wrong selection')
+    req.botSlugs.join() === 'fern' && !req.overwrite, 'wrong selection')
   expect(p.valueOf(tabs) === 'restore' && p.find({ type: 'Progress' }) && p.find(button('Cancel')), 'no progress in place')
-  expect(!p.find(restoreSelected), 'second restore allowed while running')
+  expect(!p.find(restoreProjects) && !p.find(restoreBot), 'second restore allowed while running')
   const step = { type: 'Checkbox', label: /Create Fern in Orca with the Claude agent/ }
   const finished = succeeded({ subject: 'Fern', steps: [{ botSlug: 'fern', summary: 'Create Fern in Orca with the Claude agent.' }] })
   await p.post('job.changed', finished)
@@ -391,10 +400,11 @@ test('a refused job shows its error, starts nothing and can be tried again', asy
   const p = await open('restore-missing', {
     'job.run': () => ++calls === 1 ? { ok: false, error: { code: 'job_running', message, retryable: true } } : ok(running)
   })
+  await p.toggle(projects)
   await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(restoreSelected)
+  await p.press(restoreProjects)
   expect(p.find({ text: message }) && !p.find({ type: 'Progress' }) && p.valueOf(cloneField) === '~/Projects', 'wrong failure')
-  await p.press(restoreSelected)
+  await p.press(restoreProjects)
   expect(calls === 2 && !p.find({ text: message }) && p.find({ type: 'Progress' }), 'retry failed')
   clean(p)
 })
@@ -436,8 +446,9 @@ test('restore waits for a click when reopened', async () => {
     }
   })
   expect(!calls && !p.find({ type: 'Progress' }), 'automatic restore')
+  await p.toggle(projects)
   await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(restoreSelected)
+  await p.press(restoreProjects)
   expect(calls === 1 && p.find({ type: 'Progress' }), 'missing requested restore')
   clean(p)
 })
@@ -618,6 +629,8 @@ test('a contributor without a private repository imports a bot blueprint in one 
   })
   expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')) && !p.find(repoField),
     'missing unconfigured notice or inline form shown')
+  expect(p.find(blueprints) && !p.find(importOtto), 'blueprints not collapsed')
+  await p.toggle(blueprints)
   const tree = JSON.stringify(p.tree())
   for (const text of [blueprint.repoUrl, ...blueprint.tools!, 'Only import from projects you trust.',
     'instructions, skills and tool commands']) expect(tree.includes(text), 'missing ' + text)
@@ -636,6 +649,7 @@ test('import cards always show the trust note, list every tool, and keep manual 
     'job.run': ok(succeeded({ subject: 'Otto', steps: [{ botSlug: 'otto', summary: 'Create Otto in Orca.' }] },
       { kind: 'import-blueprint' }))
   })
+  await p.toggle(blueprints)
   await p.press(button('Next'))
   expect(p.find({ text: tools[6] }), 'tool unreachable')
   await p.press(importOtto)
@@ -646,6 +660,7 @@ test('import cards always show the trust note, list every tool, and keep manual 
     const q = await open('contributor-blueprints', {
       'status.get': ok({ ...contributor, projectBlueprints: [none ? { ...bare, tools: none } : bare] })
     })
+    await q.toggle(blueprints)
     expect(!q.find({ text: 'Tools it adds:' }) && q.find({ text: /Only import from projects you trust/ }), 'wrong empty tools')
     clean(q)
   }
@@ -1336,4 +1351,181 @@ test('overwrite consent clears on Save settings, bot deselection, slug edits, an
   await workspace(q, 'B')
   expect(!q.valueOf(overwriteSwitch), 'Advanced save overwrite survived workspace switch')
   clean(q)
+})
+
+const localSwitch = { label: 'Overwrite local copy' }
+const overwriteFern = button('Overwrite Fern on this computer')
+
+async function enableLocalOverwrite(p: TestPanel) {
+  if (!p.find(localSwitch)) await p.toggle(options)
+  expect(!p.valueOf(localSwitch) && p.find(restoreBot), 'local overwrite not off by default')
+  await p.toggle(localSwitch)
+  expect(p.find(overwriteFern), 'overwrite action missing')
+}
+
+test('Restore consumes local overwrite before dispatch even on failure and retries as a merge', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('restore-ready', {
+    'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
+      expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong overwrite target')
+      requests.push(request)
+      if (requests.length === 1) throw new Error('offline')
+      return ok(succeeded())
+    }
+  })
+  expect(p.find(options) && !p.find(localSwitch), 'Options already expanded')
+  await enableLocalOverwrite(p)
+  expect(p.find({ text: "Replaces this computer's instructions, skills, and memory for Fern with the backup copy, including removing local-only skills and memory files. Overwritten files are backed up locally first." }), 'missing local warning')
+  await p.press(overwriteFern)
+  expect(!p.valueOf(localSwitch) && p.find(restoreBot) && !p.find({ text: /local-only skills/ }), 'overwrite survived failure')
+  await p.press(restoreBot)
+  await enableLocalOverwrite(p)
+  await p.press(overwriteFern)
+  expect(!p.valueOf(localSwitch) && p.find(restoreBot), 'overwrite survived success')
+  expect(requests.length === 3 && requests.every((request, i) => request.kind === 'restore' &&
+    request.botSlugs.join() === 'fern' && !request.projectSlugs.length && request.cloneRoot === null &&
+    !!request.overwrite === (i !== 1)), 'wrong one-shot requests')
+  clean(p)
+})
+
+test('Restore resets overwrite on tab, workspace, slug, snapshot and repo changes independently of Sync', async () => {
+  const p = await open('ready', {
+    'bot.current': ({ workspaceId }) => ok(workspaceId === 'B' ? otto : fern)
+  })
+  await p.toggle(options)
+  await p.toggle({ label: 'Overwrite backup copy' })
+  await p.select(tabs, 'restore')
+  await enableLocalOverwrite(p)
+  await p.select(tabs, 'sync')
+  expect(p.find(button('Overwrite Fern in backup')) && !p.find(localSwitch), 'Sync overwrite changed')
+  await p.select(tabs, 'restore')
+  await enableLocalOverwrite(p)
+  await workspace(p, 'B')
+  expect(p.find({ text: 'No backup found for Otto.' }), 'stale bot')
+  await workspace(p, 'A')
+  const renamed = { ...ready, bots: [{ ...ready.bots[0], slug: 'new-name' }] }
+  const url = 'https://git.example.com/me/other.git'
+  for (const snapshot of [renamed, { ...renamed, lastSyncedAt: 1 },
+    { ...renamed, settings: { ...ready.settings, privateRepoUrl: url }, repo: { ...ready.repo!, url } }]) {
+    await enableLocalOverwrite(p)
+    await p.post('status.changed', snapshot)
+    expect(p.find(restoreBot) && !p.find(overwriteFern), 'overwrite survived status change')
+  }
+  clean(p)
+})
+
+test('Sync and Restore use unique saved names, reject ambiguous bindings and ignore suggested slugs', async () => {
+  const saved = { ...restore.bots[0], name: 'FERN', slug: 'garden' }
+  const requests: PlanRequest[] = []
+  const p = await open('ready', {
+    'status.get': ok({ ...ready, bots: [saved] }),
+    'job.runForBot': ({ request }) => {
+      requests.push(request)
+      return ok(succeeded())
+    }
+  })
+  await p.press(restoreBot)
+  await p.select(tabs, 'restore')
+  await p.press(restoreBot)
+  expect(requests.length === 2 && requests.every(r => r.kind === 'restore' && r.botSlugs.join() === 'garden' &&
+    !r.overwrite), 'unique name did not resolve to the saved slug')
+  const ambiguous = 'More than one saved backup matches Fern.'
+  const missing = 'No backup found for Fern.'
+  for (const { bots, message } of [
+    { bots: [saved, { ...saved, name: 'Fern', slug: 'other' }], message: ambiguous },
+    { bots: [ready.bots[0], { ...ready.bots[0], slug: 'other' }], message: ambiguous },
+    { bots: [{ ...saved, name: 'Otto', slug: 'fern' }, { ...ready.bots[0], slug: null }], message: missing },
+    { bots: [{ ...saved, orcaId: 'another-live-bot' }], message: missing }
+  ]) {
+    await p.post('status.changed', { ...ready, bots })
+    expect(!p.find(restoreBot) && p.find({ text: message }), 'expected ' + message + ' in ' + JSON.stringify(p.tree()))
+    await p.select(tabs, 'sync')
+    expect(p.find(restoreBot)?.disabled, 'unsafe quick restore')
+    await p.select(tabs, 'restore')
+  }
+  clean(p)
+})
+
+test('Restore lists saved names as paged text without a match or bot, and retries unavailable focus', async () => {
+  for (const scenario of ['restore-no-match', 'restore-not-bot'] as const) {
+    const bots = Array.from({ length: 7 }, (_, i) => ({ ...ready.bots[0], name: 'Bot ' + i, slug: 'bot-' + i, orcaId: null }))
+    const p = await open(scenario, { 'status.get': ok({ ...ready, bots }) })
+    expect(p.find({ text: scenario === 'restore-no-match' ? 'No backup found for Otto.' : 'Open a bot in Orca to restore it.' }) &&
+      p.find({ type: 'Text', text: 'Bot 0' }) && !p.find({ text: 'Bot 6' }) && !p.find(restoreBot) &&
+      !p.find({ type: 'Checkbox', label: /Bot / }), 'wrong saved list')
+    await p.press(button('Next'))
+    expect(p.find({ text: 'Bot 6' }), 'missing next page')
+    clean(p)
+  }
+  let retry = false
+  const p = await open('restore-unavailable', {
+    'bot.current': () => retry ? ok(fern) : scenarios['restore-unavailable'].requests['bot.current']
+  })
+  expect(p.find({ text: 'Menagerie could not tell which bot is open.' }) && !p.find(restoreBot), 'focus error missing')
+  retry = true
+  await p.press(button('Try again'))
+  expect(p.find(restoreBot), 'retry failed')
+  clean(p)
+})
+
+test('Restore hides the old bot and disables actions during a workspace lookup', async () => {
+  let resume!: () => void
+  let started!: () => void
+  const checking = new Promise<void>(resolve => { started = resolve })
+  const p = await open('restore-ready', {
+    'status.get': ok({ ...ready, projectBlueprints: [blueprint] }),
+    'bot.current': async ({ workspaceId }) => {
+      if (workspaceId !== 'B') return ok(fern)
+      started()
+      await new Promise<void>(resolve => { resume = resolve })
+      return ok(otto)
+    }
+  })
+  await p.toggle(projects)
+  await p.toggle(blueprints)
+  const pending = workspace(p, 'B')
+  await checking
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(p.find({ text: 'Checking bot…' }) && !p.find(restoreBot) && p.find(restoreProjects)?.disabled &&
+    p.find(importOtto)?.disabled, 'stale actions while switching')
+  resume()
+  await pending
+  expect(p.find({ text: 'No backup found for Otto.' }), 'new focus not shown')
+  clean(p)
+})
+
+test('Restore refreshes stale bindings for a recreated bot and targets its new ID', async () => {
+  const recreated = { ...fern, workspaceId: 'B', bot: { ...fern.bot, orcaBotId: 'new-fern' } }
+  let reads = 0
+  let target = ''
+  const p = await open('restore-ready', {
+    'bot.current': ({ workspaceId }) => ok(workspaceId === 'B' ? recreated : fern),
+    'status.get': () => ++reads === 1 ? ok({ ...ready, localBots: [fern.bot] })
+      : ok({ ...ready, localBots: [recreated.bot], bots: [{ ...ready.bots[0], orcaId: null }] }),
+    'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
+      if (request.kind === 'restore') target = [workspaceId, orcaBotId, ...request.botSlugs].join('/')
+      return ok(running)
+    }
+  })
+  await workspace(p, 'B')
+  expect(reads === 2 && p.find(restoreBot), 'stale binding blocked the recreated bot')
+  await p.setVisible(false)
+  await p.setVisible(true)
+  expect(reads === 2, 'known bot triggered another status refresh')
+  await p.press(restoreBot)
+  expect(target === 'B/new-fern/fern', 'restore targeted the deleted bot')
+  clean(p)
+})
+
+test('Restore Refresh rechecks both focus and backup without leaving the tab', async () => {
+  let reads = 0
+  let checks = 0
+  const p = await open('restore-ready', {
+    'bot.current': () => { checks++; return ok(fern) },
+    'status.get': () => ++reads === 1 ? ok({ ...ready, bots: [] }) : ok(ready)
+  })
+  expect(p.find({ text: 'No backup found for Fern.' }), 'unexpected initial match')
+  await p.press(button('Refresh'))
+  expect(reads === 2 && checks === 2 && p.valueOf(tabs) === 'restore' && p.find(restoreBot), 'refresh failed')
+  clean(p)
 })

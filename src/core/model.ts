@@ -208,7 +208,14 @@ export type PublishBlueprintBot = {
 export type PlanRequest =
   | { kind: 'connect' }
   | { kind: 'save'; projects: SaveProjectSelection[]; bots: SaveBotSelection[] }
-  | { kind: 'restore'; projectSlugs: string[]; botSlugs: string[]; cloneRoot?: string | null }
+  | {
+      kind: 'restore'
+      projectSlugs: string[]
+      botSlugs: string[]
+      cloneRoot?: string | null
+      /** Replace one bot's local files and memory with the backup copy. Needs `job.runForBot`. */
+      overwrite?: boolean
+    }
   | { kind: 'import-blueprint'; repoUrl: string; baseRef: string; botSlug: string }
   | {
       kind: 'publish-blueprint'
@@ -836,12 +843,20 @@ const planRequestCheck = byKind<PlanRequest>({
       bySlug
     )
   }),
-  restore: object<Extract<PlanRequest, { kind: 'restore' }>>({
-    kind: oneOf('restore'),
-    cloneRoot: nullable(text(localPath)),
-    projectSlugs: array(slug, (value) => value),
-    botSlugs: array(slug, (value) => value)
-  }),
+  restore: object<Extract<PlanRequest, { kind: 'restore' }>>(
+    {
+      kind: oneOf('restore'),
+      cloneRoot: nullable(text(localPath)),
+      projectSlugs: array(slug, (value) => value),
+      botSlugs: array(slug, (value) => value),
+      overwrite: bool
+    },
+    ({ overwrite, botSlugs, projectSlugs, cloneRoot }) =>
+      overwrite && (botSlugs.length !== 1 || projectSlugs.length > 0 || cloneRoot !== null)
+        ? { key: 'overwrite', message: 'only one bot on its own can be overwritten' }
+        : null,
+    'overwrite'
+  ),
   'import-blueprint': object<Extract<PlanRequest, { kind: 'import-blueprint' }>>({
     kind: oneOf('import-blueprint'),
     repoUrl: text(repoUrlRule),

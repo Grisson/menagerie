@@ -3597,3 +3597,137 @@ test('private overwrite requires fresh settings for a different owner and retain
     assert.equal(blocked.effects.nextPrivateConfig, null)
   }
 })
+
+const STARTER_SOUL =
+  '# fern\n\nDescribe fern here: what it is for, how it talks, and what it must never do.\n'
+const STARTER_MEMORY =
+  '# Memory\n\nOne line per fact, newest first. Longer notes go in memory/<topic>.md.\n'
+
+function planFernRestore(
+  localBot: LocalBotFiles,
+  { overwrite, memory, ...overrides }: Partial<PlanInput> & {
+    overwrite?: boolean
+    memory?: PrivateConfig['bots'][number]['memory']
+  } = {}
+) {
+  const fern = samplePrivateConfig().bots[0]!
+  return createPlan(
+    baseInput({
+      request: {
+        kind: 'restore',
+        projectSlugs: [],
+        botSlugs: ['fern'],
+        ...(overwrite === undefined ? {} : { overwrite })
+      },
+      remoteConfig: samplePrivateConfig({
+        bots: [{ ...fern, blueprint: fernBlueprint('Backup instructions.\n'), memory: memory ?? fern.memory }]
+      }),
+      // The user typed the name in lowercase when making the bot again.
+      orcaBots: [{ id: 'new-id', name: 'fern', agent: 'claude', paused: false, choices: null }],
+      localBotFiles: { 'new-id': localBot },
+      localBotTools: { 'new-id': ['almanac', 'watering-can'] },
+      ...overrides
+    })
+  )
+}
+
+test('v0.6.0: restoring onto a new Orca bot replaces its starter files without conflicts or leftovers', async () => {
+  const facts = '- The cactus likes sun\n'
+  for (const crlf of [false, true]) {
+    const starter = (text: string) => (crlf ? text.replaceAll('\n', '\r\n') : text)
+    const local = { soul: starter(STARTER_SOUL), skills: [], memory: { index: starter(STARTER_MEMORY), files: [] } }
+    for (const index of [facts, `# Notes\n\n${facts}`, STARTER_MEMORY + facts]) {
+      const { plan, effects } = await planFernRestore(local, { memory: { index, files: [] } })
+      assert.deepEqual(plan.conflicts, [])
+      const [update] = effects.botUpdates
+      assert.equal(update!.filesToWrite?.soul, 'Backup instructions.\n')
+      assert.equal(update!.filesToWrite?.memory?.index, index)
+      assert.deepEqual(update!.forgetFacts, [])
+      assert.equal(update!.expectedLocalDigest, await digestOf(local))
+      assert.deepEqual(update!.changedLocalPaths, ['MEMORY.md', 'SOUL.md', 'skills/watering/SKILL.md'])
+    }
+  }
+
+  // Nothing to write when the backup has the same starter, or no MEMORY.md at all.
+  const local = { soul: STARTER_SOUL, skills: [], memory: { index: STARTER_MEMORY, files: [] } }
+  for (const index of [STARTER_MEMORY, null]) {
+    const { effects } = await planFernRestore(local, { memory: { index, files: [] } })
+    assert.equal(effects.botUpdates[0]!.filesToWrite?.memory, null)
+  }
+
+  // Customized memory still merges, and customized instructions still conflict.
+  const merged = await planFernRestore(
+    { ...local, memory: { index: STARTER_MEMORY + '- Local fact\n', files: [] } },
+    { memory: { index: facts, files: [] } }
+  )
+  const index = merged.effects.botUpdates[0]!.filesToWrite!.memory!.index!
+  assert.ok(index.includes('- Local fact') && index.includes('- The cactus likes sun'))
+  for (const overwrite of [undefined, false]) {
+    const edited = await planFernRestore({ ...local, soul: STARTER_SOUL + 'Never water at noon.\n' }, { overwrite })
+    assert.deepEqual(edited.plan.conflicts.map((issue) => issue.path), ['bots/fern/SOUL.md'])
+    assert.match(edited.plan.conflicts[0]!.message, /both_added/)
+    assert.equal(edited.effects.botUpdates[0]?.filesToWrite ?? null, null)
+    assert.equal(JSON.stringify(edited.plan).includes('overwrite'), false)
+  }
+
+  // A starter is not untouched once there is a merge base.
+  const withBase = await planFernRestore(local, {
+    localState: {
+      schemaVersion: SCHEMA_VERSION, lastSyncedCommit: COMMIT_A, lastSyncedAt: 1, projects: [],
+      bots: [{ slug: 'fern', orcaBotId: 'new-id', syncedDigest: null }]
+    },
+    baseBotFiles: { fern: { ...local, soul: 'Earlier instructions.\n' } }
+  })
+  assert.match(withBase.plan.conflicts[0]!.message, /SOUL\.md.*both_modified/)
+})
+
+test('v0.6.0: restore overwrite plans an exact copy of the backup and keeps its other checks', async () => {
+  const file = (path: string, content: string) =>
+    ({ path, content, encoding: 'utf8' as const, executable: false })
+  const local: LocalBotFiles = {
+    soul: 'My instructions.\n',
+    skills: [file('skills/watering/SKILL.md', 'Mine.\n'), file('skills/Extra/SKILL.md', 'a\n'),
+      file('skills/extra/SKILL.md', 'b\n')],
+    memory: {
+      index: STARTER_MEMORY + '\n- Local only\n- Needs little water\n',
+      files: [file('memory/cactus.md', 'Mine.\n'), file('memory/extra.md', 'Extra.\n')]
+    }
+  }
+  const memory = {
+    index: '- 2026-05-01 Needs little water\n',
+    files: [file('memory/cactus.md', 'Once a month.\n')]
+  }
+  const { plan, effects, digest } = await planFernRestore(local, { overwrite: true, memory })
+  assert.deepEqual(plan.conflicts, [])
+  assert.deepEqual(plan.request,
+    { kind: 'restore', cloneRoot: null, projectSlugs: [], botSlugs: ['fern'], overwrite: true })
+  assert.equal(digest, await planDigest(plan))
+  assert.match(plan.warnings.join(' '), /"fern" with the backup copy.*backed up on this computer first/)
+  const [update] = effects.botUpdates
+  assert.deepEqual(update!.filesToWrite, {
+    soul: 'Backup instructions.\n', skills: fernBlueprint().skills, memory
+  })
+  assert.deepEqual(update!.changedLocalPaths, [
+    'MEMORY.md', 'SOUL.md', 'memory/cactus.md', 'memory/extra.md',
+    'skills/Extra/SKILL.md', 'skills/extra/SKILL.md', 'skills/watering/SKILL.md'
+  ])
+  assert.deepEqual(update!.forgetFacts, ['- Local only'])
+  assert.equal(update!.expectedLocalDigest, await digestOf(local))
+
+  // Files that already match need no write.
+  const same = await planFernRestore(
+    { soul: 'Backup instructions.\n', skills: fernBlueprint().skills, memory }, { overwrite: true, memory })
+  assert.deepEqual(same.plan.conflicts, [])
+  assert.equal(same.effects.botUpdates[0]?.filesToWrite ?? null, null)
+
+  // A backup without memory clears it here too.
+  const empty = await planFernRestore(local, { overwrite: true, memory: { index: null, files: [] } })
+  assert.deepEqual(empty.effects.botUpdates[0]!.filesToWrite!.memory, { index: null, files: [] })
+  assert.deepEqual(empty.effects.botUpdates[0]!.forgetFacts, [])
+
+  const collision = await planFernRestore(local, { overwrite: true,
+    memory: { index: null, files: [file('memory/a.md', 'a\n'), file('memory/A.md', 'b\n')] } })
+  assert.match(collision.plan.conflicts[0]!.message, /case_collision/)
+  const noAgent = await planFernRestore(local, { overwrite: true, availableAgents: [] })
+  assert.ok(noAgent.plan.conflicts.length > 0)
+})

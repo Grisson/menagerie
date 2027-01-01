@@ -107,7 +107,6 @@ export function Blueprints({ items, disabled, start }: {
   start: (item: ProjectBlueprintSummary) => void
 }) {
   return <Stack>
-    <Heading level={3}>Project bot blueprints</Heading>
     <Text>Your projects share these bots.</Text>
     <Paged id="blueprints" items={items} size={4} render={page => page.map(item => {
       const key = JSON.stringify([item.projectPath, item.repoUrl, item.baseRef, item.botSlug])
@@ -215,7 +214,7 @@ export function Checklist({ status, steps }: { status: StatusSnapshot; steps: Jo
   const tasks = [
     ...steps.map(step => safeMessage(step.summary)),
     ...missing.map(bot => 'Create ' + bot.name + ' in Orca. ' +
-      (bot.detail || 'Choose Restore selected to see which agent to use.')),
+      (bot.detail || 'Open the bot in Orca and restore it here.')),
     'Sign in to each agent on this computer.',
     'Sign in to your connectors.',
     'Connect each bot’s tools in the terminal.'

@@ -105,7 +105,8 @@ function runningJob(): JobRecord {
     progress: { completed: 1, total: null, message: 'Cloning Teapot' },
     error: null,
     planDigest: DIGEST,
-    publications: []
+    publications: [],
+    outcome: null
   }
 }
 
@@ -444,6 +445,22 @@ test('job records keep their status and fields consistent', () => {
   for (const valid of [job, done, interrupted, { ...done, status: 'cancelled' }]) {
     assert.deepEqual(value(model.parseJob(valid)), valid)
   }
+  const withOutcome = {
+    ...done,
+    outcome: {
+      subject: 'Fern',
+      problems: [],
+      warnings: ['Backup folder left alone.'],
+      steps: [{ botSlug: 'fern', summary: 'Create Fern in Orca.' }],
+      changes: ['Update Fern']
+    }
+  }
+  assert.deepEqual(value(model.parseJob(withOutcome)), withOutcome)
+  // v0.3.0 persisted job records lack `outcome`; parseJob defaults it to null for recovery.
+  const { outcome: _omitted, ...legacyV030 } = done
+  assert.deepEqual(value(model.parseJob(legacyV030)), { ...legacyV030, outcome: null })
+  rejects(model.parseJob({ ...done, outcome: 'invalid' }), '$.outcome')
+  rejects(model.parseJob({ ...done, outcome: { ...withOutcome.outcome, steps: [{ botSlug: '../bad', summary: 'x' }] } }), '$.outcome.steps[0].botSlug')
   rejects(model.parseJob({ ...job, finishedAt: 3000 }), '$.finishedAt')
   rejects(model.parseJob({ ...done, finishedAt: null }), '$.finishedAt')
   rejects(model.parseJob({ ...done, childPid: 4321 }), '$.childPid')

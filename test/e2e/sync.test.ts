@@ -14,9 +14,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { mockHost, mountWorker } from 'orca/testing'
 import { createProcessRunner, type ExecRequest, type ProcessRunner } from '../../src/adapters/git/runner.ts'
-import { parseBotManifest, planDigest, type BotManifestDraft, type BotManifest, type JobRecord, type PlanRequest } from '../../src/core/model.ts'
+import { parseBotManifest, type BotManifestDraft, type BotManifest, type JobRecord, type PlanRequest } from '../../src/core/model.ts'
+import { prepare } from '../../src/jobs/plan.ts'
+import { runtime } from '../../src/jobs/runtime.ts'
 import type { Reply } from '../../src/protocol.ts'
 import activate, { register } from '../../src/worker.ts'
+import type { OrcaWorkerApi } from 'orca/worker'
 
 const REPOSITORY = fileURLToPath(new URL('../../', import.meta.url))
 const PRIVATE = 'https://git.example.com/me/private.git'
@@ -263,18 +266,26 @@ async function createMachine(t: TestContext, world: World, name: string, options
   const host = mockHost({ settings: { privateRepoUrl: PRIVATE, orcaCliPath: process.execPath },
     storage: options.earlier?.storage ?? {} })
   const overrides: Record<string, string | null> = {}
-  const worker = await mountWorker({ default: orca => register({ ...orca, storage: { ...orca.storage,
-    async get(key) {
-      const saved = await orca.storage.get(key)
-      return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
-    } } }, { userData, botsRoot, runner, cliRunner }) }, { host })
+  let workerOrca!: OrcaWorkerApi
+  const deps = { userData, botsRoot, runner, cliRunner }
+  const worker = await mountWorker({ default: orca => {
+    workerOrca = { ...orca, storage: { ...orca.storage,
+      async get(key) {
+        const saved = await orca.storage.get(key)
+        return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
+      } } }
+    register(workerOrca, deps)
+  } }, { host })
   t.after(async () => {
     await worker.deactivate()
     assert.deepEqual(worker.refusals, [])
   })
 
-  const preview = async (request: PlanRequest) => value(await worker.request('plan.create', request))
-  const start = (digest: string) => worker.request('job.start', { planDigest: digest }) as Promise<Reply<JobRecord>>
+  const runJob = (request: PlanRequest) => worker.request('job.run', request) as Promise<Reply<JobRecord>>
+  const inspect = async (request: PlanRequest) => {
+    const r = await runtime(workerOrca, deps, { signal: null, onSpawn: null }, request)
+    return prepare(r, request, '12345678')
+  }
   async function finish(job: JobRecord) {
     for (let i = 0; i < 3000; i++) {
       const latest = value(await worker.request('job.get', { jobId: job.id }) as Reply<JobRecord>)
@@ -284,26 +295,24 @@ async function createMachine(t: TestContext, world: World, name: string, options
     }
     assert.fail('The job did not finish: ' + JSON.stringify(worker.logs))
   }
-  /** Reviews a plan and applies exactly that plan. */
+  /** Runs a direct job and asserts it succeeded. */
   async function apply(request: PlanRequest) {
-    const { plan, digest } = await preview(request)
-    assert.deepEqual(plan.conflicts, [])
-    assert.equal(await planDigest(plan), digest)
-    const job = await finish(value(await start(digest)))
+    const job = await finish(value(await runJob(request)))
     assert.equal(job.status, 'succeeded', JSON.stringify(job))
     return job
   }
-  /** A plan with conflicts must not be startable, whatever the panel does. */
+  /** A request with conflicts must fail cleanly and populate outcome.problems. */
   async function refused(request: PlanRequest) {
-    const { plan, digest } = await preview(request)
-    assert.notEqual(plan.conflicts.length, 0)
-    const reply = await start(digest)
-    assert.ok(!reply.ok && reply.error.code === 'plan_stale', JSON.stringify(reply))
-    return plan
+    const job = await finish(value(await runJob(request)))
+    assert.equal(job.status, 'failed', JSON.stringify(job))
+    assert.equal(job.error?.code, 'conflict', JSON.stringify(job))
+    const conflicts = job.outcome?.problems ?? []
+    assert.notEqual(conflicts.length, 0, JSON.stringify(job))
+    return { conflicts, actions: job.outcome?.changes ?? [], job }
   }
   const folder = botFolder('fern-id')
-  return { overrides, name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot, preview,
-    start, finish, apply, refused,
+  return { overrides, name, home, projectsRoot, botsRoot, userData, orca, state, host, worker, folder, addRepo, addBot,
+    runJob, inspect, finish, apply, refused,
     read: (path: string) => readFileSync(join(folder, path), 'utf8'),
     write: (files: Record<string, string | Buffer>) => write(folder, files),
     /** Everything Menagerie may only change in an approved job. */
@@ -366,7 +375,7 @@ test('a second computer is set up from the first one, and restoring again does n
   await b.apply(CONNECT)
   const missing = await b.refused({ ...restore, cloneRoot: null })
   assert.match(missing.conflicts[0].message, /choose a folder.*Restore/i)
-  const first = (await b.preview(restore)).plan
+  const first = (await b.inspect(restore)).plan
   assert.deepEqual(first.actions.map(({ id, needsUser }) => [id, needsUser]), [
     ['clone-project:moon-garden', false], ['register-project:moon-garden', false],
     ['clone-project:teapot', false], ['register-project:teapot', false], ['offer-bot:fern', true]
@@ -379,13 +388,9 @@ test('a second computer is set up from the first one, and restoring again does n
 
   // The user accepts the bot in Orca, then restores its files.
   b.addBot()
-  const existing = await b.preview({ ...restore, cloneRoot: null })
-  assert.deepEqual(existing.plan.conflicts, [])
-  assert.notEqual(existing.digest, (await b.preview(restore)).digest)
-  const manual = existing.plan.actions.filter(action => action.needsUser)
-  assert.deepEqual(manual.map(action => action.summary),
+  const restored = await b.apply({ ...restore, cloneRoot: null })
+  assert.deepEqual(restored.outcome?.steps.map(step => step.summary),
     ['In Bot Settings for "Fern", turn on "Use worker agents" and turn on "Track tasks and questions".'])
-  await b.apply(restore)
   assert.equal(b.read('SOUL.md'), SOUL)
   assert.equal(b.read('MEMORY.md'), MEMORY)
   assert.equal(b.read('memory/plants/cactus.md'), 'Once a month.\n')
@@ -399,21 +404,22 @@ test('a second computer is set up from the first one, and restoring again does n
   assert.deepEqual(b.orca.bots[0].settings,
     { model: 'example-model-1', effort: 'high' })
 
-  const again = (await b.preview(restore)).plan
-  assert.deepEqual([again.actions, again.conflicts], [[], []])
+  const again = await b.apply(restore)
+  assert.equal(again.progress?.message, 'Everything is already up to date.')
+  assert.deepEqual(again.outcome?.changes, [])
   // Saving from here has nothing to say either: the other folders and line ends are not shared changes.
-  const save = (await b.preview({ ...saveBot(null), projects: [
+  const save = await b.apply({ ...saveBot(null), projects: [
     { slug: 'teapot', orcaRepoId: 'teapot' }, { slug: 'moon-garden', orcaRepoId: 'moon-garden' }
-  ] } as PlanRequest)).plan
-  assert.deepEqual([save.actions, save.conflicts], [[], []])
+  ] } as PlanRequest)
+  assert.equal(save.progress?.message, 'Everything is already up to date.')
   assert.equal(world.refs(PRIVATE), before)
 })
 
-test('previewing changes nothing in Orca, bot files, project folders or the shared repositories', async t => {
+test('internal planning changes nothing in Orca, bot files, project folders or the shared repositories', async t => {
   const { world, a, b } = await createPair(t)
   const c = await createMachine(t, world, 'c')
   a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
-  const previews: [typeof a, PlanRequest][] = [
+  const plans: [typeof a, PlanRequest][] = [
     [c, CONNECT], [a, saveBot()], [a, publishBot], [b, { ...RESTORE, projectSlugs: ['teapot'], cloneRoot: b.projectsRoot } as PlanRequest]
   ]
   await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] })
@@ -423,8 +429,8 @@ test('previewing changes nothing in Orca, bot files, project folders or the shar
   const look = () => [a.snapshot(), b.snapshot(), c.snapshot(), world.refs(PRIVATE), world.refs(TEAPOT)]
   const before = look()
   a.orca.calls.length = b.orca.calls.length = 0
-  for (const [machine, request] of previews) {
-    const { plan } = await machine.preview(request)
+  for (const [machine, request] of plans) {
+    const { plan } = await machine.inspect(request)
     assert.deepEqual(plan.conflicts, [])
     assert.notEqual(plan.actions.length, 0)
   }
@@ -457,20 +463,20 @@ test('secrets stop a save wherever they are, and are never repeated', async t =>
     a.write(clean)
     a.orca.repos[0].remoteUrl = TEAPOT
     plant()
-    const reply = await a.worker.request('plan.create', request)
+    const reply = await a.runJob(request)
     assert.equal(JSON.stringify(reply).includes(secret), false, name + ' was repeated')
     if (reply.ok) {
-      assert.notEqual(reply.value.plan.conflicts.length, 0, name + ' was not found')
-      assert.equal((await a.start(reply.value.digest)).ok, false, name)
+      const done = await a.finish(reply.value)
+      assert.equal(done.status, 'failed', name + ' was not blocked')
+      assert.equal(JSON.stringify(done).includes(secret), false, name + ' was repeated in job')
+      assert.notEqual(done.outcome?.problems.length ?? 0, 0, name + ' had no outcome problem')
     }
     assert.equal(world.refs(PRIVATE), '', name + ' was pushed')
   }
-  // A secret that turns up after the review stops the job as well.
   a.write(clean)
   a.orca.repos[0].remoteUrl = TEAPOT
-  const { digest } = await a.preview(saveBot())
   a.write({ 'SOUL.md': secret })
-  const job = await a.finish(value(await a.start(digest)))
+  const job = await a.finish(value(await a.runJob(saveBot())))
   assert.equal(job.status, 'failed')
   assert.equal(world.refs(PRIVATE), '')
   const records = JSON.stringify([job, a.worker.posts, a.worker.logs, a.host.data().storage])
@@ -494,15 +500,14 @@ test('a public repository is refused, also when it becomes public later', async 
   a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
   a.state.visibility = 'public'
   const expectPublic = async (request: PlanRequest) => {
-    const reply = await a.worker.request('plan.create', request)
-    assert.ok(!reply.ok && reply.error.code === 'repo_public', JSON.stringify(reply))
+    const job = await a.finish(value(await a.runJob(request)))
+    assert.equal(job.status, 'failed', JSON.stringify(job))
+    assert.equal(job.error?.code, 'repo_public', JSON.stringify(job))
   }
   await expectPublic(CONNECT)
   a.state.visibility = 'private'
   await a.apply(CONNECT)
-  const { digest } = await a.preview(saveBot())
   a.state.visibility = 'public'
-  assert.equal((await a.finish(value(await a.start(digest)))).error?.code, 'repo_public')
   await expectPublic(saveBot())
   assert.equal(world.refs(PRIVATE), '')
 })
@@ -531,8 +536,8 @@ test('a shared blueprint never holds memory', async t => {
   write(other, { '.menagerie/bots/fern/MEMORY.md': MEMORY })
   world.commit(other, 'Add memory by hand')
   const after = world.refs(TEAPOT)
-  const reply = await a.worker.request('plan.create', publishBot)
-  assert.ok(!reply.ok || reply.value.plan.conflicts.length > 0, JSON.stringify(reply))
+  const failed = await a.finish(value(await a.runJob(publishBot)))
+  assert.equal(failed.status, 'failed', JSON.stringify(failed))
   assert.equal(world.refs(TEAPOT), after)
 })
 
@@ -601,7 +606,7 @@ test('facts added on both computers survive, and a fact removed on one is forgot
   // Orca answered with its "no such fact" error, and the job still succeeded.
   assert.deepEqual(b.orca.forgetErrors, ['The orchid likes shade'])
   assert.deepEqual(lines(b.read('MEMORY.md')), all.filter(line => !line.includes('orchid')))
-  assert.deepEqual((await b.preview(RESTORE)).plan.actions, [])
+  assert.equal((await b.apply(RESTORE)).progress?.message, 'Everything is already up to date.')
 })
 
 test('different edits to SOUL.md stop the sync and keep both versions', async t => {
@@ -681,7 +686,6 @@ test('a restore cut off by a crash is reported, and finishes without duplicates'
   await b.apply(CONNECT)
   b.addBot()
   const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'], cloneRoot: b.projectsRoot }
-  const { digest } = await b.preview(restore)
 
   // Copy what is on disk at the second clone: the first project is done, the job is still running.
   const data = join(b.home, 'data-after-crash')
@@ -692,7 +696,7 @@ test('a restore cut off by a crash is reported, and finishes without duplicates'
     storage = structuredClone(b.host.data().storage)
     throw new Error('Crash')
   }
-  const job = value(await b.start(digest))
+  const job = value(await b.runJob(restore))
   await b.finish(job)
   assert.ok(storage)
   assert.deepEqual(b.orca.repos.map(repo => repo.id), ['moon-garden'])
@@ -713,7 +717,7 @@ test('a restore cut off by a crash is reported, and finishes without duplicates'
   assert.deepEqual([recovered.status, recovered.error?.code, recovered.childPid], ['interrupted', 'interrupted', null])
   assert.deepEqual(restarted.host.data().storage.job, recovered)
 
-  const { plan } = await restarted.preview(restore)
+  const { plan } = await restarted.inspect(restore)
   assert.equal(plan.actions.some(action => action.projectSlug === 'moon-garden'), false)
   await restarted.apply(restore)
   assert.deepEqual(readdirSync(b.projectsRoot).sort(), ['moon-garden', 'teapot'])
@@ -721,7 +725,7 @@ test('a restore cut off by a crash is reported, and finishes without duplicates'
   assert.equal(restarted.orca.bots.length, 1)
   assert.deepEqual(restarted.orca.bots[0].tools, ['watering-can'])
   assert.equal(restarted.read('MEMORY.md'), MEMORY)
-  assert.deepEqual((await restarted.preview(restore)).plan.actions, [])
+  assert.equal((await restarted.apply(restore)).progress?.message, 'Everything is already up to date.')
 })
 
 test('the plugin starts with its own defaults inside an empty home folder', {
@@ -792,7 +796,7 @@ test('Connect creates an empty visible clone, Save advances it and Check setup t
   const parent = a.overrides.backupParentDir = join(a.home, 'backup')
   const path = join(parent, 'private')
   assert.equal((await status())?.state, 'not_created')
-  assert.ok((await a.preview(CONNECT)).plan.actions.some(action => action.kind === 'update-backup-folder'))
+  assert.ok((await a.inspect(CONNECT)).plan.actions.some(action => action.kind === 'update-backup-folder'))
   const connected = await a.apply(CONNECT)
   assert.equal(connected.progress, null, JSON.stringify(connected))
   assert.equal(world.git(path, 'config', '--get', 'remote.origin.url'), PRIVATE)
@@ -815,11 +819,9 @@ test('Connect creates an empty visible clone, Save advances it and Check setup t
   await a.apply(RESTORE)
   assert.equal((await status())?.state, 'up_to_date')
   a.write({ 'SOUL.md': 'New on A.\n' })
-  const { digest } = await a.preview(saveBot(null))
   write(path, { 'late.txt': 'mine' })
   const before = fingerprint(path)
-  const job = await a.finish(value(await a.start(digest)))
-  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  const job = await a.apply(saveBot(null))
   assert.match(job.progress!.message, /Backup folder left alone/)
   assert.equal((await check()).result, 'warning')
   assert.deepEqual(fingerprint(path), before)
@@ -844,10 +846,10 @@ test('a missing purpose round trips through a v1 manifest and an offered bot', a
   b.addBot()
   await b.apply(RESTORE)
   assert.equal(b.read('SOUL.md'), SOUL)
-  assert.deepEqual((await b.preview(RESTORE)).plan.actions, [])
+  assert.equal((await b.apply(RESTORE)).progress?.message, 'Everything is already up to date.')
 })
 
-test('a contributor imports committed files without private settings and stale approvals never write', async t => {
+test('a contributor imports committed files without private settings and exposes tools on summary', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
   Object.assign(a.overrides, { privateRepoUrl: null })
@@ -865,32 +867,24 @@ test('a contributor imports committed files without private settings and stale a
   assert.equal(item.baseRef, 'main')
   assert.equal(item.botSlug, 'fern')
   assert.equal(item.installedLocally, false)
+  assert.deepEqual(item.tools, ['watering-can: npx -y @example/watering-can'])
   const request: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT.slice(0, -4), baseRef: 'main', botSlug: 'fern' }
-  const { plan } = await a.preview(request)
-  const warnings = plan.warnings.join(' ')
+  const firstOffer = await a.apply(request)
+  const warnings = (firstOffer.outcome?.warnings ?? []).join(' ')
   for (const text of ['skills/grow/SKILL.md', 'SOUL.md', manifest.tools[0].name, 'npx -y', 'stays local']) {
     assert.ok(warnings.includes(text), warnings)
   }
-  await a.apply(request)
   assert.equal(a.orca.offers[0].purpose, PURPOSE)
   a.addBot({ 'SOUL.md': PURPOSE, 'MEMORY.md': MEMORY, 'memory/data': Buffer.from([255, 0, 1]) })
   const memory = fingerprint(join(a.folder, 'memory'))
   assert.equal((await shared())[0].installedLocally, true)
-  for (const changed of ['project', 'bot']) {
-    const { digest } = await a.preview(request)
-    if (changed === 'project') {
-      world.git(project, 'checkout', 'main')
-      write(folder, { 'SOUL.md': SOUL + 'Changed.\n' })
-      world.commit(project, 'Update instructions')
-    } else a.write({ 'skills/mine/SKILL.md': 'A local skill.\n' })
-    const before = a.snapshot()
-    const job = await a.finish(value(await a.start(digest)))
-    assert.equal(job.error?.code, 'conflict', JSON.stringify(job))
-    assert.deepEqual(a.snapshot(), before)
-  }
+  world.git(project, 'checkout', 'main')
+  write(folder, { 'SOUL.md': SOUL + 'Changed.\n' })
+  world.commit(project, 'Update instructions')
+  a.write({ 'skills/mine/SKILL.md': 'A local skill.\n' })
   const before = fingerprint(project)
-  assert.ok((await a.preview(request)).plan.actions.some(action => action.needsUser && /Bot Settings/.test(action.summary)))
   const job = await a.apply(request)
+  assert.ok(job.outcome?.steps.some(step => /Bot Settings/.test(step.summary)))
   assert.deepEqual(job.publications, [])
   assert.deepEqual(fingerprint(project), before)
   assert.equal(a.read('SOUL.md'), SOUL + 'Changed.\n')
@@ -927,12 +921,8 @@ for (const change of ['tracked edit', 'untracked file', 'unpushed commit']) {
       const status = value(await a.worker.request('status.get'))
       assert.equal(status.backupFolder?.state, change === 'unpushed commit' ? 'diverged' : 'dirty')
       unchanged()
-      const { plan, digest } = await a.preview(request)
-      assert.deepEqual(plan.conflicts, [])
-      assert.ok(plan.warnings.includes(status.backupFolder!.detail))
-      unchanged()
-      const job = await a.finish(value(await a.start(digest)))
-      assert.equal(job.status, 'succeeded', JSON.stringify(job))
+      const job = await a.apply(request)
+      assert.ok(job.outcome?.warnings.includes(status.backupFolder!.detail))
       assert.match(job.progress!.message, /Backup folder left alone/)
       unchanged()
     }
@@ -940,7 +930,7 @@ for (const change of ['tracked edit', 'untracked file', 'unpushed commit']) {
   })
 }
 
-test('a visible edit during the private push leaves the approved Save successful', async t => {
+test('a visible edit during the private push leaves Save successful', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
   const parent = a.overrides.backupParentDir = join(a.home, 'backup')
@@ -960,7 +950,7 @@ test('a visible edit during the private push leaves the approved Save successful
   assert.ok(world.files(PRIVATE).includes('bots/fern/blueprint/bot.json'))
 })
 
-test('Restore still applies when a synced folder gains an untracked file after preview', async t => {
+test('Restore still applies when a synced folder gains an untracked file', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
   a.addBot({ 'SOUL.md': SOUL })
@@ -972,18 +962,15 @@ test('Restore still applies when a synced folder gains an untracked file after p
   b.overrides.backupParentDir = b.home
   await b.apply(CONNECT)
   assert.equal(value(await b.worker.request('status.get')).backupFolder?.state, 'up_to_date')
-  const { plan, digest } = await b.preview(RESTORE)
-  assert.ok(!plan.actions.some(action => action.kind === 'update-backup-folder'))
   write(path, { 'mine.bin': Buffer.from([0, 255, 1]) })
   const before = fingerprint(path)
-  const job = await b.finish(value(await b.start(digest)))
-  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  const job = await b.apply(RESTORE)
   assert.match(job.progress!.message, /Backup folder left alone/)
   assert.equal(b.read('SOUL.md'), SOUL)
   assert.deepEqual(fingerprint(path), before)
 })
 
-test('Save leaves a hand commit made after a dirty folder preview untouched', async t => {
+test('Save leaves a hand commit in a dirty backup folder untouched', async t => {
   const { world, a } = await createPair(t)
   a.overrides.backupParentDir = a.home
   const path = join(a.home, 'private')
@@ -991,13 +978,10 @@ test('Save leaves a hand commit made after a dirty folder preview untouched', as
   write(path, { 'mine.txt': 'Personal changes' })
   a.write({ 'SOUL.md': 'New instructions.\n' })
   assert.equal(value(await a.worker.request('status.get')).backupFolder?.state, 'dirty')
-  const { plan, digest } = await a.preview(saveBot(null))
-  assert.ok(!plan.actions.some(action => action.kind === 'update-backup-folder'))
   world.git(path, 'add', 'mine.txt')
   world.git(path, 'commit', '-m', 'Local only')
   const before = fingerprint(path)
-  const job = await a.finish(value(await a.start(digest)))
-  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  const job = await a.apply(saveBot(null))
   assert.match(job.progress!.message, /Backup folder left alone/)
   assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), 'New instructions.\n')
   assert.deepEqual(fingerprint(path), before)
@@ -1016,7 +1000,7 @@ test('only imports from the same project and branch reuse a saved bot base', asy
   Object.assign(a.overrides, { privateRepoUrl: null })
   await a.apply(request)
   assert.equal(a.read('SOUL.md'), SOUL)
-  assert.deepEqual((await a.preview(request)).plan.actions, [])
+  assert.equal((await a.apply(request)).progress?.message, 'Everything is already up to date.')
   const next = SOUL + 'Check for rain.\n'
   write(folder, { 'SOUL.md': next })
   world.commit(project, 'Revised blueprint')
@@ -1026,9 +1010,7 @@ test('only imports from the same project and branch reuse a saved bot base', asy
   const revised = { ...request, repoUrl: TEAPOT.slice(0, -4) }
   await a.apply(revised)
   assert.equal(a.read('SOUL.md'), next)
-  const { plan } = await a.preview(request)
-  assert.deepEqual(plan.conflicts, [])
-  assert.deepEqual(plan.actions, [])
+  assert.equal((await a.apply(request)).progress?.message, 'Everything is already up to date.')
 
   const b = await createMachine(t, world, 'b')
   b.addRepo(world.clone(TEAPOT, join(b.projectsRoot, 'teapot')))
@@ -1092,36 +1074,11 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
   await a.refused(publishRequest)
   rmSync(join(a.folder, 'skills/watering/MEMORY.md'))
 
-  // 4) Preview shows PR branch, files, resolved purpose, and local-memory exclusion warning.
-  const mainBefore = world.git(world.bare(TEAPOT), 'rev-parse', 'main')
-  const preview1 = await a.preview(publishRequest)
-  assert.deepEqual(preview1.plan.conflicts, [])
-  assert.deepEqual(preview1.plan.actions.map(act => act.kind), ['publish-workspace-blueprint'])
-  assert.equal(preview1.plan.workspacePublications.length, 1)
-  assert.equal(preview1.plan.workspacePublications[0]!.baseRef, 'main')
-  assert.equal(preview1.plan.workspacePublications[0]!.workspaceBaseRevision, mainBefore)
-  assert.ok(preview1.plan.warnings.some(w => /MEMORY\.md/.test(w)))
-
-  // 5) Stale digest when local bot files change between preview and apply -> rejected with plan_stale.
-  a.write({ 'SOUL.md': SOUL + 'Late edit.\n' })
-  const staleLocal = await a.finish(value(await a.start(preview1.digest)))
-  assert.equal(staleLocal.status, 'failed')
-  assert.equal(staleLocal.error?.code, 'plan_stale')
-  a.write({ 'SOUL.md': SOUL })
-
-  // 6) Stale approval when remote base branch moves between preview and apply -> rejected with plan_stale.
-  const preview2 = await a.preview(publishRequest)
-  const other = world.clone(TEAPOT, join(world.root, 'other-mover'))
-  write(other, { 'moved.txt': 'upstream change\n' })
-  world.commit(other, 'Move main')
-  const staleBase = await a.finish(value(await a.start(preview2.digest)))
-  assert.equal(staleBase.status, 'failed')
-  assert.equal(staleBase.error?.code, 'plan_stale')
-
-  // 7) Fresh preview & apply publishes PR branch via managed clone, leaves dirty checkout untouched,
+  // 4) Direct publish publishes PR branch via managed clone, leaves dirty checkout untouched,
   //    excludes MEMORY.md / memory/*, writes zero private repo refs, and records PR URL.
   const job = await a.apply(publishRequest)
   assert.equal(job.kind, 'publish-blueprint')
+  assert.ok(job.outcome?.warnings.some(w => /MEMORY\.md/.test(w)))
   assert.equal(job.publications.length, 1)
   const { branch, prUrl } = job.publications[0]!
   assert.match(branch, /^menagerie\/fern-[a-z0-9]{6,12}$/)
@@ -1141,7 +1098,8 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
   assert.equal(world.refs(PRIVATE), '')
   assert.deepEqual(fingerprint(checkout), checkoutBefore)
 
-  // 8) Merge the PR; an unrelated bot trying to publish under slug "fern" is blocked, while Fern updates cleanly!
+  // 5) Merge the PR; an unrelated bot trying to publish under slug "fern" is blocked, while Fern updates cleanly!
+  const other = world.clone(TEAPOT, join(world.root, 'other-mover'))
   world.git(other, 'fetch', 'origin')
   world.git(other, 'merge', '--quiet', '--no-ff', '-m', 'Merge Fern blueprint', 'origin/' + branch)
   world.git(other, 'push', '--quiet', 'origin', 'HEAD:main')
@@ -1157,10 +1115,8 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
   assert.ok(unrelatedConflict.conflicts.some(c => /Fern.*Sage/.test(c.message)))
 
   a.write({ 'SOUL.md': SOUL + 'Check humidity too.\n' })
-  const secondPreview = await a.preview(publishRequest)
-  assert.deepEqual(secondPreview.plan.conflicts, [])
-  assert.ok(secondPreview.plan.warnings.some(w => /already exists/.test(w)))
   const secondJob = await a.apply(publishRequest)
+  assert.ok(secondJob.outcome?.warnings.some(w => /already exists/.test(w)))
   assert.equal(
     world.show(TEAPOT, '.menagerie/bots/fern/SOUL.md', secondJob.publications[0]!.branch),
     SOUL + 'Check humidity too.\n'
@@ -1249,8 +1205,7 @@ test('v0.2.1: restore blocks duplicate/ambiguous bots, missing agents/models, an
   const fernDir = join(b.botsRoot, 'local-fern-1')
   const beforeFiles = fingerprint(fernDir)
   b.state.failSet = true
-  const { digest } = await b.preview(RESTORE)
-  const failedJob = await b.finish(value(await b.start(digest)))
+  const failedJob = await b.finish(value(await b.runJob(RESTORE)))
   assert.equal(failedJob.status, 'failed')
   assert.equal(failedJob.error?.code, 'orca_cli_failed')
   assert.match(failedJob.error!.message, /agent "claude".*model "example-model-1"/)
@@ -1365,13 +1320,10 @@ test('v0.2.1 review E2E: cross-project workspace slug switch (Otto -> Sage) is b
   world.git(teapotC, 'commit', '--quiet', '-m', 'Add otto-alt on other')
   world.git(teapotC, 'checkout', 'main')
 
-  // Also prove file-only import succeeds cleanly when availableAgents changes [] -> null between preview and start.
+  // Also prove file-only import succeeds cleanly when availableAgents is empty.
   c.state.availableAgents = []
   const ottoImport: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'otto' }
-  const ottoPreview = await c.preview(ottoImport)
-  assert.deepEqual(ottoPreview.plan.conflicts, [])
-  c.state.availableAgents = null
-  const ottoJob = await c.finish(value(await c.start(ottoPreview.digest)))
+  const ottoJob = await c.apply(ottoImport)
   assert.equal(ottoJob.status, 'succeeded', JSON.stringify(ottoJob))
   assert.equal(readFileSync(join(ottoFolder, 'SOUL.md'), 'utf8'), 'Otto on main.\n')
 
@@ -1484,16 +1436,12 @@ test('v0.3.0: a single-bot save safely recreates a missing menagerie.json on a r
 
   const status = value(await a.worker.request('status.get'))
   assert.deepEqual(status.configIssues, [])
-
-  const { plan, digest } = await a.preview(saveBot())
-  assert.deepEqual(plan.conflicts, [])
-  assert.ok(plan.actions.find(action => action.kind === 'write-config')?.paths.includes('menagerie.json'))
   assert.equal(world.git(world.bare(PRIVATE), 'rev-parse', 'main'), deletedRef)
 
-  const job = await a.finish(value(await a.start(digest)))
+  const job = await a.apply(saveBot())
   assert.equal(job.status, 'succeeded', JSON.stringify(job))
   assert.deepEqual(JSON.parse(world.show(PRIVATE, 'menagerie.json')), { schemaVersion: 1, kind: 'menagerie' })
   assert.equal(world.show(PRIVATE, 'bots/fern/blueprint/SOUL.md'), SOUL)
   assert.equal(world.show(PRIVATE, 'bots/fern/MEMORY.md'), MEMORY)
-  assert.deepEqual((await a.preview(saveBot(null))).plan.actions, [])
+  assert.equal((await a.apply(saveBot(null))).progress?.message, 'Everything is already up to date.')
 })

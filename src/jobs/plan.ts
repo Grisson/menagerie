@@ -12,8 +12,7 @@ import { remotesEqual } from '../core/remotes.ts'
 import type { LocalBotFiles, OrcaBot } from '../core/ports.ts'
 import type { AllowlistTarget } from '../security/allowlist.ts'
 import type { SecretFinding } from '../security/scanner.ts'
-import type { BackupFolderStatus } from '../protocol.ts'
-import { backupFolder, unsafe } from './backup.ts'
+import { backupFolder } from './backup.ts'
 import { valid, type Runtime } from './runtime.ts'
 
 const platform = process.platform as Platform
@@ -38,10 +37,7 @@ export function bareBranch(ref: string) {
   return ref.replace(/^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)/, '')
 }
 
-export type FolderApproval = { snapshot: BackupFolderStatus; update: boolean }
-
-export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
-  approvedFolder: FolderApproval | null = null) {
+export async function prepare(r: Runtime, request: PlanRequest, shortId: string) {
   const { settings, url, cli, store, options, host } = r
   const standalone = request.kind === 'import-blueprint' || request.kind === 'publish-blueprint'
   if (standalone) {
@@ -183,7 +179,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   }
   for (const [slug, id] of botIds) {
     localBotFiles[id] = await r.files.read(id)
-    // Never persist adopted bases during prepare/preview before collision and availability checks pass.
+    // Never persist adopted bases during prepare before collision and availability checks pass.
     await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint, false)
   }
   const availableAgents =
@@ -191,14 +187,10 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
       ? await (cli.listAvailableAgents?.() ?? Promise.resolve(null))
       : null
   const folder = standalone ? null : await backupFolder(r, repoStatus, orcaRepos, [...targets.values()])
-  // A folder outside the approved actions cannot invalidate private sync or gain a write.
-  // Keep the current inspection for the job note, but compare the rest of the plan as approved.
-  const skip = approvedFolder && folder?.path === approvedFolder.snapshot.path &&
-    (!approvedFolder.update || unsafe(folder))
   const importBaseProvenance = r.importSource && r.baseBotFiles[r.importSource.botSlug] ? r.importSource : null
   const input = { projectBlueprint, importBaseProvenance, availableAgents,
     ...(knownBotOwners !== null ? { knownBotOwners } : {}),
-    backupFolder: skip ? approvedFolder.snapshot : folder,
+    backupFolder: folder,
     request, settings, platform, homeDir, repoStatus, remoteConfig, privateManifestMissing, orcaRepos, orcaBots,
     missingSupport: current?.missingSupport ?? [],
     localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,
@@ -215,8 +207,6 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
       plan.conflicts.push({ path: targetPath, message: 'Choose a clone folder outside other projects, backups and Menagerie data.' })
     }
   }
-  if (skip) effects.backupFolderUpdate = null
-  if (confirm) plan.warnings.unshift(`By applying this plan you confirm that ${url} is private. Verify its access settings first.`)
 
   function scan(files: RepoFile[], target: AllowlistTarget, extra: SecretFinding[]) {
     const entries = files.map(({ path }) => ({ path, type: 'file' as const }))

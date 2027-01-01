@@ -109,7 +109,8 @@ test('lists committed bots in order and reads the requested branch without touch
   ])
   assert.deepEqual(list.at(-1), {
     projectName: 'Tea', projectPath: project.path, repoUrl, baseRef: 'main',
-    botSlug: 'otto', botName: 'Reviewer', botAgent: 'codex', installedLocally: true
+    botSlug: 'otto', botName: 'Reviewer', botAgent: 'codex', installedLocally: true,
+    tools: ['review: review']
   })
   const bot = await readProjectBlueprint({ ...input, repoUrl: 'git@git.example.com:team/test' })
   assert.equal(bot.manifest.slug, 'otto')

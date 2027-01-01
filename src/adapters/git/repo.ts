@@ -309,7 +309,7 @@ export class ManagedRepo {
     )
     if (exitCode === 0) return
     if (/^!.*\[rejected\]/m.test(stdout.toString('utf8'))) {
-      throw new MenagerieError('conflict', 'The repository changed while saving, so nothing was pushed. Review a new plan.')
+      throw new MenagerieError('conflict', 'The repository changed while saving, so nothing was pushed. Try again.')
     }
     throw gitFailure('push to the repository', stderr)
   }

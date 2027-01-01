@@ -5,7 +5,6 @@ import type {
   ErrorInfo,
   JobRecord,
   MenagerieSettings,
-  Plan,
   PlanRequest,
   RepoVisibilityResult,
   ValidationIssue
@@ -49,6 +48,8 @@ export type ProjectBlueprintSummary = {
   botName: string
   botAgent: string
   installedLocally: boolean
+  /** Sanitized tool summaries declared in the blueprint's bot.json. */
+  tools?: readonly string[]
 }
 
 export type LocalBotSummary = {
@@ -70,8 +71,6 @@ export type CurrentBotResult =
       workspaceId: string | null
       reason: 'host_unavailable' | 'ambiguous' | 'truncated' | 'remote_host' | 'mismatch'
     }
-
-export type PlanPreview = { plan: Plan; digest: string }
 
 export type LocalProjectSummary = {
   orcaRepoId: string
@@ -127,24 +126,19 @@ declare module 'orca' {
     /** Quick: reads no Git repository. `workspaceId` is the one the panel saw; a different one is a `mismatch`. */
     'bot.current': { input: { workspaceId?: string | null }; output: Reply<CurrentBotResult> }
     /**
-     * Changes nothing. The panel shows the plan, including the repository, base revision and branch
-     * of each `workspacePublications` entry, and approves it all by its digest.
+     * Plans, validates, and runs a job directly. Answers once the job has started. Published
+     * branches and pull requests are in the job's `publications`; conflicts, warnings, manual
+     * steps, and applied changes are in `outcome`.
      */
-    'plan.create': { input: PlanRequest; output: Reply<PlanPreview> }
+    'job.run': { input: PlanRequest; output: Reply<JobRecord> }
     /**
-     * Like `plan.create`, for a save, restore or publish of only the focused bot. `job.start` checks
-     * the focused bot again and answers `plan_stale` if it changed.
+     * Like `job.run`, for a save, restore or publish of only the focused bot. Re-verifies the
+     * focused bot before starting the job and answers `conflict` if it changed.
      */
-    'plan.createForBot': {
+    'job.runForBot': {
       input: { workspaceId: string; orcaBotId: string; request: PlanRequest }
-      output: Reply<PlanPreview>
+      output: Reply<JobRecord>
     }
-    /**
-     * Answers once the job has started. `plan_stale` when the digest is not the latest plan's. If a
-     * workspace base revision moves later, the job itself fails with `plan_stale`. Published
-     * branches and pull requests are in the job's `publications`.
-     */
-    'job.start': { input: { planDigest: string }; output: Reply<JobRecord> }
     'job.get': { input: { jobId: string }; output: Reply<JobRecord> }
     'job.cancel': { input: { jobId: string }; output: Reply<JobRecord> }
   }

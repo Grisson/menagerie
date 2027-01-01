@@ -1772,7 +1772,7 @@ async function buildImportBlueprintPlan(
     ...blueprint.skills.map((file) => file.path)
   ])
   warnings.push(
-    `This bot blueprint imports files from ${request.repoUrl} (${request.baseRef}): ${blueprintFilePaths.join(', ')}. Review them before approving.`
+    `This bot blueprint imports files from ${request.repoUrl} (${request.baseRef}): ${blueprintFilePaths.join(', ')}.`
   )
   if (manifest.tools.length > 0) {
     const toolDescriptions = manifest.tools.map((tool) =>
@@ -1781,7 +1781,7 @@ async function buildImportBlueprintPlan(
         : `${tool.name} (url: ${tool.url})`
     )
     warnings.push(
-      `This bot blueprint configures MCP tool(s) from the project repository: ${toolDescriptions.join('; ')}. Only approve tools you trust.`
+      `This bot blueprint configures MCP tool(s) from the project repository: ${toolDescriptions.join('; ')}.`
     )
   }
   warnings.push(

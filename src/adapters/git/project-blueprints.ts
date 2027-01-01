@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { isAbsolute, relative } from 'node:path'
-import { MenagerieError, parsePlanRequest, parseSlug, repoPaths } from '../../core/model.ts'
+import { hasCredential, MenagerieError, parsePlanRequest, parseSlug, repoPaths } from '../../core/model.ts'
 import type { BotBlueprint, BotTool } from '../../core/model.ts'
 import type { GitRunner, OrcaRepo } from '../../core/ports.ts'
 import { remotesEqual } from '../../core/remotes.ts'
@@ -109,6 +109,13 @@ export async function readProjectBlueprint(input: Source & { botSlug: string }):
   return load(input, input.botSlug, entries)
 }
 
+function summarizeTool(tool: BotTool): string {
+  if (tool.kind === 'command') {
+    return hasCredential(tool.command) ? `${tool.name} (command hidden)` : `${tool.name}: ${tool.command}`
+  }
+  return hasCredential(tool.url) ? `${tool.name} (URL hidden)` : `${tool.name}: ${tool.url}`
+}
+
 /** Only registered local checkouts are scanned. No network fallback or reads of uncommitted files. */
 export async function listProjectBlueprints({
   projects, runner, readLocalWorktree = true, installedBotSlugs = []
@@ -133,7 +140,8 @@ export async function listProjectBlueprints({
           summaries.push({
             projectName: name, projectPath: path, repoUrl: remoteUrl, baseRef: ref,
             botSlug, botName: manifest.name, botAgent: manifest.agent,
-            installedLocally: installedBotSlugs.includes(botSlug)
+            installedLocally: installedBotSlugs.includes(botSlug),
+            tools: manifest.tools.map(summarizeTool)
           })
         } catch {
           // An invalid bot does not hide its neighbors.

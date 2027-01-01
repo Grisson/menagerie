@@ -1000,3 +1000,68 @@ test('job.outcome truncates surrogate pairs at the 500-char boundary cleanly for
   assert.ok(toolWarning.endsWith('…'))
   assert.equal(/\p{Surrogate}/u.test(toolWarning), false)
 })
+
+test('private overwrite still checks the destination, visibility and secrets before publishing', async t => {
+  const { apply, worker, state, soul, git, bare } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  const before = git(bare, 'rev-parse', 'main')
+  assert.ok(save.kind === 'save')
+  const bot = { ...save.bots[0], overwrite: true, manifest: null }
+  const overwrite = { ...save, bots: [bot] }
+  const invalid = await worker.request('job.run', { ...save, bots: [{ ...bot,
+    source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' } }] })
+  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+  writeFileSync(soul, 'New local instructions.\n')
+  for (state.visibility of ['public', 'unknown']) {
+    const failed = await apply(overwrite, 'failed')
+    assert.equal(failed.error?.code, state.visibility === 'public' ? 'repo_public' : 'repo_visibility_unknown')
+  }
+  state.visibility = 'auth_required'
+  writeFileSync(soul, ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_'))
+  const blocked = await apply(overwrite, 'failed')
+  assert.ok(blocked.outcome?.problems.some(issue => issue.message.includes('secret_detected')))
+  assert.equal(git(bare, 'rev-parse', 'main'), before)
+})
+
+test('an identical overwrite adopts the current merge base without pushing a commit', async t => {
+  const { apply, root, git, soul, bare, base } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  git(root, 'clone', repoUrl, 'other')
+  const other = join(root, 'other')
+  const same = 'Independently updated.\n'
+  writeFileSync(join(other, 'bots/fern/blueprint/SOUL.md'), same)
+  git(other, 'commit', '-am', 'Edit elsewhere')
+  git(other, 'push')
+  const before = git(bare, 'rev-parse', 'main')
+  writeFileSync(soul, same)
+  assert.ok(save.kind === 'save')
+  const overwrite = { ...save, bots: [{ ...save.bots[0], overwrite: true, manifest: null }] }
+  await apply(overwrite)
+  assert.equal(git(bare, 'rev-parse', 'main'), before)
+  assert.equal(JSON.parse(base('fern')).soul, same)
+  writeFileSync(soul, 'Next edit.\n')
+  await apply(save)
+  assert.equal(git(bare, 'show', 'main:bots/fern/blueprint/SOUL.md'), 'Next edit.')
+})
+
+test('overwrite refuses to publish incidental formatting changes to another project', async t => {
+  const { apply, root, git, soul, bare } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  git(root, 'clone', repoUrl, 'other')
+  const other = join(root, 'other')
+  mkdirSync(join(other, 'projects'))
+  writeFileSync(join(other, 'projects/project.json'), JSON.stringify({ schemaVersion: 1, slug: 'project',
+    name: 'Project', directory: 'project', repoUrl: workspace, baseRef: null }, null, 4))
+  git(other, 'add', 'projects')
+  git(other, 'commit', '-m', 'Add hand-formatted project')
+  git(other, 'push')
+  const before = git(bare, 'rev-parse', 'main')
+  writeFileSync(soul, 'New instructions.\n')
+  assert.ok(save.kind === 'save')
+  const failed = await apply({ ...save, bots: [{ ...save.bots[0], overwrite: true }] }, 'failed')
+  assert.match(failed.error!.message, /another bot or project/)
+  assert.equal(git(bare, 'rev-parse', 'main'), before)
+})

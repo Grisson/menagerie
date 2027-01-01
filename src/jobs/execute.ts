@@ -55,7 +55,13 @@ export async function execute(r: Runtime, prepared: Prepared,
     }
     if (effects.nextPrivateConfig) {
       checkCancelled(options)
-      await store.write(effects.nextPrivateConfig)
+      const { changedPaths } = await store.write(effects.nextPrivateConfig)
+      // The Git writer serializes the whole configuration, including hand-formatted JSON.
+      if (request.bots.some(bot => bot.overwrite) && changedPaths.some(path =>
+        (path.startsWith('bots/') && !request.bots.some(bot => path.startsWith(`bots/${bot.slug}/`))) ||
+        (path.startsWith('projects/') && !effects.privateConfigChangedPaths.includes(path)))) {
+        throw new MenagerieError('conflict', 'Overwriting this backup would change another bot or project.')
+      }
       checkCancelled(options)
       commit = (await store.publish('Save Menagerie configuration', options)).commit
     }

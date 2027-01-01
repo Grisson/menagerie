@@ -6,7 +6,7 @@ import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings,
   type RepoVisibilityResult } from './core/model.ts'
 import type { CurrentBotResult, DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
-import { cloneRoot, needsDestination, resetShare, selection, Selection, SyncBot } from './ui/selection.tsx'
+import { clearOverwrite, cloneRoot, needsDestination, resetShare, selection, Selection, SyncBot } from './ui/selection.tsx'
 import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, PrivateBackupNotice, SettingsForm, SetupReport } from './ui/status.tsx'
 
 const tabs = [
@@ -35,6 +35,7 @@ async function checkBot() {
   if (workspaceId === undefined && next?.kind === 'bot') workspaceId = next.workspaceId
   if (next?.kind !== 'bot' || (previous?.kind === 'bot' && previous.bot.orcaBotId !== next.bot.orcaBotId)) {
     resetShare()
+    clearOverwrite()
   }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
 }
@@ -114,17 +115,18 @@ function receive(next: StatusSnapshot) {
   if (next.repo && next.repo.url !== read(target)) return verify(next.repo.url)
 }
 
-async function refresh() {
+async function refresh(): Promise<StatusSnapshot | null> {
   set(visibility, null)
   set(target, null)
   const next = result(await plugin.request('status.get'))
-  if (!next) return
+  if (!next) return null
   set(notice, false)
   await receive(next)
   if (!next.repo) {
     const url = parseRepoUrl(next.settings.privateRepoUrl)
     if (url.ok && !read(status)?.repo) await verify(url.value)
   }
+  return next
 }
 
 async function saveSettings(fields: MenagerieSettings) {
@@ -135,11 +137,40 @@ async function saveSettings(fields: MenagerieSettings) {
     orcaCliPath: fields.orcaCliPath?.trim() || null
   }))
   if (!value) return
+  resetShare()
+  clearOverwrite()
   set(edits, {})
   set(saved, true)
   set(report, null)
   set(status, { ...read(status)!, settings: value })
-  await refresh()
+  const fresh = await refresh()
+  const live = read(status)
+  const freshFolder = fresh?.backupFolder?.state
+  const liveFolder = live?.backupFolder?.state
+  const unsafeFolder =
+    freshFolder === 'dirty' || freshFolder === 'diverged' || freshFolder === 'conflict' ||
+    liveFolder === 'dirty' || liveFolder === 'diverged' || liveFolder === 'conflict'
+  const needsConnect = !unsafeFolder &&
+    (!fresh?.repo || freshFolder === 'not_created' || freshFolder === 'behind') &&
+    (!live?.repo || liveFolder === 'not_created' || liveFolder === 'behind')
+  if (
+    fresh &&
+    live &&
+    value.privateRepoUrl &&
+    fresh.settings.privateRepoUrl === value.privateRepoUrl &&
+    fresh.settings.backupParentDir === value.backupParentDir &&
+    live.settings.privateRepoUrl === value.privateRepoUrl &&
+    live.settings.backupParentDir === value.backupParentDir &&
+    fresh.settingsIssues.length === 0 &&
+    live.settingsIssues.length === 0 &&
+    read(visibility)?.visibility === 'auth_required' &&
+    fresh.job?.status !== 'running' &&
+    live.job?.status !== 'running' &&
+    read(job)?.status !== 'running' &&
+    needsConnect
+  ) {
+    await start({ kind: 'connect' }, undefined, true)
+  }
 }
 
 async function diagnose() {
@@ -156,10 +187,10 @@ function allowed(kind: PlanRequest['kind']) {
       (kind === 'connect' || !read(status)?.configIssues.length))
 }
 
-async function start(request: PlanRequest, focus?: Focus) {
+async function start(request: PlanRequest, focus?: Focus, keepSaved = false) {
   if (!allowed(request.kind) || (focus && read(currentBot) !== focus) ||
       (!focus && request.kind === 'save' && needsDestination(read(status)!))) return
-  set(saved, false)
+  if (!keepSaved) set(saved, false)
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
@@ -208,6 +239,7 @@ export function setup(ctx: PanelContext) {
       if (id === workspaceId) return
       workspaceId = id
       resetShare()
+      clearOverwrite()
       if (read(view) === 'sync') {
         // job.runForBot can report the focus change before Orca delivers this event.
         const problem = read(error)
@@ -224,7 +256,7 @@ export function setup(ctx: PanelContext) {
     plugin.on('job.changed', next => set(job, next))
   )
   void checkBot()
-  void run(legacy === 'doctor' ? diagnose : refresh)
+  void run(legacy === 'doctor' ? diagnose : async () => { await refresh() })
 }
 
 function importBlueprint({ repoUrl, baseRef, botSlug }: ProjectBlueprintSummary) {
@@ -265,7 +297,10 @@ export default function Panel() {
     <Button disabled={disabled || !hasItems(choice) ||
       (choice.kind === 'restore' && form.cloning && !choice.cloneRoot) ||
       (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
-      onPress={() => run(() => start(choice))}>
+      onPress={() => run(async () => {
+        if (choice.kind === 'save') clearOverwrite()
+        await start(choice)
+      })}>
       {choice.kind === 'save' ? 'Save selected' : 'Restore selected'}
     </Button>
   </Stack>

@@ -3550,3 +3550,50 @@ test('Save previews and approves a missing private index even without data chang
   assert.deepEqual(existing.plan.actions, [])
   assert.notEqual(repair.digest, existing.digest)
 })
+
+test('Connect can set up a visible folder after connecting an unborn private repo', async () => {
+  const input = baseInput()
+  input.repoStatus!.headCommit = null
+  input.settings.backupParentDir = '/home/alice/Backups'
+  const path = '/home/alice/Backups/private'
+  for (const state of ['not_created', 'behind'] as const) {
+    const { plan, effects } = await createPlan({ ...input, backupFolder: { path, state, detail: '' } })
+    assert.deepEqual(plan.actions.map(action => action.kind), ['update-backup-folder'])
+    assert.deepEqual(effects.backupFolderUpdate, { path, mode: state === 'behind' ? 'fast-forward' : 'clone' })
+    assert.equal(effects.connectRepoUrl, null)
+  }
+})
+
+test('private overwrite requires fresh settings for a different owner and retains local collision checks', async () => {
+  const remoteConfig = samplePrivateConfig()
+  remoteConfig.bots[1].memory.index = 'Keep these line endings.\r\n'
+  const files: LocalBotFiles = { soul: 'Study herbs.\r\n', memory: { index: null, files: [] }, skills: [] }
+  const draft = { ...fernManifest({ name: 'Sage', tools: [] }), purpose: null }
+  const planSave = (manifest: BotManifestDraft | null, overwrite = true) => createPlan(baseInput({
+    request: { kind: 'save', projects: [], bots: [
+      { slug: 'fern', orcaBotId: 'sage', source: { kind: 'private' }, manifest, overwrite }
+    ] },
+    remoteConfig, localBotFiles: { sage: files },
+    orcaBots: [{ id: 'sage', name: 'Sage', agent: 'claude', paused: false, choices: null }]
+  }))
+  assert.match((await planSave(draft, false)).plan.conflicts[0].message, /already used/)
+  assert.match((await planSave(null)).plan.conflicts[0].message, /fresh settings/)
+  const { plan, effects } = await planSave(draft)
+  assert.deepEqual(plan.conflicts, [])
+  assert.match(plan.warnings.join(' '), /"fern".*"Sage"/)
+  const next = effects.nextPrivateConfig!
+  assert.deepEqual(next.projects, remoteConfig.projects)
+  assert.deepEqual(next.bots[1], remoteConfig.bots[1])
+  assert.deepEqual(next.bots[0].memory, files.memory)
+  assert.deepEqual(next.bots[0].blueprint, { manifest: { ...draft, purpose: 'Study herbs.' },
+    soul: 'Study herbs.\n', skills: [] })
+  for (const folder of ['skills', 'memory']) {
+    const collision = ['One', 'one'].map(name => ({ path: folder + '/' + name + '.md',
+      executable: false, encoding: 'utf8' as const, content: name }))
+    files.skills = folder === 'skills' ? collision : []
+    files.memory.files = folder === 'memory' ? collision : []
+    const blocked = await planSave(draft)
+    assert.match(blocked.plan.conflicts[0].message, /case_collision/)
+    assert.equal(blocked.effects.nextPrivateConfig, null)
+  }
+})

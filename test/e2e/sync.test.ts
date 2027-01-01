@@ -1473,3 +1473,48 @@ test('v0.3.0: a single-bot save safely recreates a missing menagerie.json on a r
   assert.equal(world.show(PRIVATE, 'bots/fern/MEMORY.md'), MEMORY)
   assert.equal((await a.apply(saveBot(null))).progress?.message, 'Everything is already up to date.')
 })
+
+test('Connect adds a visible clone to a previously connected empty backup', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  await a.apply(CONNECT)
+  a.overrides.backupParentDir = join(a.home, 'visible')
+  await a.apply(CONNECT)
+  assert.equal(world.git(join(a.home, 'visible', 'private'), 'config', '--get', 'remote.origin.url'), PRIVATE)
+  assert.equal(value(await a.worker.request('status.get')).backupFolder?.state, 'up_to_date')
+  assert.equal(world.refs(PRIVATE), '')
+})
+
+test('private overwrite replaces only the selected bot and establishes a new merge base', async t => {
+  const { world, a, b } = await createPair(t)
+  const bare = world.bare(PRIVATE)
+  const bot = { slug: 'fern', orcaBotId: 'fern-id', manifest: null, source: { kind: 'private' as const } }
+  a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
+  a.addBot({ 'SOUL.md': 'Leave me alone.\n' }, { id: 'otto-id', name: 'Otto' })
+  a.write({ 'SOUL.md': 'Remote instructions.\n', 'MEMORY.md': '- Remote only\n',
+    'memory/shared.md': 'Remote note.\n', 'skills/shared/SKILL.md': 'Remote skill.\n',
+    'memory/extra.md': 'Extra note.\n', 'skills/extra/SKILL.md': 'Extra skill.\n' })
+  await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }],
+    bots: [bot, { ...bot, slug: 'otto', orcaBotId: 'otto-id', manifest: { ...manifest, slug: 'otto', name: 'Otto' } }] })
+  const before = world.git(bare, 'rev-parse', 'main')
+  b.write({ 'SOUL.md': 'My instructions.\n', 'MEMORY.md': '- Local only\n',
+    'memory/shared.md': 'My note.\n', 'skills/shared/SKILL.md': 'My skill.\n' })
+  const { conflicts } = await b.refused(saveBot(null))
+  for (const file of ['SOUL.md', 'memory/shared.md', 'skills/shared/SKILL.md']) {
+    assert.ok(conflicts.some(issue => issue.path.endsWith(file)), JSON.stringify(conflicts))
+  }
+  assert.equal(world.git(bare, 'rev-parse', 'main'), before)
+  const job = await b.apply({ kind: 'save', projects: [], bots: [{ ...bot, overwrite: true }] })
+  assert.match(job.outcome!.warnings.join(' '), /Overwriting.*fern/)
+  assert.equal(world.git(bare, 'diff', '--name-only', before, 'main', '--', ':(exclude)bots/fern/**'), '')
+  const show = (path: string) => world.show(PRIVATE, 'bots/fern/' + path)
+  assert.deepEqual(JSON.parse(show('blueprint/bot.json')), manifest)
+  assert.equal(show('blueprint/SOUL.md'), 'My instructions.\n')
+  assert.equal(show('blueprint/skills/shared/SKILL.md'), 'My skill.\n')
+  assert.equal(show('MEMORY.md'), '- Local only\n')
+  assert.equal(show('memory/shared.md'), 'My note.\n')
+  assert.ok(!world.files(PRIVATE).some(path => path.includes('/extra')))
+  b.write({ 'SOUL.md': 'Next edit.\n' })
+  await b.apply(saveBot(null))
+  assert.equal(show('blueprint/SOUL.md'), 'Next edit.\n')
+})

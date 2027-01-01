@@ -195,6 +195,8 @@ export type SaveBotSelection = {
   source: BotSource
   /** New portable settings, or null to keep those already saved. */
   manifest: BotManifestDraft | null
+  /** Replace this private backup's files and memory with the local copy instead of merging. */
+  overwrite?: boolean
 }
 export type PublishBlueprintBot = {
   orcaBotId: string
@@ -414,7 +416,8 @@ function fail(issues: ValidationIssue[], path: string, message: string): never {
 
 function object<T extends object>(
   shape: { [K in keyof T]-?: Check<T[K]> },
-  rule?: (value: T) => { key: string; message: string } | null
+  rule?: (value: T) => { key: string; message: string } | null,
+  optional?: keyof T
 ): Check<T> {
   const entries = Object.entries(shape) as [string, Check<unknown>][]
   return (value, path, issues) => {
@@ -426,6 +429,7 @@ function object<T extends object>(
     const result: Record<string, unknown> = {}
     for (const [key, check] of entries) {
       const present = Object.hasOwn(value, key) && value[key] !== undefined
+      if (key === optional && !Object.hasOwn(value, key)) continue
       result[key] = present
         ? check(value[key], `${path}.${key}`, issues)
         : fail(issues, `${path}.${key}`, 'is required (use null for no value, where allowed)')
@@ -818,11 +822,16 @@ const planRequestCheck = byKind<PlanRequest>({
     projects: array(object<SaveProjectSelection>({ orcaRepoId: token, slug }), bySlug),
     bots: array(
       object<SaveBotSelection>(
-        { orcaBotId: token, slug, source: botSource, manifest: nullable(botManifestDraftCheck) },
-        (value) =>
-          value.manifest && value.manifest.slug !== value.slug
+        { orcaBotId: token, slug, source: botSource, manifest: nullable(botManifestDraftCheck), overwrite: bool },
+        (value) => {
+          if (value.overwrite && value.source.kind !== 'private') {
+            return { key: 'overwrite', message: 'only private backups can be overwritten' }
+          }
+          return value.manifest && value.manifest.slug !== value.slug
             ? { key: 'manifest.slug', message: 'must match the selected slug' }
             : sourcePathProblem(value)
+        },
+        'overwrite'
       ),
       bySlug
     )

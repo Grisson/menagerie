@@ -1,3 +1,4 @@
+import { backupFolder, unsafe } from './backup.ts'
 import { cloneProject } from '../adapters/git/projects.ts'
 import { digestOf, MenagerieError, type JobRecord } from '../core/model.ts'
 import { botFilesDigest } from '../core/plan.ts'
@@ -9,13 +10,26 @@ export async function execute(r: Runtime, prepared: Prepared,
   published: (result: JobRecord['publications'][number]) => Promise<void>) {
   const { input, effects, url, confirm, botIds, targets } = prepared
   const { request, remoteConfig, workspaceSources } = input
+  const retry = request.kind === 'import-blueprint' ? 'import again' : 'restore again'
   const { options, store, cli, host, baseBotFiles } = r
   const { localState, baseBotManifests, pendingBlueprints } = host
   checkCancelled(options)
-  if (confirm) await r.confirm(url)
+  async function finishBackup() {
+    let folder = prepared.folder
+    if (effects.backupFolderUpdate) {
+      try {
+        folder = await backupFolder(r, await store.status(), await cli.listRepos(), [], true)
+      } catch {
+        return 'Backup folder update skipped. Check the private repository and Orca connection.'
+      }
+    }
+    return folder && (unsafe(folder) || (effects.backupFolderUpdate && folder.state !== 'up_to_date'))
+      ? 'Backup folder left alone. ' + folder.detail : null
+  }
+  if (confirm && url) await r.confirm(url)
   if (request.kind === 'connect') {
-    if (effects.connectRepoUrl) await store.connect(url, options)
-    return
+    if (effects.connectRepoUrl) await store.connect(effects.connectRepoUrl, options)
+    return finishBackup()
   }
 
   let commit = prepared.plan.baseCommit
@@ -56,7 +70,7 @@ export async function execute(r: Runtime, prepared: Prepared,
       checkCancelled(options)
       try { await cli.offerBot(offer) } catch (error) {
         if (!(error instanceof MenagerieError && error.code === 'orca_cli_failed')) throw error
-        throw new MenagerieError('orca_cli_failed', 'Create the bot in Orca using the checklist, then restore again.')
+        throw new MenagerieError('orca_cli_failed', 'Create the bot in Orca using the checklist, then ' + retry + '.')
       }
     }
   }
@@ -68,7 +82,7 @@ export async function execute(r: Runtime, prepared: Prepared,
       const { botName, orcaBotId, launch, filesToWrite, forgetFacts } = update
       if (filesToWrite || forgetFacts.length) {
         if (await cli.isBotBusy(botName)) {
-          throw new MenagerieError('conflict', 'Wait until the bot is idle, then restore again.', true)
+          throw new MenagerieError('conflict', 'Wait until the bot is idle, then ' + retry + '.', true)
         }
         checkCancelled(options)
         if (filesToWrite) await r.files.write(orcaBotId, filesToWrite, update.expectedLocalDigest)
@@ -84,7 +98,11 @@ export async function execute(r: Runtime, prepared: Prepared,
     }
     const remote = remoteConfig?.bots.find(item => item.binding.slug === slug)
     const local = input.localBotFiles[orcaBotId]!
-    if (request.kind === 'restore') {
+    if (request.kind === 'import-blueprint') {
+      const { manifest, soul, skills } = input.projectBlueprint!.blueprint
+      baseBotFiles[slug] = { soul, skills, memory: { index: null, files: [] } }
+      baseBotManifests[slug] = manifest
+    } else if (request.kind === 'restore') {
       const blueprint = remote!.blueprint ?? workspaceSources[slug].blueprint!
       baseBotFiles[slug] = { soul: blueprint.soul, skills: blueprint.skills, memory: remote!.memory }
       // Remember the checklist even when no launch settings needed changing.
@@ -108,7 +126,12 @@ export async function execute(r: Runtime, prepared: Prepared,
     if (request.kind === 'restore') await r.save()
   }
   checkCancelled(options)
+  if (request.kind === 'import-blueprint') {
+    if (botIds.size) await r.save()
+    return null
+  }
   localState.lastSyncedCommit = commit
   localState.lastSyncedAt = Date.now()
   await r.save()
+  return finishBackup()
 }

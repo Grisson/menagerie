@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "menagerie",
   "name": "Menagerie",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sync and restore your Orca bots and projects across Linux, macOS and Windows.",
   "license": "MIT",
   "repository": "https://github.com/Grisson/menagerie",
@@ -24,7 +24,7 @@
     ],
     "commands": [
       { "id": "status", "title": "Menagerie: Show Status" },
-      { "id": "doctor", "title": "Menagerie: Run Doctor" }
+      { "id": "doctor", "title": "Menagerie: Check Setup" }
     ],
     "settings": [
       {
@@ -38,7 +38,14 @@
         "key": "projectsRoot",
         "type": "string",
         "title": "Projects folder",
-        "description": "Folder on this computer where restored projects are cloned.",
+        "description": "Folder where Menagerie clones and restores your code repositories.",
+        "default": ""
+      },
+      {
+        "key": "backupParentDir",
+        "type": "string",
+        "title": "Backup folder location",
+        "description": "Optional parent folder where Menagerie keeps a visible copy of your private backup repository. Leave empty for no visible copy.",
         "default": ""
       },
       {

@@ -1,6 +1,8 @@
 // Pure cross-OS path resolution and containment enforcement for Linux, macOS, and Windows.
 // Runs on both Node and Bun: no `orca` or `node:*` imports here.
+import { MenagerieError } from './model.ts'
 import type { LocalState, ProjectSpec, ValidationIssue, ValidationResult } from './model.ts'
+import { parseRemote } from './remotes.ts'
 
 export type Platform = 'linux' | 'darwin' | 'win32'
 
@@ -526,4 +528,173 @@ export function resolveProjectPaths(input: {
   }
 
   return issues.length === 0 ? { ok: true, value: resolved } : { ok: false, issues }
+}
+
+function inferPlatformFromPaths(paths: readonly (string | null | undefined)[]): Platform {
+  for (const raw of paths) {
+    if (typeof raw === 'string' && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(raw)) {
+      return 'win32'
+    }
+  }
+  return 'linux'
+}
+
+/**
+ * Resolves the visible backup folder path (`<backupParentDir>/<repoName>`) from the configured
+ * parent folder and private repository URL, rejecting unsafe repository folder names, traversal,
+ * and reserved Windows names.
+ */
+export function resolvePrivateRepoPath(
+  backupParentDir: string,
+  privateRepoUrl: string,
+  platform?: Platform,
+  homeDir: string | null = null
+): string {
+  const effectivePlatform = platform ?? inferPlatformFromPaths([backupParentDir, homeDir])
+  const parsedRemote = parseRemote(privateRepoUrl)
+  if (!parsedRemote.ok) {
+    throw new MenagerieError(
+      'invalid_input',
+      parsedRemote.issues[0]?.message ?? 'Private repository URL is invalid.'
+    )
+  }
+
+  const repoName = parsedRemote.value.segments[parsedRemote.value.segments.length - 1] ?? ''
+  const validatedName = validateRelativeDir(repoName)
+  if (!validatedName.ok || validatedName.value.length !== 1) {
+    throw new MenagerieError(
+      'invalid_input',
+      `Repository folder name derived from the private repository URL is not safe: ${validatedName.ok ? 'must be a single folder name' : validatedName.issues[0]?.message ?? 'invalid name'}.`
+    )
+  }
+
+  const resolved = resolveWithinRoot(backupParentDir, repoName, effectivePlatform, homeDir)
+  if (!resolved.ok) {
+    throw new MenagerieError(
+      'invalid_input',
+      resolved.issues[0]?.message ?? 'Backup folder location is not a valid folder path.'
+    )
+  }
+  return resolved.value
+}
+
+export type BackupFolderCollisionInput = {
+  targetPath: string
+  projectsRoot?: string | null
+  projectPaths?: readonly string[]
+  appDataDir?: string | null
+  platform?: Platform
+  homeDir?: string | null
+}
+
+export type BackupFolderCollisionResult = { ok: true } | { ok: false; reason: string }
+
+/**
+ * Checks whether the visible backup folder target collides with `projectsRoot` itself,
+ * any known project checkout path, or Menagerie's own hidden data folder (`appDataDir`).
+ * Sharing `projectsRoot` as the parent folder for a sibling backup repo is allowed unless it
+ * equals or overlaps a known project checkout, `projectsRoot` itself, or `appDataDir`.
+ */
+export function checkBackupFolderCollision(
+  input: BackupFolderCollisionInput
+): BackupFolderCollisionResult {
+  const homeDir = input.homeDir ?? null
+  const effectivePlatform =
+    input.platform ??
+    inferPlatformFromPaths([
+      input.targetPath,
+      input.projectsRoot,
+      input.appDataDir,
+      homeDir,
+      ...(input.projectPaths ?? [])
+    ])
+
+  const normalizedTarget = normalizeAbsolutePath(input.targetPath, effectivePlatform, homeDir)
+  if (!normalizedTarget.ok) {
+    return {
+      ok: false,
+      reason: `Backup folder path is invalid: ${normalizedTarget.issues[0]?.message ?? 'must be a valid absolute path'}.`
+    }
+  }
+  const target = normalizedTarget.value
+
+  if (input.projectsRoot !== undefined && input.projectsRoot !== null && input.projectsRoot !== '') {
+    const normalizedProjectsRoot = normalizeAbsolutePath(
+      input.projectsRoot,
+      effectivePlatform,
+      homeDir
+    )
+    if (!normalizedProjectsRoot.ok) {
+      return {
+        ok: false,
+        reason: `Projects folder path is invalid: ${normalizedProjectsRoot.issues[0]?.message ?? 'must be a valid absolute path'}.`
+      }
+    }
+    if (pathsEqual(target, normalizedProjectsRoot.value, effectivePlatform, homeDir)) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) cannot be the same folder as your Projects folder.`
+      }
+    }
+    if (
+      isContainedWithin(normalizedProjectsRoot.value, target, effectivePlatform, { homeDir })
+    ) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) cannot contain your Projects folder (${normalizedProjectsRoot.value}).`
+      }
+    }
+  }
+
+  if (input.appDataDir !== undefined && input.appDataDir !== null && input.appDataDir !== '') {
+    const normalizedAppData = normalizeAbsolutePath(input.appDataDir, effectivePlatform, homeDir)
+    if (!normalizedAppData.ok) {
+      return {
+        ok: false,
+        reason: `Menagerie's data folder path is invalid: ${normalizedAppData.issues[0]?.message ?? 'must be a valid absolute path'}.`
+      }
+    }
+    if (
+      pathsEqual(target, normalizedAppData.value, effectivePlatform, homeDir) ||
+      isContainedWithin(target, normalizedAppData.value, effectivePlatform, { homeDir }) ||
+      isContainedWithin(normalizedAppData.value, target, effectivePlatform, { homeDir })
+    ) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) cannot be inside or overlap Menagerie's own data folder.`
+      }
+    }
+  }
+
+  for (const rawProjectPath of input.projectPaths ?? []) {
+    if (!rawProjectPath) continue
+    const normalizedProject = normalizeAbsolutePath(rawProjectPath, effectivePlatform, homeDir)
+    if (!normalizedProject.ok) {
+      return {
+        ok: false,
+        reason: `A project folder path is invalid: ${normalizedProject.issues[0]?.message ?? 'must be a valid absolute path'}.`
+      }
+    }
+    const projectPath = normalizedProject.value
+    if (pathsEqual(target, projectPath, effectivePlatform, homeDir)) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) is already used by a project checkout.`
+      }
+    }
+    if (isContainedWithin(target, projectPath, effectivePlatform, { homeDir })) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) cannot be inside an existing project folder (${projectPath}).`
+      }
+    }
+    if (isContainedWithin(projectPath, target, effectivePlatform, { homeDir })) {
+      return {
+        ok: false,
+        reason: `The backup folder (${target}) cannot contain an existing project folder (${projectPath}).`
+      }
+    }
+  }
+
+  return { ok: true }
 }

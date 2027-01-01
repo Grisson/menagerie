@@ -1,11 +1,16 @@
 import { atom, Button, Callout, read, Row, set, Stack, Text, update, type OrcaNode } from 'orca'
-import type { SyncState } from '../protocol.ts'
+import type { BackupFolderState, SyncState } from '../protocol.ts'
 import { hasCredential } from '../core/model.ts'
 
 export const stateLabel: Record<SyncState, string> = {
   in_sync: 'Up to date', local_changes: 'Changed here', remote_changes: 'Changed online',
   conflict: 'Changes disagree', not_installed: 'Missing here', not_saved: 'Never saved',
   unknown: 'Not checked'
+}
+
+export const folderLabel: Record<BackupFolderState, string> = {
+  not_created: 'Not cloned yet', up_to_date: 'Synced', behind: 'Update available',
+  dirty: 'Has local edits', diverged: 'Differs from online copy', conflict: 'Folder conflict'
 }
 
 export function short(value: string, max = 1000) {
@@ -19,8 +24,8 @@ export function resetPages() {
 
 export function Paged<T>({ id, items, render, size = 6 }: {
   id: string
-  items: T[]
-  render: (slice: T[], offset: number) => OrcaNode
+  items: readonly T[]
+  render: (slice: readonly T[], offset: number) => OrcaNode
   size?: number
 }) {
   const last = Math.max(0, Math.ceil(items.length / size) - 1)
@@ -39,6 +44,7 @@ export function Paged<T>({ id, items, render, size = 6 }: {
 
 const labels: Record<string, string> = {
   privateRepoUrl: 'Private repository URL', projectsRoot: 'Projects folder',
+  backupParentDir: 'Backup folder location',
   orcaCliPath: 'Orca command-line tool path', repoUrl: 'Repository URL',
   projects: 'Projects', bots: 'Bots', slug: 'Short name', tools: 'Tools',
   directory: 'Project folder', baseRef: 'Starting branch'

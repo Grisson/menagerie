@@ -2,18 +2,21 @@ import type { DoctorCheck, DoctorReport, ItemStatus, StatusSnapshot } from '../p
 import type { JobRecord, PrivateConfig } from '../core/model.ts'
 import { botFilesDigest } from '../core/plan.ts'
 import { remotesEqual } from '../core/remotes.ts'
-import { configuration, matchBot } from './plan.ts'
+import { listProjectBlueprints } from '../adapters/git/project-blueprints.ts'
+import { backupFolder } from './backup.ts'
+import { bareBranch, configuration, matchBot } from './plan.ts'
 import { failure, type Runtime } from './runtime.ts'
 
 export async function status(r: Runtime, job: JobRecord | null, refresh: boolean): Promise<StatusSnapshot> {
   const { url, store, settingsIssues, cli, host } = r
   const { localState } = host
   const snapshot: StatusSnapshot = {
+    backupFolder: null, projectBlueprints: [],
     repo: null, settingsIssues, job, configIssues: [], projects: [], bots: [],
     lastSyncedAt: localState.lastSyncedAt
   }
   let config: PrivateConfig | null = null
-  let info = url && await store.status()
+  let info = url ? await store.status() : null
   if (url && info) {
     if (refresh) {
       try {
@@ -32,11 +35,21 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
   let repos, bots
   try {
     repos = await cli.listRepos()
+    snapshot.backupFolder = await backupFolder(r, info, repos)
     bots = await cli.listBots()
   } catch (error) {
     snapshot.configIssues.push({ path: 'Orca CLI', message: failure(error).message })
     return snapshot
   }
+  const installedBotSlugs = localState.bots.filter(row => bots.some(bot => bot.id === row.orcaBotId))
+    .map(row => row.slug)
+  const projects = repos.map(repo => {
+    const ref = repo.baseRef ?? config?.projects.find(p => repo.remoteUrl && remotesEqual(repo.remoteUrl, p.repoUrl))?.baseRef
+    return { ...repo, baseRef: ref ? bareBranch(ref) : null }
+  })
+  const shared = await listProjectBlueprints({ projects, installedBotSlugs, runner: r.git })
+  snapshot.projectBlueprints = shared.map(item => ({ ...item,
+    installedLocally: item.installedLocally || bots.some(bot => bot.name.toLowerCase() === item.botName.toLowerCase()) }))
   for (const project of config?.projects ?? []) {
     const id = localState.projects.find(item => item.slug === project.slug)?.orcaRepoId
     const matches = repos.filter(repo => repo.remoteUrl && remotesEqual(repo.remoteUrl, project.repoUrl))
@@ -114,6 +127,16 @@ export async function doctor(r: Runtime): Promise<DoctorReport> {
       if (!config.ok) throw new Error()
       return `${config.value.projects.length} projects and ${config.value.bots.length} bots.`
     })
+  }
+  try {
+    const folder = r.url && r.settings.backupParentDir
+      ? await backupFolder(r, await r.store.status(), await r.cli.listRepos()) : null
+    checks.push({ id: 'backup-folder', label: 'Backup folder',
+      result: !folder || folder.state === 'up_to_date' || folder.state === 'not_created' ? 'ok' : 'warning',
+      detail: folder?.detail ?? 'Optional backup folder not configured.', fix: null })
+  } catch (error) {
+    checks.push({ id: 'backup-folder', label: 'Backup folder', result: 'warning',
+      detail: failure(error).message, fix: 'Check the Orca connection and backup folder settings.' })
   }
   return { checks, checkedAt: Date.now() }
 }

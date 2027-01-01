@@ -1,15 +1,19 @@
 import { join } from 'node:path'
 import { ManagedRepo } from '../adapters/git/repo.ts'
 import { homedir } from 'node:os'
+import { readProjectBlueprint } from '../adapters/git/project-blueprints.ts'
 import { inspectCheckout } from '../adapters/git/projects.ts'
 import { allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
   scanRepoFiles, type RepoFile } from '../adapters/git/files.ts'
 import { MenagerieError, planDigest, type BotSource, type PlanRequest, type PrivateBot } from '../core/model.ts'
 import { resolveProjectPath, type Platform } from '../core/paths.ts'
-import { createPlan, type ExistingFolderInfo, type WorkspaceSourceSnapshot } from '../core/plan.ts'
+import { createPlan, type ProjectBlueprintInput, type ExistingFolderInfo, type WorkspaceSourceSnapshot } from '../core/plan.ts'
+import { remotesEqual } from '../core/remotes.ts'
 import type { LocalBotFiles, OrcaBot } from '../core/ports.ts'
 import type { AllowlistTarget } from '../security/allowlist.ts'
 import type { SecretFinding } from '../security/scanner.ts'
+import type { BackupFolderStatus } from '../protocol.ts'
+import { backupFolder, unsafe } from './backup.ts'
 import { valid, type Runtime } from './runtime.ts'
 
 const platform = process.platform as Platform
@@ -30,12 +34,23 @@ export async function configuration(r: Runtime, head: string | null) {
   } }
 }
 
-export async function prepare(r: Runtime, request: PlanRequest, shortId: string) {
+export function bareBranch(ref: string) {
+  return ref.replace(/^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)/, '')
+}
+
+export type FolderApproval = { snapshot: BackupFolderStatus; update: boolean }
+
+export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
+  approvedFolder: FolderApproval | null = null) {
   const { settings, url, cli, store, options, host } = r
-  if (!url) throw new MenagerieError('not_configured', 'Check the private repository URL and settings.')
-  const confirm = await r.privacy(url)
-  let repoStatus = await store.status()
-  if (!repoStatus && request.kind !== 'connect') throw new MenagerieError('not_configured', 'Connect first.')
+  const importing = request.kind === 'import-blueprint'
+  if (importing) {
+    const issue = r.settingsIssues.find(item => item.path === '$.orcaCliPath')
+    if (issue) throw new MenagerieError('invalid_input', issue.message)
+  } else if (!url) throw new MenagerieError('not_configured', 'Check the private repository URL and settings.')
+  const confirm = !importing && !!url && await r.privacy(url)
+  let repoStatus = importing ? null : await store.status()
+  if (!importing && !repoStatus && request.kind !== 'connect') throw new MenagerieError('not_configured', 'Connect first.')
   if (repoStatus && request.kind !== 'connect') {
     repoStatus = await store.pull(options)
     // Ignore only Menagerie's staged changes. Refuse edits outside the index.
@@ -48,7 +63,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string)
     }
   }
   const remoteConfig = repoStatus ? valid(await configuration(r, repoStatus.headCommit)) : null
-  const orcaRepos = request.kind === 'connect' ? [] : await cli.listRepos()
+  const orcaRepos = request.kind === 'connect' && !settings.backupParentDir ? [] : await cli.listRepos()
   const orcaBots = request.kind === 'connect' ? [] : await cli.listBots()
   const localBotFiles: Record<string, LocalBotFiles | null> = Object.create(null)
   const localBotTools: Record<string, string[]> = Object.create(null)
@@ -68,7 +83,27 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string)
     workspaceSources[slug] = { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
   }
 
-  if (request.kind === 'save') {
+  let projectBlueprint: ProjectBlueprintInput | null = null
+  if (request.kind === 'import-blueprint') {
+    const { repoUrl, botSlug } = request
+    const baseRef = request.baseRef
+    const matches = orcaRepos.filter(repo => repo.kind === 'git' && repo.remoteUrl && remotesEqual(repo.remoteUrl, repoUrl))
+    if (matches.length !== 1) throw new MenagerieError('conflict', 'Choose a project registered exactly once in Orca.')
+    const { manifest, soul, skills } = await readProjectBlueprint({
+      projectPath: matches[0].path, repoUrl, baseRef, botSlug, runner: r.git
+    }).catch(error => {
+      if (error instanceof MenagerieError && error.code === 'invalid_config') {
+        throw new MenagerieError('conflict', 'The bot blueprint is missing or invalid. Check the project branch.')
+      }
+      throw error
+    })
+    projectBlueprint = { repoUrl, baseRef, botSlug, blueprint: { manifest, soul, skills } }
+    const bots = orcaBots.filter(bot => bot.name.toLowerCase() === manifest.name.toLowerCase())
+    if (bots.length === 1) {
+      botIds.set(botSlug, bots[0].id)
+      localBotTools[bots[0].id] = await cli.listBotToolNames(bots[0].name)
+    }
+  } else if (request.kind === 'save') {
     for (const bot of request.bots) {
       await workspace(bot.slug, bot.source)
       botIds.set(bot.slug, bot.orcaBotId)
@@ -101,9 +136,17 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string)
     localBotFiles[id] = await r.files.read(id)
     await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint)
   }
-  const input = { request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
+  const folder = importing ? null : await backupFolder(r, repoStatus, orcaRepos, [...targets.values()])
+  // A folder outside the approved actions cannot invalidate private sync or gain a write.
+  // Keep the current inspection for the job note, but compare the rest of the plan as approved.
+  const skip = approvedFolder && folder?.path === approvedFolder.snapshot.path &&
+    (!approvedFolder.update || unsafe(folder))
+  const importBaseProvenance = r.importSource && r.baseBotFiles[r.importSource.botSlug] ? r.importSource : null
+  const input = { projectBlueprint, importBaseProvenance, backupFolder: skip ? approvedFolder.snapshot : folder,
+    request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
     localBotFiles, localBotTools, workspaceSources, existingFolders, ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)
+  if (skip) effects.backupFolderUpdate = null
   if (confirm) plan.warnings.unshift(`By applying this plan you confirm that ${url} is private. Verify its access settings first.`)
 
   function scan(files: RepoFile[], target: AllowlistTarget, extra: SecretFinding[]) {
@@ -120,7 +163,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string)
     scan(blueprintFiles(pub.path, blueprint), { kind: 'workspace-blueprint', botSlug: pub.botSlug },
       scanBlueprintTools(pub.path, blueprint))
   }
-  return { plan, effects, digest: await planDigest(plan), input, targets, botIds, confirm, url }
+  return { plan, effects, folder, digest: await planDigest(plan), input, targets, botIds, confirm, url }
 }
 
 export type Prepared = Awaited<ReturnType<typeof prepare>>

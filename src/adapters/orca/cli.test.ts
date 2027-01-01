@@ -77,10 +77,10 @@ test('only known finished chat and agent states are idle', async () => {
 
 test('maps repository fields, excludes inherited tools and passes explicit repo selectors', async () => {
   const repo = { id: 'r', displayName: 'One', path: '/src', kind: 'git' }
-  const { calls, cli } = fake({ repos: [{ ...repo, gitRemoteIdentity: { remoteUrl: 'url' } }] },
+  const { calls, cli } = fake({ repos: [{ ...repo, worktreeBaseRef: 'origin/main', baseRef: 'old', gitRemoteIdentity: { remoteUrl: 'url' } }] },
     { repo }, { own: [{ name: 'mine' }], inherited: [{ name: 'other' }] })
   const mapped = { id: 'r', name: 'One', path: '/src', kind: 'git', remoteUrl: 'url' }
-  assert.deepEqual(await cli.listRepos(), [mapped])
+  assert.deepEqual(await cli.listRepos(), [{ ...mapped, baseRef: 'origin/main' }])
   assert.deepEqual(await cli.addRepo('/src'), { ...mapped, remoteUrl: null })
   assert.deepEqual(await cli.listBotToolNames('B'), ['mine'])
   await cli.setBaseRef('r', 'main')

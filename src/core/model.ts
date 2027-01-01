@@ -110,6 +110,8 @@ export type BotManifest = {
   tools: BotTool[]
 }
 
+export type BotManifestDraft = Omit<BotManifest, 'purpose'> & { purpose: string | null }
+
 export type PortableFile = {
   /** Relative to the owning folder, always with `/`. */
   path: string
@@ -167,6 +169,7 @@ export type MenagerieSettings = {
   privateRepoUrl: string | null
   /** Absolute, or starting with `~/`; the worker expands it. */
   projectsRoot: string | null
+  backupParentDir: string | null
   /** Absolute, or starting with `~/`; null means find it automatically. */
   orcaCliPath: string | null
 }
@@ -183,7 +186,7 @@ export type RepoVisibilityResult = {
   checkedAt: number
 }
 
-export type OperationKind = 'connect' | 'save' | 'restore'
+export type OperationKind = PlanRequest['kind']
 
 export type SaveProjectSelection = { orcaRepoId: string; slug: string }
 export type SaveBotSelection = {
@@ -191,15 +194,17 @@ export type SaveBotSelection = {
   slug: string
   source: BotSource
   /** New portable settings, or null to keep those already saved. */
-  manifest: BotManifest | null
+  manifest: BotManifestDraft | null
 }
 export type PlanRequest =
   | { kind: 'connect' }
   | { kind: 'save'; projects: SaveProjectSelection[]; bots: SaveBotSelection[] }
   | { kind: 'restore'; projectSlugs: string[]; botSlugs: string[] }
+  | { kind: 'import-blueprint'; repoUrl: string; baseRef: string; botSlug: string }
 
 export type PlanActionKind =
   | 'connect-repo'
+  | 'update-backup-folder'
   | 'write-config'
   | 'publish-workspace-blueprint'
   | 'commit-and-push'
@@ -673,17 +678,33 @@ const botTool = byKind<BotTool>({
   })
 })
 
-const botManifestCheck = object<BotManifest>({
+const botManifestFields = {
   schemaVersion: version,
   slug,
   name: label,
-  purpose: text(singleLine, maxLength(2000)),
   agent: token,
   model: nullable(token),
   effort: nullable(token),
   codeWork: nullable(oneOf('self', 'workers')),
   questions: nullable(oneOf('chat', 'needs-you')),
   tools: array(botTool, (tool) => tool.name.toLowerCase())
+}
+
+const botManifestCheck = object<BotManifest>({
+  ...botManifestFields,
+  purpose: text(singleLine, maxLength(2000))
+})
+
+const draftPurpose = text(
+  singleLine,
+  maxLength(2000),
+  matches(/^(?!\s*-)/, 'must not start with a hyphen')
+)
+const botManifestDraftCheck = object<BotManifestDraft>({
+  ...botManifestFields,
+  purpose: nullable((value, path, issues) =>
+    typeof value === 'string' && !value.trim() ? null : draftPurpose(value, path, issues)
+  )
 })
 
 function filesIn(folder: string, ...rules: TextRule[]): Check<PortableFile[]> {
@@ -770,7 +791,7 @@ const planRequestCheck = byKind<PlanRequest>({
     projects: array(object<SaveProjectSelection>({ orcaRepoId: token, slug }), bySlug),
     bots: array(
       object<SaveBotSelection>(
-        { orcaBotId: token, slug, source: botSource, manifest: nullable(botManifestCheck) },
+        { orcaBotId: token, slug, source: botSource, manifest: nullable(botManifestDraftCheck) },
         (value) =>
           value.manifest && value.manifest.slug !== value.slug
             ? { key: 'manifest.slug', message: 'must match the selected slug' }
@@ -783,6 +804,12 @@ const planRequestCheck = byKind<PlanRequest>({
     kind: oneOf('restore'),
     projectSlugs: array(slug, (value) => value),
     botSlugs: array(slug, (value) => value)
+  }),
+  'import-blueprint': object<Extract<PlanRequest, { kind: 'import-blueprint' }>>({
+    kind: oneOf('import-blueprint'),
+    repoUrl: text(repoUrlRule),
+    baseRef: gitRef,
+    botSlug: slug
   })
 })
 
@@ -816,7 +843,7 @@ const jobCheck = object<JobRecord>(
   {
     schemaVersion: version,
     id: token,
-    kind: oneOf('connect', 'save', 'restore'),
+    kind: oneOf('connect', 'save', 'restore', 'import-blueprint'),
     status: oneOf('running', 'succeeded', 'failed', 'cancelled', 'interrupted'),
     workerInstanceId: token,
     startedAt: count,
@@ -870,6 +897,7 @@ const localStateCheck = object<LocalState>({
 const settingsCheck = object<MenagerieSettings>({
   privateRepoUrl: nullable(text(repoUrlRule)),
   projectsRoot: nullable(text(localPath)),
+  backupParentDir: nullable(text(localPath)),
   orcaCliPath: nullable(text(localPath))
 })
 
@@ -886,6 +914,7 @@ export const parseManifest = parser(manifestCheck)
 export const parseProject = parser(projectCheck)
 export const parseBinding = parser(bindingCheck)
 export const parseBotManifest = parser(botManifestCheck)
+export const parseBotManifestDraft = parser(botManifestDraftCheck)
 export const parseBlueprint = parser(blueprintCheck)
 export const parseBotMemory = parser(memoryCheck)
 export const parsePrivateConfig = parser(privateConfigCheck)
@@ -903,6 +932,7 @@ export function parseSettings(raw: Readonly<Record<string, unknown>>): Validatio
   return parser(settingsCheck)({
     privateRepoUrl: clean(raw.privateRepoUrl),
     projectsRoot: clean(raw.projectsRoot),
+    backupParentDir: clean(raw.backupParentDir),
     orcaCliPath: clean(raw.orcaCliPath)
   })
 }

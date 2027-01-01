@@ -6,11 +6,12 @@ import { atomic, bytes, directory, inspect, io } from '../adapters/files/io.ts'
 import { botFilesDigest } from '../core/plan.ts'
 import { createBotFileStore } from '../adapters/files/bots.ts'
 import { createConfigStore } from '../adapters/git/store.ts'
-import { createProcessRunner, type ProcessRunner } from '../adapters/git/runner.ts'
+import { createGitRunner, createProcessRunner, type ProcessRunner } from '../adapters/git/runner.ts'
 import { createOrcaCli } from '../adapters/orca/cli.ts'
 import type { Runner } from '../adapters/orca/discovery.ts'
-import { canonicalJson, digestOf, MenagerieError, parseLocalState, parseSettings, type BotBlueprint, type BotManifest, type LocalState,
-  type ValidationResult } from '../core/model.ts'
+import { canonicalJson, digestOf, MenagerieError, parseLocalState, parseSettings,
+  type PlanRequest, type BotBlueprint, type BotManifest, type LocalState, type ValidationResult } from '../core/model.ts'
+import { canonicalRemoteKey } from '../core/remotes.ts'
 import type { LocalBotFiles, RunOptions } from '../core/ports.ts'
 import { evaluatePrivatePushPolicy, inspectRepoVisibility } from '../security/visibility.ts'
 
@@ -52,12 +53,17 @@ type LocalHostState = {
 export const idle = { signal: null, onSpawn: null }
 const clock = { now: Date.now }
 
-export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: RunOptions = idle) {
+export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: RunOptions = idle, request?: PlanRequest) {
   const parsed = parseSettings(await orca.settings.get())
   const settings = parsed.ok ? parsed.value : valid(parseSettings({}))
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.
-  const key = createHash('sha256').update(url ?? '').digest('hex')
+  // A contributor import never owns a private bot's merge base, even for identical slugs.
+  const importSource = request?.kind === 'import-blueprint'
+    ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug } : null
+  const scope = importSource
+    ? canonicalJson(['import', canonicalRemoteKey(importSource.repoUrl), importSource.baseRef]) : url ?? ''
+  const key = createHash('sha256').update(scope).digest('hex')
   const stateKey = 'host-' + key
   const stored = await orca.storage.get(stateKey) as (LocalHostState & { baseBotFiles?: Record<string, LocalBotFiles> }) | null
   const host: LocalHostState = {
@@ -128,8 +134,8 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     isConfirmedPrivate: async address => address === url && (await confirmed()).includes(address)
   })
   return {
-    url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
-    host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
+    git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
+    importSource, host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
     cli: createOrcaCli({ ...options, orcaCliPath: settings.orcaCliPath, runner: deps.cliRunner }),
     files: createBotFileStore(deps.userData, deps.botsRoot)
   }

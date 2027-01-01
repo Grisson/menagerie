@@ -1,8 +1,9 @@
 import { set } from 'orca'
 import { preview } from './ui/review.tsx'
+import { choices } from './ui/selection.tsx'
 import { defineCheck } from 'orca/testing'
 import type { JobRecord, Plan } from './core/model.ts'
-import type { DoctorReport, Reply, StatusSnapshot } from './protocol.ts'
+import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 
 export function ok<T>(value: T): Reply<T> {
   return { ok: true, value }
@@ -10,6 +11,7 @@ export function ok<T>(value: T): Reply<T> {
 
 const now = Date.now()
 export const ready: StatusSnapshot = {
+  backupFolder: null, projectBlueprints: [],
   settingsIssues: [], configIssues: [], job: null, lastSyncedAt: now - 600000,
   repo: { url: 'https://git.example.com/me/private.git', headCommit: 'a'.repeat(40),
     ahead: 0, behind: 0, dirty: false },
@@ -42,6 +44,37 @@ export const running: JobRecord = {
   error: null, planDigest: digest, publications: []
 }
 
+export const blueprint: ProjectBlueprintSummary = {
+  projectName: 'Moon Garden', projectPath: '/home/me/Projects/moon-garden',
+  repoUrl: 'https://git.example.com/team/moon-garden.git', baseRef: 'main',
+  botSlug: 'otto', botName: 'Otto', botAgent: 'codex', installedLocally: false
+}
+/** Someone who has the project in Orca but never set up a private backup repository. */
+export const contributor: StatusSnapshot = {
+  ...ready, repo: null, projects: [], bots: [], lastSyncedAt: null, projectBlueprints: [blueprint]
+}
+export const importPlan: Plan = {
+  ...plan, baseCommit: null,
+  request: { kind: 'import-blueprint', repoUrl: blueprint.repoUrl, baseRef: 'main', botSlug: 'otto' },
+  actions: [
+    { id: 'files', kind: 'write-bot-files', projectSlug: null, botSlug: 'otto',
+      summary: 'Update 2 files for Otto', paths: ['SOUL.md', 'skills/review/SKILL.md'], needsUser: false },
+    { id: 'tool', kind: 'add-bot-tool', projectSlug: null, botSlug: 'otto',
+      summary: 'Add tool calendar, which runs: calendar serve', paths: [], needsUser: false }
+  ]
+}
+export const dirtyFolder: StatusSnapshot = {
+  ...ready, backupFolder: { path: '/home/me/Backups/private', state: 'dirty',
+    detail: 'MEMORY.md for Fern was edited by hand.' }
+}
+export const folderPlan: Plan = {
+  ...plan, request: { kind: 'connect' }, actions: [{
+    id: 'folder', kind: 'update-backup-folder', projectSlug: null, botSlug: null,
+    summary: 'Clone your backups into the backup folder', paths: ['/home/me/Backups/private'], needsUser: false
+  }]
+}
+const unsaved: StatusSnapshot = { ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] }
+
 const doctor: DoctorReport = {
   checkedAt: now,
   checks: [
@@ -69,6 +102,24 @@ function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan = plan)
   }
 }
 
+// Seeds the preview as if Preview had been pressed. For screens that never check repository privacy.
+function reviewing(snapshot: StatusSnapshot, changes: Plan) {
+  const base = scenario(snapshot, 'sync', changes)
+  return { ...base, requests: { ...base.requests, 'status.get': () => {
+    set(preview, { plan: changes, digest })
+    return ok(snapshot)
+  } } }
+}
+
+/** Opens the settings of a bot that was never saved, as if the user had ticked it. */
+function editing(snapshot: StatusSnapshot) {
+  const base = scenario(snapshot, 'save')
+  return { ...base, requests: { ...base.requests, 'status.get': () => {
+    choices(snapshot, 'save').find(row => row.bot)?.change({ selected: true })
+    return ok(snapshot)
+  } } }
+}
+
 export default defineCheck({
   fresh: scenario({ ...ready, repo: null, projects: [], bots: [], lastSyncedAt: null }),
   ready: scenario(ready),
@@ -85,5 +136,14 @@ export default defineCheck({
   'running-job': scenario({ ...ready, job: running }),
   error: scenario(ready, 'doctor'),
   checklist: scenario(restore, 'checklist'),
-  save: scenario(ready, 'save')
+  save: scenario(ready, 'save'),
+  'save-optional-purpose': editing(unsaved),
+  'contributor-blueprints': scenario(contributor),
+  'import-review': reviewing(contributor, importPlan),
+  'import-running': scenario({ ...contributor, job: { ...running, kind: 'import-blueprint',
+    progress: { completed: 1, total: 2, message: 'Adding Otto’s instructions…' } } }),
+  'backup-folder-edited': scenario(dirtyFolder),
+  'backup-folder-missing': scenario({ ...ready, backupFolder: { path: '/home/me/Backups/private',
+    state: 'not_created', detail: 'The folder will be made the next time you update it.' } }),
+  'backup-folder-review': scenario(ready, 'restore', folderPlan)
 })

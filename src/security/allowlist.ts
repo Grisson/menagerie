@@ -88,7 +88,7 @@ function forbiddenReason(path: string): string | null {
   return isPortablePath(path) ? null : 'This path is unsafe or does not work on every computer.'
 }
 
-const MEMORY_REASON = "A bot's memory is private and never goes into a blueprint."
+const MEMORY_REASON = "A bot's memory is private and never goes into a bot blueprint."
 const ORCA_BOT_REASON = "This is Orca's internal bot file, not a Menagerie one."
 const NOT_LISTED = 'Menagerie does not manage this file.'
 
@@ -145,7 +145,7 @@ export function checkPath(path: string, target: AllowlistTarget): PathVerdict {
       if (!parseSlug(target.botSlug).ok) return rejected('The bot has no valid short name.')
       const inside = within(path, repoPaths.workspaceBlueprint(target.botSlug))
       return inside === null
-        ? ignored("This file is outside the bot's blueprint folder.")
+        ? ignored("This file is outside the bot blueprint folder.")
         : checkBlueprintPath(inside)
     }
     default:

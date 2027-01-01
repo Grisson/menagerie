@@ -1,8 +1,10 @@
 import { settings } from 'orca'
 import { mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panel from './panel.tsx'
-import scenarios, { digest, ok, plan, ready, restore, running } from './panel.check.ts'
+import scenarios, { blueprint, contributor, digest, dirtyFolder, folderPlan, importPlan, ok, plan, ready,
+  restore, running } from './panel.check.ts'
 import type { PlanRequest } from './core/model.ts'
+import type { BackupFolderState } from './protocol.ts'
 
 function expect(condition: unknown, detail: string) {
   if (!condition) throw new Error(detail)
@@ -117,9 +119,9 @@ test('a conflict explains both problems and prevents approval', async () => {
   clean(p)
 })
 
-test('doctor, checklist and status updates are reachable from sync', async () => {
+test('setup check, checklist and status updates are reachable from sync', async () => {
   const p = await open()
-  await p.press(button('Run Doctor'))
+  await p.press(button('Check setup'))
   expect(p.find({ text: /full Orca CLI path/ }) && p.find({ text: 'Git' }), 'missing diagnostics')
   await p.post('status.changed', restore)
   await p.select(tabs, 'checklist')
@@ -131,7 +133,7 @@ test('doctor, checklist and status updates are reachable from sync', async () =>
   clean(p)
 })
 
-test('saving a workspace blueprint previews files, branches and revision, then links to the result', async () => {
+test('saving a bot blueprint previews files, branches and revision, then links to the result', async () => {
   const requests: PlanRequest[] = []
   const publication = {
     projectSlug: 'teapot', botSlug: 'fern', repoUrl: 'https://git.example.com/me/teapot.git',
@@ -150,12 +152,12 @@ test('saving a workspace blueprint previews files, branches and revision, then l
   await p.toggle({ label: /Project · Teapot/ })
   await p.toggle({ label: /Bot · Fern/ })
   await p.toggle({ label: 'Replace saved settings' })
-  for (const [label, value] of [['Agent', 'claude'], ['Purpose', 'Water plants'], ['Model', 'test'], ['Effort', 'high']]) {
+  for (const [label, value] of [['Agent', 'claude'], ['Purpose (optional)', 'Water plants'], ['Model', 'test'], ['Effort', 'high']]) {
     await p.type({ label }, value)
   }
   await p.select({ label: /writes code/ }, 'workers')
   await p.select({ label: /questions go/ }, 'chat')
-  await p.toggle({ label: /Publish a workspace/ })
+  await p.toggle({ label: /Publish a bot blueprint/ })
   await p.type({ label: 'Project short name' }, 'teapot')
   await p.press(button('Preview Save'))
   const request = requests[0]
@@ -213,7 +215,7 @@ test('a stale plan reply asks for a new preview and clears approvals', async () 
   clean(p)
 })
 
-test('new bots require an agent and purpose before a private save', async () => {
+test('new bots require only an agent, and a blank purpose is sent as null', async () => {
   const requests: PlanRequest[] = []
   const p = await open('save', {
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] }),
@@ -224,13 +226,20 @@ test('new bots require an agent and purpose before a private save', async () => 
   })
   await p.toggle({ label: /Bot · Fern/ })
   await p.press(button('Preview Save'))
-  expect(!requests.length && p.find({ text: /agent and purpose/ }), 'invalid preview')
+  expect(!requests.length && p.find({ text: /Enter an agent for each bot/ }), 'invalid preview')
   await p.type({ label: 'Agent' }, 'claude')
-  await p.type({ label: 'Purpose' }, 'Tend plants')
+  await p.type({ label: 'Purpose (optional)' }, '-x')
   await p.press(button('Preview Save'))
-  const request = requests[0]
+  expect(!requests.length && p.find({ text: /do not start it with a hyphen/ }), 'unsafe purpose sent')
+  await p.type({ label: 'Purpose (optional)' }, '  ', { replace: true })
+  await p.press(button('Preview Save'))
+  await p.press(button('Back'))
+  await p.type({ label: 'Purpose (optional)' }, ' Tend plants ', { replace: true })
+  await p.press(button('Preview Save'))
+  const [request, typed] = requests
   expect(request.kind === 'save' && request.bots[0].source.kind === 'private' &&
-    request.bots[0].manifest?.agent === 'claude' && request.bots[0].slug === 'fern', 'wrong private save')
+    request.bots[0].manifest?.agent === 'claude' && request.bots[0].manifest.purpose === null && request.bots[0].slug === 'fern', 'wrong private save')
+  expect(typed.kind === 'save' && typed.bots[0].manifest?.purpose === 'Tend plants', 'purpose not trimmed')
   clean(p)
 })
 
@@ -322,7 +331,7 @@ test('invalid folder settings do not hide a valid private repository', async () 
   clean(p)
 })
 
-test('opening Doctor preserves refresh errors', async () => {
+test('opening Check setup preserves refresh errors', async () => {
   const message = 'Git could not sign in.'
   const p = await open('error', {
     'status.get': { ok: false, error: { code: 'git_failed', message, retryable: true } }
@@ -369,7 +378,7 @@ test('new bots can save URL and command tools without a replacement warning', as
   })
   await p.toggle({ label: /Bot · Fern/ })
   await p.type({ label: 'Agent' }, 'claude')
-  await p.type({ label: 'Purpose' }, 'Tend plants')
+  await p.type({ label: 'Purpose (optional)' }, 'Tend plants')
   await p.press(button('Add URL tool'))
   await p.type({ label: 'Tool name' }, 'notes')
   await p.type({ label: 'Tool URL' }, 'https://example.com/tools')
@@ -394,4 +403,105 @@ test('settings changes ask for a fresh check without a danger alert', async () =
   await p.press(button('Check Status'))
   expect(!p.find({ text: /Settings changed/ }), 'notice remained')
   clean(p)
+})
+
+test('a remembered doctor tab opens Check setup and runs the check', async () => {
+  let runs = 0
+  const p = await open('error', {
+    'doctor.run': () => {
+      runs++
+      return scenarios.error.requests['doctor.run']
+    }
+  })
+  expect(p.valueOf(tabs) === 'doctor' && p.find({ type: 'Tab', label: 'Check setup' }), 'tab lost')
+  expect(runs === 1 && p.find({ type: 'Heading', text: 'Check setup' }) && p.find({ text: 'Git' }), 'check did not run')
+  expect(!/Doctor|workspace blueprint/.test(JSON.stringify(p.tree())), 'old name visible')
+  clean(p)
+})
+
+test('a contributor without a private repository can preview and approve a bot blueprint import', async () => {
+  const requests: PlanRequest[] = []
+  const starts: string[] = []
+  const p = await open('contributor-blueprints', {
+    'repo.checkVisibility': () => { throw new Error('nothing to check') },
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan: importPlan, digest })
+    },
+    'job.start': input => {
+      starts.push(input.planDigest)
+      return ok({ ...running, kind: 'import-blueprint' as const })
+    }
+  }, { privateRepoUrl: '' })
+  expect(p.find({ text: /Private repository URL and Projects folder/ }), 'setup help hidden')
+  await p.press(button('Preview import'))
+  expect(JSON.stringify(requests) === JSON.stringify([{ kind: 'import-blueprint', repoUrl: blueprint.repoUrl,
+    baseRef: blueprint.baseRef, botSlug: blueprint.botSlug }]), 'wrong import request')
+  expect(p.find({ type: 'Heading', text: 'Review bot blueprint import' }) && !p.find({ text: 'Set up sync' }), 'wrong review')
+  const tree = JSON.stringify(p.tree())
+  for (const text of [blueprint.repoUrl, 'SOUL.md', 'calendar serve', 'memory stays on this computer']) {
+    expect(tree.includes(text), 'missing ' + text)
+  }
+  expect(!starts.length && p.find(apply)?.disabled, 'applied without approval')
+  await p.toggle(approve)
+  expect(p.find(apply)?.disabled, 'trust required')
+  await p.toggle(trust)
+  await p.press(apply)
+  expect(starts.length === 1 && starts[0] === digest, 'import not started')
+  expect(p.find({ label: 'Bot blueprint import in progress' }), 'missing progress')
+  expect(p.find(button('Preview import'))?.disabled, 'second import allowed while running')
+  clean(p)
+})
+
+test('importing a bot blueprint always needs trust, even when Orca must create the bot first', async () => {
+  const p = await open('contributor-blueprints', {
+    'plan.create': ok({ digest, plan: { ...importPlan, actions: [{ ...plan.actions[1], botSlug: 'otto' }] } })
+  })
+  await p.press(button('Preview import'))
+  await p.toggle(approve)
+  expect(p.find(trust) && p.find(apply)?.disabled, 'trust skipped')
+  await p.press(button('Back'))
+  await p.select(tabs, 'checklist')
+  expect(p.find({ label: /Create Fern in Orca/ }), 'missing manual step')
+  clean(p)
+})
+
+test('hand edits in the backup folder are explained and never block Save', async () => {
+  for (const state of ['dirty', 'diverged'] as const) {
+    const p = await open('backup-folder-edited', {
+      'status.get': ok({ ...dirtyFolder, backupFolder: { ...dirtyFolder.backupFolder!, state } })
+    })
+    expect(p.find({ text: dirtyFolder.backupFolder!.path }) && p.find({ text: dirtyFolder.backupFolder!.detail }) &&
+      p.find({ label: 'Your edits are left untouched' }) && p.find({ text: /git commit and then git push/ }), 'missing warning')
+    expect(p.find(button('Go to Save'))?.disabled === false && !p.find(button('Preview folder update')), 'wrong actions')
+    clean(p)
+  }
+})
+
+test('a missing or outdated backup folder can be previewed, other states cannot', async () => {
+  const expected: Record<BackupFolderState, [label: string, action: string | null]> = {
+    not_created: ['Not cloned yet', 'Preview folder setup'], behind: ['Update available', 'Preview folder update'],
+    up_to_date: ['Synced', null], dirty: ['Has local edits', null],
+    diverged: ['Differs from online copy', null], conflict: ['Folder conflict', null]
+  }
+  for (const state of Object.keys(expected) as BackupFolderState[]) {
+    const [label, action] = expected[state]
+    let kind = ''
+    const p = await open('ready', {
+      'status.get': ok({ ...ready, backupFolder: { ...dirtyFolder.backupFolder!, state } }),
+      'plan.create': request => {
+        kind = request.kind
+        return ok({ plan: folderPlan, digest })
+      }
+    })
+    expect(p.find({ type: 'Badge', text: label }), 'missing ' + label)
+    expect(!!p.find(button('Preview folder setup')) === (action === 'Preview folder setup') &&
+      !!p.find(button('Preview folder update')) === (action === 'Preview folder update'), 'wrong action for ' + state)
+    if (action) {
+      await p.press(button(action))
+      expect(kind === 'connect' && p.find({ text: /never overwrites your edits/ }) &&
+        p.find({ text: folderPlan.actions[0].paths[0] }) && p.find(apply)?.disabled, 'unclear folder review')
+    }
+    clean(p)
+  }
 })

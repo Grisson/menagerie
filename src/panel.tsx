@@ -4,12 +4,18 @@ import {
 } from 'orca'
 import { parsePlanRequest, parseRepoUrl, type JobRecord, type PlanAction, type PlanRequest,
   type RepoVisibilityResult } from './core/model.ts'
-import type { DoctorReport, Reply, StatusSnapshot } from './protocol.ts'
+import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
 import { confirmed, discard, preview, Review } from './ui/review.tsx'
 import { needsDestination, selection, Selection } from './ui/selection.tsx'
-import { Checklist, Connection, Doctor, Drift, Job } from './ui/status.tsx'
+import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, SetupReport } from './ui/status.tsx'
 
+// Orca remembers the open tab by its value, so values stay the same when labels change.
+const tabs = [
+  { value: 'sync', label: 'Sync' }, { value: 'save', label: 'Save' },
+  { value: 'restore', label: 'Restore' }, { value: 'checklist', label: 'Checklist' },
+  { value: 'doctor', label: 'Check setup' }
+]
 const view = atom('view', 'sync', { persist: 'plugin' })
 const status = atom<StatusSnapshot | null>(null)
 const visibility = atom<RepoVisibilityResult | null>(null)
@@ -111,37 +117,43 @@ async function diagnose() {
   set(report, result(await plugin.request('doctor.run')))
 }
 
-function allowed() {
-  return read(job)?.status !== 'running' && read(visibility)?.visibility === 'auth_required' &&
-    !read(status)?.settingsIssues.length
+/** Importing a bot blueprint reads only the project's repository, so it needs no private one. */
+function allowed(kind: PlanRequest['kind']) {
+  if (read(job)?.status === 'running') return false
+  return kind === 'import-blueprint' ||
+    (read(visibility)?.visibility === 'auth_required' && !read(status)?.settingsIssues.length)
 }
 
 async function prepare(request: PlanRequest) {
-  if (!allowed() || (request.kind === 'save' && needsDestination(read(status)!))) return
+  if (!allowed(request.kind) || (request.kind === 'save' && needsDestination(read(status)!))) return
   discard()
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
-    set(error, path.includes('.tools') ? 'Check tool names and addresses or commands. Leave out passwords and tokens.'
-      : path.endsWith('.agent') || path.endsWith('.purpose')
-      ? 'Enter an agent and purpose for each bot whose settings you changed.'
+    set(error, request.kind === 'import-blueprint'
+      ? 'Menagerie cannot use the address or branch of this project. Check the project in Orca.'
+      : path.includes('.tools') ? 'Check tool names and addresses or commands. Leave out passwords and tokens.'
+      : path.endsWith('.agent')
+      ? 'Enter an agent for each bot whose settings you changed.'
+      : path.endsWith('.purpose')
+      ? 'Keep the purpose on one line and do not start it with a hyphen, or leave it blank.'
       : path.endsWith('.model') || path.endsWith('.effort')
         ? 'Use a model name and effort level without spaces, or leave them blank.'
         : 'Check each short name and the project you chose for sharing. Use unique names with lowercase letters, numbers and single hyphens.')
     return
   }
   const value = result(await plugin.request('plan.create', parsed.value))
-  if (!value || !allowed()) return
+  if (!value || !allowed(request.kind)) return
   resetPages()
   set(preview, value)
-  if (request.kind === 'restore') {
+  if (request.kind === 'restore' || request.kind === 'import-blueprint') {
     set(steps, value.plan.actions.filter(action => action.needsUser))
   }
 }
 
 async function apply() {
   const value = read(preview)
-  if (!value || !confirmed(value) || !allowed()) return
+  if (!value || !confirmed(value) || !allowed(value.plan.request.kind)) return
   discard()
   const started = result(await plugin.request('job.start', { planDigest: value.digest }))
   if (started) {
@@ -170,8 +182,11 @@ export function setup(ctx: PanelContext) {
   })
 }
 
-function hasItems(request: PlanRequest) {
-  if (request.kind === 'connect') return true
+function importBlueprint({ repoUrl, baseRef, botSlug }: ProjectBlueprintSummary) {
+  return run(() => prepare({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }))
+}
+
+function hasItems(request: ReturnType<typeof selection>) {
   return request.kind === 'save' ? request.projects.length + request.bots.length > 0
     : request.projectSlugs.length + request.botSlugs.length > 0
 }
@@ -183,14 +198,14 @@ export default function Panel() {
   const value = read(preview)
   const diagnostics = read(report)
   const loading = read(busy)
-  const disabled = loading || !allowed()
+  const disabled = loading || !allowed('save')
+  const importing = value?.plan.request.kind === 'import-blueprint'
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
   const choice = snapshot && (current === 'save' || current === 'restore')
     ? selection(snapshot, current) : null
   return <Stack gap="md">
     <Tabs label="Menagerie" value={current} onChange={navigate}>
-      {['Sync', 'Save', 'Restore', 'Checklist', 'Doctor'].map(label =>
-        <Tab key={label} value={label.toLowerCase()} label={label} disabled={loading}/>)}
+      {tabs.map(tab => <Tab key={tab.value} {...tab} disabled={loading}/>)}
     </Tabs>
     {latest && <Job job={latest} cancel={() => cancel(latest.id)} cancelling={read(cancelling) === latest.id}/>}
     {read(notice) && <Text>Settings changed. Open Sync and check status again.</Text>}
@@ -198,19 +213,21 @@ export default function Panel() {
     {read(error) && <Problem message={read(error)!}/>}
     {!snapshot && !loading && current !== 'sync' && current !== 'doctor' &&
       <Text>Open Sync and check status to load your projects and bots.</Text>}
-    {snapshot && (current === 'sync' || value) && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
+    {snapshot && (value ? !importing : current === 'sync') && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
     <Paged id="issues" items={issues} render={page => page.map((issue, i) => <Problem key={i} {...issue}/>)}/>
     {value ? <Review value={value}
       savedBots={snapshot?.bots.flatMap(bot => bot.slug && bot.orcaId ? [bot.orcaId] : []) ?? []} apply={() => run(apply)}
-      busy={disabled}
+      busy={loading || !allowed(value.plan.request.kind)}
       back={() => navigate(current)}/> : <Stack>
       {current === 'sync' && <Stack>
         <Row wrap>
           <Button icon="refresh" disabled={loading} onPress={() => run(refresh)}>Check Status</Button>
-          <Button icon="wrench" disabled={loading} onPress={() => run(diagnose)}>Run Doctor</Button>
+          <Button icon="wrench" disabled={loading} onPress={() => run(diagnose)}>Check setup</Button>
         </Row>
         {snapshot && !snapshot.repo && <Button disabled={disabled}
           onPress={() => run(() => prepare({ kind: 'connect' }))}>Preview connection</Button>}
+        {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={disabled}
+          update={snapshot.repo ? () => run(() => prepare({ kind: 'connect' })) : null}/>}
         {snapshot?.repo && <Stack>
           <Row wrap>
             <Button icon="upload" disabled={disabled} onPress={() => navigate('save')}>Go to Save</Button>
@@ -218,8 +235,10 @@ export default function Panel() {
           </Row>
           <Drift status={snapshot}/>
         </Stack>}
+        {snapshot && snapshot.projectBlueprints.length > 0 && <Blueprints items={snapshot.projectBlueprints}
+          disabled={loading || !allowed('import-blueprint')} preview={importBlueprint}/>}
       </Stack>}
-      {snapshot && choice && choice.kind !== 'connect' && (snapshot.repo && allowed() ? <Stack>
+      {snapshot && choice && (snapshot.repo && allowed(choice.kind) ? <Stack>
         <Selection status={snapshot} mode={choice.kind}/>
         <Button disabled={disabled || !hasItems(choice) || (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
           onPress={() => run(() => prepare(choice))}>
@@ -228,9 +247,10 @@ export default function Panel() {
       </Stack> : <Text>Open Sync to check the private connection and wait for any running job to finish.</Text>)}
       {current === 'checklist' && snapshot && <Checklist status={snapshot} steps={read(steps)}/>}
       {current === 'doctor' && <Stack>
-        <Heading>Doctor</Heading>
-        <Button disabled={loading} onPress={() => run(diagnose)}>Run Doctor</Button>
-        {diagnostics && <Doctor report={diagnostics}/>}
+        <Heading>Check setup</Heading>
+        <Text>See whether Git, Orca and your settings are ready.</Text>
+        <Button disabled={loading} onPress={() => run(diagnose)}>Check setup</Button>
+        {diagnostics && <SetupReport report={diagnostics}/>}
       </Stack>}
     </Stack>}
   </Stack>

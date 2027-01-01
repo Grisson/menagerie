@@ -85,7 +85,10 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
   if (previous) await createJournal(userData, 'old').saveJob(previous)
   const host = mockHost({ settings: { privateRepoUrl: repoUrl, projectsRoot: root, orcaCliPath: process.execPath },
     storage: previous ? { job: previous } : {} })
-  const worker = await mountWorker({ default: orca => register({ ...orca, storage: {
+  const overrides: Record<string, string | null> = {}
+  const worker = await mountWorker({ default: orca => register({ ...orca,
+    settings: { ...orca.settings, get: async () => ({ ...await orca.settings.get(), ...overrides }) },
+    storage: {
     ...orca.storage,
     async get(key) {
       if (key === 'job' && failRecovery) {
@@ -157,7 +160,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
     const dir = readdirSync(userData).find(name => name.startsWith('bases-'))!
     return readFileSync(join(userData, dir, slug + '.json'), 'utf8')
   }
-  return { worker, host, state, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
+  return { overrides, worker, host, state, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
     base, folder, botsRoot }
 }
 
@@ -441,4 +444,37 @@ test('a heartbeat failure aborts work with the original storage error', async t 
   assert.equal(done.status, 'failed')
   assert.equal(done.error?.code, 'io_failed')
   assert.equal(done.error.message, 'Heartbeat failed.')
+})
+
+test('a backup folder cannot overlap projects, registered checkouts or app data', async t => {
+  const { overrides, worker, preview, root, checkout, userData } = await setup(t)
+  for (const parent of [root, checkout, userData]) {
+    const path = join(parent, 'private')
+    overrides.backupParentDir = parent
+    overrides.projectsRoot = parent === root ? path : root
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, 'mine'), 'untouched')
+    const status = value(await worker.request('status.get'))
+    assert.equal(status.backupFolder?.state, 'conflict')
+    assert.match(status.backupFolder!.detail, /project|data/i)
+    const check = value(await worker.request('doctor.run')).checks.find(c => c.label === 'Backup folder')
+    assert.equal(check?.result, 'warning')
+    assert.equal(check?.detail, status.backupFolder?.detail)
+    const { plan } = await preview(connect)
+    assert.ok(plan.warnings.includes(status.backupFolder!.detail))
+    assert.deepEqual(plan.actions.map(action => action.kind), ['connect-repo'])
+    assert.deepEqual(readdirSync(path), ['mine'])
+    assert.equal(readFileSync(join(path, 'mine'), 'utf8'), 'untouched')
+  }
+})
+
+test('direct import rejects an invalid CLI path and unregistered sources', async t => {
+  const { overrides, worker } = await setup(t)
+  const request = { kind: 'import-blueprint' as const, botSlug: 'fern', repoUrl, baseRef: 'main' }
+  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null, orcaCliPath: 'relative' })
+  const invalid = await worker.request('plan.create', request)
+  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+  overrides.orcaCliPath = process.execPath
+  const missing = await worker.request('plan.create', request)
+  assert.ok(!missing.ok && missing.error.code === 'conflict')
 })

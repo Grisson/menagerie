@@ -3,12 +3,16 @@ import { hasCredential, parseBinding, parseRepoUrl, parseSlug, repoPaths, type B
 import type { ItemStatus, LocalBotSummary, StatusSnapshot } from '../protocol.ts'
 import { Paged, short, stateLabel } from './common.tsx'
 
+const overwriteWarning =
+  "Replaces this bot's instructions, skills, and memory in your private backup with this computer's copy. Other bots in the backup are untouched."
+
 type Mode = 'save' | 'restore'
 type Draft = {
   selected: boolean
   slug: string
   edit: boolean
   publish: boolean | null
+  overwrite: boolean
   tools: BotTool[]
   project: string
   agent: string
@@ -34,6 +38,7 @@ export function choices(status: StatusSnapshot, mode: Mode) {
         slug: item.slug ?? item.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
         edit: !item.slug, tools: [],
         publish: source ? source.kind === 'workspace' : item.slug && bot ? null : false,
+        overwrite: false,
         project: source?.kind === 'workspace' ? source.projectSlug : '', agent: '', purpose: '',
         model: '', effort: '', codeWork: null, questions: null
       }
@@ -48,6 +53,22 @@ export function choices(status: StatusSnapshot, mode: Mode) {
 
 export function needsDestination(status: StatusSnapshot) {
   return choices(status, 'save').some(({ draft }) => draft.selected && draft.publish === null)
+}
+
+export function clearOverwrite() {
+  update(drafts, old => {
+    let changed = false
+    const next: Record<string, Draft> = {}
+    for (const [key, draft] of Object.entries(old)) {
+      if (draft.overwrite) {
+        changed = true
+        next[key] = { ...draft, overwrite: false }
+      } else {
+        next[key] = draft
+      }
+    }
+    return changed ? next : old
+  })
 }
 
 export const cloneRoot = atom('')
@@ -82,7 +103,8 @@ export function selection(status: StatusSnapshot, mode: Mode): {
         agent: draft.agent.trim(), purpose: draft.purpose.trim() || null,
         model: draft.model.trim() || null, effort: draft.effort.trim() || null,
         codeWork: draft.codeWork, questions: draft.questions, tools: draft.tools
-      } : null
+      } : null,
+      ...(!draft.publish && draft.overwrite ? { overwrite: true } : {})
     }))
   }
   return { request, cloning: false }
@@ -150,7 +172,7 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
               onChange={edit => change({ edit })}/>}
             {draft.edit && <BotFields {...row}/>}
             <Switch label="Publish a bot blueprint" checked={draft.publish === true}
-              onChange={publish => change({ publish })}/>
+              onChange={publish => change({ publish, ...(publish ? { overwrite: false } : {}) })}/>
             {draft.publish === null ? <Stack>
               <Text>Orca did not report where this blueprint lives. Choose its current destination to keep it there.</Text>
               <Button onPress={() => change({ publish: false })}>Use private repository</Button>
@@ -158,7 +180,12 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
               <Text>Share instructions, settings and skills with the project. Anyone who can see it can read them. Memory stays private.</Text>
               <Input label="Project short name" maxLength={64} value={draft.project}
                 onChange={project => change({ project })}/>
-            </Stack> : <Text muted>The blueprint will live in your private repository.</Text>}
+            </Stack> : <Stack>
+              <Text muted>The blueprint will live in your private repository.</Text>
+              <Switch label="Overwrite backup copy" checked={draft.overwrite}
+                onChange={overwrite => change({ overwrite })}/>
+              {draft.overwrite && <Text tone="warning">{overwriteWarning}</Text>}
+            </Stack>}
           </Stack>}
         </Stack>}
       </Card>
@@ -177,8 +204,9 @@ type Share = {
   baseRef: string | null
   purpose: string
   replace: boolean
+  overwrite: boolean
 }
-const initial: Share = { projectId: '', slug: null, baseRef: null, purpose: '', replace: false }
+const initial: Share = { projectId: '', slug: null, baseRef: null, purpose: '', replace: false, overwrite: false }
 const share = atom(initial)
 
 export function resetShare() {
@@ -205,6 +233,7 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   const selected = options.find(option => option.value === draft.projectId) ?? options[0]
   const project = projects.find(item => item.orcaRepoId === selected?.value)
   const saved = status.bots.find(item => item.orcaId === bot.orcaBotId && item.slug)
+  const canOverwrite = !saved || saved.source?.kind === 'private'
   const slug = project ? draft.slug ?? bot.suggestedSlug : saved?.slug ?? bot.suggestedSlug
   const baseRef = draft.baseRef ?? project?.baseRef ?? 'main'
   const validSlug = parseSlug(slug).ok
@@ -224,16 +253,26 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
       : <Stack>
         <Row wrap>
           <Button icon="upload" disabled={disabled || blocked || !!saved && !saved.source}
-            onPress={() => start({ kind: 'save', projects: [], bots: [{
-              orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
-              manifest: saved ? null : manifest
-            }] })}>Save {name}</Button>
+            onPress={() => {
+              const overwrite = canOverwrite && draft.overwrite
+              if (draft.overwrite) change({ overwrite: false })
+              start({ kind: 'save', projects: [], bots: [{
+                orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
+                manifest: saved ? null : manifest,
+                ...(overwrite ? { overwrite: true } : {})
+              }] })
+            }}>{canOverwrite && draft.overwrite ? 'Overwrite ' + name + ' in backup' : 'Save ' + name}</Button>
           <Button icon="download" disabled={disabled || blocked || !saved}
             onPress={() => start({ kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null })}>
             Restore {name}
           </Button>
         </Row>
         {!saved && <Text muted>First save uses Orca defaults.</Text>}
+        {canOverwrite && <Collapsible title="Options">
+          <Switch label="Overwrite backup copy" checked={draft.overwrite}
+            onChange={overwrite => change({ overwrite })}/>
+          {draft.overwrite && <Text tone="warning">{overwriteWarning}</Text>}
+        </Collapsible>}
       </Stack>)}
     {project && <Stack>
       <Button icon="upload" disabled={disabled || !validSlug || !baseRef.trim()}

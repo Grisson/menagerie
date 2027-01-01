@@ -42,8 +42,8 @@ const advanced = { type: 'Collapsible', label: 'Advanced save' }
 const repoField = { label: 'Private backup repo URL' }
 const cloneField = { label: 'Folder for cloned projects' }
 
-test('fresh setup shows unconfigured notice on Sync, configures in Settings and connects in one click', async () => {
-  let kind = ''
+test('fresh setup shows unconfigured notice on Sync, configures in Settings and auto-connects with manual retry', async () => {
+  const kinds: string[] = []
   let reads = 0
   const saves: MenagerieSettings[] = []
   const p = await open('fresh', {
@@ -56,8 +56,8 @@ test('fresh setup shows unconfigured notice on Sync, configures in Settings and 
       return ok(input)
     },
     'job.run': request => {
-      kind = request.kind
-      return ok({ ...running, kind: request.kind })
+      kinds.push(request.kind)
+      return ok({ ...running, id: 'job' + kinds.length, kind: request.kind })
     }
   })
   expect(p.find(setupLink), 'missing unconfigured notice')
@@ -68,12 +68,18 @@ test('fresh setup shows unconfigured notice on Sync, configures in Settings and 
   await p.press(setupLink)
   expect(p.valueOf(tabs) === 'settings' && p.find(repoField) && p.find({ label: 'Backup folder location' }) &&
     p.find({ label: 'Orca CLI path' }), 'Settings fields missing after Open Settings')
+  expect(p.find({ text: /Saving a private repository address confirms it is private and connects or clones it automatically/ }),
+    'missing auto-connect note')
   await p.type(repoField, ' ' + ready.repo!.url + ' ')
   await p.type({ label: 'Backup folder location' }, '  ')
   await p.press(button('Save settings'))
   expect(reads === 2 && saves.length === 1 && saves[0].privateRepoUrl === ready.repo!.url &&
     saves[0].backupParentDir === null && saves[0].orcaCliPath === null, 'wrong settings or refresh')
   expect(p.find({ text: 'Settings saved.' }), 'missing confirmation')
+  expect(kinds.join() === 'connect' && p.find({ label: 'Connection in progress' }) &&
+    p.valueOf(tabs) === 'settings' && p.find(button('Connect'))?.disabled, 'auto-connect not started in place')
+  await p.post('job.changed', { ...running, kind: 'connect', status: 'failed', finishedAt: Date.now(),
+    progress: null, error: { code: 'git_failed', message: 'Network error.', retryable: true } })
   await p.select(tabs, 'sync')
   expect(!p.find({ text: 'Not configured' }) && !p.find(repoField) && p.find(button('Finish setup')),
     'configured Sync state not updated')
@@ -81,8 +87,8 @@ test('fresh setup shows unconfigured notice on Sync, configures in Settings and 
   expect(p.find({ text: ready.repo!.url }), 'configured URL missing')
   expect(p.find({ text: /Use a private repository.*Connecting or saving confirms that it is/ }), 'missing privacy note')
   await p.press(button('Connect'))
-  expect(kind === 'connect' && p.find({ label: 'Connection in progress' }) && p.valueOf(tabs) === 'settings' &&
-    p.find(button('Connect'))?.disabled, 'connection not started in place')
+  expect(kinds.join() === 'connect,connect' && p.find({ label: 'Connection in progress' }) &&
+    p.valueOf(tabs) === 'settings' && p.find(button('Connect'))?.disabled, 'manual Connect fallback failed')
   clean(p)
 })
 
@@ -1043,5 +1049,179 @@ test('an unidentified workspace can still be reported as a non-bot worktree', as
   expect(p.find({ text: 'Open a bot in Orca to sync it.' }), 'initial worktree misidentified')
   await p.emit('workspace.changed', { context: null })
   expect(p.find(button('Open Restore')) && !p.find(button('Try again')), 'non-bot worktree shown as unavailable')
+  clean(p)
+})
+
+test('saving settings auto-connects when repo is missing or backup folder is not_created or behind, never on passive events', async () => {
+  for (const state of [null, 'not_created', 'behind'] as const) {
+    const requests: PlanRequest[] = []
+    let savedSettings = ready.settings
+    const snapshot = () => ({
+      ...ready,
+      settings: savedSettings,
+      repo: state === null ? null : ready.repo,
+      backupFolder: state === null ? null : { ...dirtyFolder.backupFolder!, state }
+    })
+    const p = await open('settings', {
+      'status.get': () => ok(snapshot()),
+      'settings.save': input => {
+        savedSettings = input
+        return ok(input)
+      },
+      'job.run': request => {
+        requests.push(request)
+        return ok({ ...running, kind: request.kind })
+      }
+    })
+    await p.post('status.changed', snapshot())
+    await workspace(p, 'B')
+    await p.select(tabs, 'sync')
+    await p.press(button('Refresh'))
+    expect(!requests.length, 'passive refresh or events started connect for ' + String(state))
+    await p.select(tabs, 'settings')
+    await p.press(button('Save settings'))
+    expect(requests.length === 1 && requests[0].kind === 'connect', 'expected auto-connect for ' + String(state))
+    expect(p.find({ text: 'Settings saved.' }) && p.find({ label: 'Connection in progress' }), 'missing saved notice or running job')
+    clean(p)
+  }
+})
+
+test('saving settings does not auto-connect when empty, invalid, non-private, folder settled, or job running', async () => {
+  const cases: {
+    name: string
+    url?: string
+    visibility?: 'auth_required' | 'public' | 'unknown'
+    snapshot: (settings: MenagerieSettings) => typeof ready
+  }[] = [
+    { name: 'empty URL', url: ' ', snapshot: settings => ({ ...contributor, settings }) },
+    { name: 'settingsIssues', snapshot: settings => ({ ...ready, settings, repo: null,
+      settingsIssues: [{ path: '$.backupParentDir', message: 'Choose a full path.' }] }) },
+    { name: 'public repo', visibility: 'public', snapshot: settings => ({ ...ready, settings, repo: null }) },
+    { name: 'unknown visibility', visibility: 'unknown', snapshot: settings => ({ ...ready, settings, repo: null }) },
+    { name: 'connected without backup folder', snapshot: settings => ({ ...ready, settings, backupFolder: null }) },
+    ...(['up_to_date', 'dirty', 'diverged', 'conflict'] as const).map(state => ({
+      name: 'folder ' + state,
+      snapshot: (settings: MenagerieSettings) => ({ ...ready, settings, backupFolder: { ...dirtyFolder.backupFolder!, state } })
+    })),
+    { name: 'running job on refresh', snapshot: settings => ({ ...ready, settings, repo: null, job: running }) }
+  ]
+  for (const item of cases) {
+    let calls = 0
+    let current = ready.settings
+    const p = await open('settings', {
+      'status.get': () => ok(item.snapshot(current)),
+      'settings.save': input => {
+        current = input
+        return ok(input)
+      },
+      'repo.checkVisibility': ok({ visibility: item.visibility ?? 'auth_required', detail: null, checkedAt: 1 }),
+      'job.run': request => {
+        calls++
+        return ok({ ...running, kind: request.kind })
+      }
+    })
+    if (item.url !== undefined) await p.type(repoField, item.url, { replace: true })
+    // Clear running job before clicking Save settings for the running-job-on-refresh case so Save settings is enabled.
+    if (item.name === 'running job on refresh') await p.post('job.changed', succeeded())
+    await p.press(button('Save settings'))
+    expect(calls === 0, 'unexpected auto-connect for ' + item.name)
+    expect(p.find({ text: 'Settings saved.' }), 'missing saved notice for ' + item.name)
+    if (item.name === 'running job on refresh') {
+      await p.post('job.changed', succeeded())
+      await p.press(button('Connect'))
+      expect(calls === 1, 'manual Connect fallback unavailable after busy save')
+    }
+    clean(p)
+  }
+})
+
+test('Sync Overwrite backup copy is one-shot, warns, resets on save, project switch, and bot switch, and hides for workspace projects', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('share-bot-connected', {
+    'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
+    'job.runForBot': ({ request }) => {
+      requests.push(request)
+      return ok(succeeded({ subject: 'Fern' }, { kind: request.kind }))
+    }
+  })
+  const overwriteSwitch = { label: 'Overwrite backup copy' }
+  const overwriteButton = button('Overwrite Fern in backup')
+  expect(p.find(save) && !p.find(overwriteButton) && !p.find(overwriteSwitch), 'overwrite visible before expanding Options')
+  await p.toggle(options)
+  expect(!p.valueOf(overwriteSwitch) && p.find(save) && !p.find({ text: /Other bots in the backup are untouched/ }),
+    'overwrite not off by default')
+  await p.toggle(overwriteSwitch)
+  expect(p.find(overwriteButton) && p.find(restoreBot) &&
+    p.find({ text: /Replaces this bot's instructions, skills, and memory in your private backup with this computer's copy\. Other bots in the backup are untouched\./ }),
+    'overwrite warning or button label missing')
+  await p.press(overwriteButton)
+  expect(requests.length === 1 && requests[0].kind === 'save' && requests[0].bots[0].manifest === null &&
+    requests[0].bots[0].overwrite === true, 'wrong overwrite request for saved bot')
+  expect(!p.valueOf(overwriteSwitch) && p.find(save) && !p.find(overwriteButton), 'overwrite did not reset after save')
+
+  await p.toggle(overwriteSwitch)
+  expect(p.find(overwriteButton), 'overwrite did not turn back on')
+  await p.select({ label: 'Project' }, 'p2')
+  expect(!p.find(overwriteSwitch) && p.find(button('Share Fern')), 'overwrite shown for workspace project')
+  await p.toggle(options)
+  expect(!p.find(overwriteSwitch), 'overwrite shown inside workspace Options')
+  await p.select({ label: 'Project' }, ':private')
+  expect(p.find(save) && !p.find(overwriteButton), 'overwrite survived project switch')
+
+  if (!p.find(overwriteSwitch)) await p.toggle(options)
+  await p.toggle(overwriteSwitch)
+  expect(p.find(overwriteButton), 'overwrite did not turn on before bot switch')
+  await workspace(p, 'B')
+  expect(p.find(button('Save Otto')) && !p.find(button('Overwrite Otto in backup')), 'overwrite survived bot switch')
+  clean(p)
+
+  // First save / owner takeover sends fresh local manifest with overwrite: true.
+  const firstRequests: PlanRequest[] = []
+  const q = await open('first-save', {
+    'job.runForBot': ({ request }) => {
+      firstRequests.push(request)
+      return ok(succeeded({ subject: 'Fern' }, { kind: request.kind }))
+    }
+  })
+  await q.toggle(options)
+  await q.toggle(overwriteSwitch)
+  await q.press(overwriteButton)
+  expect(firstRequests.length === 1 && firstRequests[0].kind === 'save' &&
+    firstRequests[0].bots[0].overwrite === true &&
+    firstRequests[0].bots[0].manifest?.slug === 'fern' &&
+    firstRequests[0].bots[0].manifest?.agent === 'claude' &&
+    firstRequests[0].bots[0].manifest?.purpose === null, 'wrong overwrite request for unmatched bot')
+  clean(q)
+})
+
+test('Advanced save per-bot Overwrite backup copy sends overwrite for private bots, resets after submit, and clears on publish', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('settings', {
+    'job.run': request => {
+      requests.push(request)
+      return ok(succeeded({}, { kind: request.kind }))
+    }
+  })
+  const overwriteSwitch = { label: 'Overwrite backup copy' }
+  await p.toggle(advanced)
+  await p.toggle({ label: /Bot · Fern/ })
+  expect(p.find(overwriteSwitch) && !p.valueOf(overwriteSwitch) &&
+    !p.find({ text: /Other bots in the backup are untouched/ }), 'overwrite not off by default in Advanced save')
+  await p.toggle(overwriteSwitch)
+  expect(p.find({ text: /Replaces this bot's instructions, skills, and memory in your private backup with this computer's copy\. Other bots in the backup are untouched\./ }),
+    'missing overwrite warning in Advanced save')
+  await p.toggle({ label: /Publish a bot blueprint/ })
+  expect(!p.find(overwriteSwitch), 'overwrite shown while publishing')
+  await p.toggle({ label: /Publish a bot blueprint/ })
+  expect(!p.valueOf(overwriteSwitch), 'overwrite not cleared when switching to publish')
+  await p.toggle(overwriteSwitch)
+  await p.press(saveSelected)
+  expect(requests.length === 1 && requests[0].kind === 'save' &&
+    requests[0].bots[0].source.kind === 'private' && requests[0].bots[0].overwrite === true,
+    'overwrite not sent in Advanced save')
+  expect(!p.valueOf(overwriteSwitch), 'overwrite did not reset after Advanced save submit')
+  await p.press(saveSelected)
+  expect(requests.length === 2 && requests[1].kind === 'save' &&
+    requests[1].bots[0].overwrite === undefined, 'overwrite not omitted on subsequent save')
   clean(p)
 })

@@ -30,6 +30,7 @@ export function SettingsForm({ fields, disabled, change, save }: {
       <Text muted>Leave blank for automatic detection.</Text>
     </Stack>
     <Button disabled={disabled} onPress={save}>Save settings</Button>
+    <Text muted>Saving a private repository address confirms it is private and connects or clones it automatically.</Text>
   </Card>
 }
 

@@ -9,7 +9,9 @@ import {
   SCHEMA_VERSION,
   canonicalJson,
   parseBlueprint,
+  parseJsonText,
   parsePrivateConfig,
+  parseProjectManifest,
   parseRepoUrl,
   parseSlug,
   parseWorkspacePublication,
@@ -52,7 +54,10 @@ export type ConfigStoreDeps = {
 
 export interface GitConfigStore extends ConfigStore {
   /** The private repository as of a commit it already has, e.g. a plan's `baseCommit`. */
-  readAt(revision: string, options: RunOptions): Promise<ValidationResult<PrivateConfig> & { manifestMissing?: boolean }>
+  readAt(revision: string, options: RunOptions): Promise<ValidationResult<PrivateConfig> & {
+    manifestMissing?: boolean
+    missingSupport: string[]
+  }>
 }
 
 function valid<T>(result: ValidationResult<T>, what: string): T {
@@ -162,13 +167,17 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     )
   }
 
+  function missingSupport(entries: readonly { path: string }[]) {
+    return SUPPORT_FILES.filter(file => !entries.some(entry => entry.path === file.path))
+  }
+
   async function loadPrivate(repo: ManagedRepo, tree: string, options: RunOptions, allowEmpty = false) {
     const entries = await repo.list(tree, null, options)
     const { allowed, issues } = allowedPaths(entries, PRIVATE)
     const marker = entries.find(entry => entry.path === repoPaths.manifest)
     const support = entries.filter(entry => SUPPORT_FILES.some(file => file.path === entry.path))
     const regular = support.every(entry => entry.type === 'file' && !entry.executable)
-    const generated = regular && (await repo.load(support, options)).every(entry =>
+    const generated = !marker && regular && (await repo.load(support, options)).every(entry =>
       SUPPORT_FILES.some(file => file.path === entry.path && file.data.equals(entry.data)))
     if (allowEmpty && !marker && generated && (entries.length === 0 ||
         (support.length === SUPPORT_FILES.length && entries.length === support.length))) {
@@ -180,7 +189,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         message: 'Missing menagerie.json alongside other files. Restore the backup index from Git or choose an empty private repository.' })
       return { entries, files: [], result: { ok: false as const, issues } }
     }
-    if (marker.executable || !generated || entries.some(({ path }) => {
+    if (marker.executable || !regular || entries.some(({ path }) => {
       const root = path.split('/')[0].toLowerCase()
       return root === '.menagerie' || (path !== root &&
         (root === repoPaths.manifest || SUPPORT_FILES.some(file => file.path === root)))
@@ -225,7 +234,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     const kept = new Set(files.map(({ path }) => path))
     // Files Menagerie does not manage, such as a README, stay.
     const removed = allowedPaths(before, PRIVATE).allowed.filter((path) => !kept.has(path))
-    const tree = await repo.buildTree(head, [...files, ...SUPPORT_FILES], removed, options)
+    const tree = await repo.buildTree(head, [...files, ...missingSupport(before)], removed, options)
     await assertPrivateTree(repo, tree, options)
     await repo.checkOut(tree, options)
 
@@ -281,8 +290,14 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
   async function projectManifestMissing(repo: ManagedRepo, revision: string, options: RunOptions) {
     const root = await repo.must('inspect the project', ['ls-tree', '-z', '--name-only', revision], options)
     const names = root.toString('utf8').split('\0')
+    // A project can contain source code under bots/<name>/memory/. Only inspect names,
+    // never load private notes, bindings or backup blueprints into the project snapshot.
     const privateBots = names.includes('bots') && (await repo.list(revision, 'bots', options))
-      .some(({ path }) => /^bots\/[^/]+\/(binding\.json|MEMORY\.md|memory\/.*)$/.test(path))
+      .some(({ path, type }) => {
+        if (/^bots\/[^/]+\/(binding\.json|MEMORY\.md|blueprint\/bot\.json)$/i.test(path)) return true
+        if (!/^bots\/[^/]+\/memory(?:\/|$)/i.test(path)) return false
+        return type !== 'file' || !/\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|c|cpp|h|cs|swift)$/i.test(path)
+      })
     if (privateBots || names.some(name => name.toLowerCase() === repoPaths.manifest)) {
       throw new MenagerieError('invalid_config', 'This looks like a private backup. Choose a separate project.')
     }
@@ -294,8 +309,9 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
     if (!conflicts.length) return true
     const [entry] = conflicts
     if (conflicts.length !== 1 || entry.path !== PROJECT_MANIFEST.path || entry.type !== 'file' || entry.executable ||
-        !(await repo.load(conflicts, options))[0].data.equals(PROJECT_MANIFEST.data)) {
-      throw new MenagerieError('invalid_config', 'Check .menagerie/menagerie.json. The project index conflicts with an existing file, folder or link.')
+        !parseJsonText((await repo.load(conflicts, options))[0].data.toString('utf8'), parseProjectManifest).ok) {
+      throw new MenagerieError('invalid_config',
+        'Check .menagerie/menagerie.json. Expected a regular project index with schemaVersion 1 and kind menagerie-project.')
     }
     return false
   }
@@ -325,7 +341,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
   /** null when it could not be opened: the branch is already pushed, so that is not a failure. */
   async function openPullRequest(
     url: string,
-    { branch, baseRef, title }: { branch: string; baseRef: string; title: string },
+    { branch, baseRef, title, body }: { branch: string; baseRef: string; title: string; body: string },
     options: RunOptions
   ): Promise<string | null> {
     const repo = githubRepo(url)
@@ -336,7 +352,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
           command: 'gh',
           args: [
             'pr', 'create', '--repo', repo, '--head', branch, '--base', baseRef, '--title', title,
-            '--body', 'Published with Menagerie. It only changes the shared settings of this bot.'
+            '--body', body
           ],
           env: { GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' },
           cwd: root,
@@ -423,7 +439,8 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         const { repo } = await connected(options)
         const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(revision) ? await repo.commitAt(revision, options) : null
         if (commit === null) throw new MenagerieError('not_found', 'The private repository has no such version.')
-        return (await loadPrivate(repo, commit, options, true)).result
+        const { entries, result } = await loadPrivate(repo, commit, options, true)
+        return { ...result, missingSupport: missingSupport(entries).map(file => file.path) }
       }),
 
     /** `changedPaths` compares with the current commit, so it lists what `publish` would save. */
@@ -527,11 +544,14 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
           const reason = after?.issues[0]?.message ?? 'it is missing'
           throw new MenagerieError('invalid_config', `The project's bot blueprint folder has a problem: ${reason}`)
         }
-        const title = `Publish the ${botSlug} bot blueprint`
+        const title = unchanged ? 'Add the Menagerie project index' : `Publish the ${botSlug} bot blueprint`
+        const body = unchanged
+          ? `Adds only ${repoPaths.projectManifest}. The existing bot blueprint stays unchanged.`
+          : `Publishes the shared blueprint for ${botSlug}.${missing ? ` Adds ${repoPaths.projectManifest}.` : ''}`
         const commit = await repo.commit(tree, base, title, options)
         await repo.scanUnpushed(base, commit, options)
         await repo.push(url, commit, branch, options)
-        return { branch, commit, prUrl: await openPullRequest(url, { branch, baseRef, title }, options) }
+        return { branch, commit, prUrl: await openPullRequest(url, { branch, baseRef, title, body }, options) }
       })
   }
 }

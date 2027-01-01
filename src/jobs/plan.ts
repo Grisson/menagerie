@@ -3,7 +3,7 @@ import { ManagedRepo } from '../adapters/git/repo.ts'
 import { homedir } from 'node:os'
 import { readProjectBlueprint } from '../adapters/git/project-blueprints.ts'
 import { inspectCheckout } from '../adapters/git/projects.ts'
-import { PROJECT_MANIFEST, allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
+import { PROJECT_MANIFEST, SUPPORT_FILES, allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
   scanRepoFiles, type RepoFile } from '../adapters/git/files.ts'
 import { MenagerieError, planDigest, repoPaths, type BotSource, type PlanRequest, type PrivateBot } from '../core/model.ts'
 import { findPathCollisions, resolveProjectPath, type Platform } from '../core/paths.ts'
@@ -29,7 +29,7 @@ export function matchBot(bot: PrivateBot, bots: readonly OrcaBot[], r: Runtime, 
 // An unborn HEAD has just the empty configuration, even after a cancelled first save.
 export async function configuration(r: Runtime, head: string | null) {
   if (head) return r.store.readAt(head, r.options)
-  return { ok: true as const, manifestMissing: true, value: {
+  return { ok: true as const, manifestMissing: true, missingSupport: SUPPORT_FILES.map(file => file.path), value: {
     manifest: { schemaVersion: 1 as const, kind: 'menagerie' as const }, projects: [], bots: []
   } }
 }
@@ -199,6 +199,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     ...(knownBotOwners !== null ? { knownBotOwners } : {}),
     backupFolder: skip ? approvedFolder.snapshot : folder,
     request, settings, platform, homeDir, repoStatus, remoteConfig, privateManifestMissing, orcaRepos, orcaBots,
+    missingSupport: current?.missingSupport ?? [],
     localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,
     ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)

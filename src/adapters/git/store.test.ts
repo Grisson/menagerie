@@ -684,6 +684,69 @@ test('project publication refuses conflicting indexes and private backup roots',
     await reject(commitFiles(checkout, { [path]: '{"schemaVersion":1,"kind":"menagerie"}' }))
     git(checkout, 'rm', path)
   }
+  for (const invalid of ['{', '{"kind":"menagerie-project","schemaVersion":2}',
+    '{"kind":"menagerie-project","schemaVersion":1,"bots":[]}']) {
+    await reject(commitFiles(checkout, { '.menagerie/menagerie.json': invalid }))
+  }
+  git(checkout, 'rm', '.menagerie/menagerie.json')
+  await reject(commitFiles(checkout, { 'bots/otto/memory/notes.md': 'private' }))
+  git(checkout, 'rm', 'bots/otto/memory/notes.md')
+  await reject(commitLink(checkout, 'bots/discord/memory/store.ts', '../other'))
+  git(checkout, 'rm', 'bots/discord/memory/store.ts')
   await reject(commitLink(checkout, '.menagerie/menagerie.json', '../other'))
   assert.equal(pushes().length, 0)
+})
+
+test('indexed backups retain customized Git files through refresh, reconnect and save', async t => {
+  const { store, git, clone, commitFiles, bare } = setup(t)
+  await store.connect(PRIVATE_URL, NONE)
+  await store.write(config())
+  await store.publish('First save', NONE)
+  const dir = clone(PRIVATE_URL, 'custom')
+  const edited = commitFiles(dir, { '.gitignore': 'local.tmp\n', '.gitattributes': '*.md text eol=lf\n' })
+  await store.pull(NONE)
+  assert.deepEqual(value(await store.readAt(edited, NONE)), config())
+  await store.connect(PRIVATE_URL, NONE)
+  assert.deepEqual(value(await store.read()), config())
+  assert.deepEqual((await store.write(config('Changed\n'))).changedPaths, ['bots/fern/MEMORY.md'])
+  await store.publish('Next save', NONE)
+  assert.equal(git(bare(PRIVATE_URL), 'diff', '--name-only', edited, 'main'), 'bots/fern/MEMORY.md')
+  git(dir, 'pull', '-q')
+  git(dir, 'rm', '-r', 'bots', 'projects', 'menagerie.json')
+  commitFiles(dir, {})
+  await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
+})
+
+for (const path of ['.menagerie/menagerie.json', 'bots/discord/memory/store.ts']) {
+  test('project sharing preserves ' + path, async t => {
+    const { store, git, checkout, commitFiles, bare, publication } = setupProject(t)
+    const marker = path.startsWith('.')
+    const base = commitFiles(checkout, { [path]: marker
+      ? '{\r\n "kind": "menagerie-project", "schemaVersion": 1\r\n}\r\n' : 'export const store = {}\n' })
+    const snapshot = await store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }, NONE)
+    assert.equal(snapshot.projectManifestMissing, !marker)
+    const result = await store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision: base }), blueprint('otto'), NONE)
+    assert.equal(git(bare(PROJECT_URL), 'diff', '--name-only', base, result.commit, '--', path), '')
+  })
+}
+
+test('index-only pull request describes the one file it adds', async t => {
+  const { store, publication, state } = setupProject(t)
+  const read = await store.readWorkspaceBlueprint({ repoUrl: GITHUB_URL, baseRef: null, path: FOLDER }, NONE)
+  await store.publishWorkspaceBlueprint(publication({ repoUrl: GITHUB_URL }), value(read.blueprint), NONE)
+  const { args = [] } = state.requests.find(({ command }) => command === 'gh') ?? {}
+  assert.match(args[args.indexOf('--title') + 1], /project index/)
+  assert.match(args[args.indexOf('--body') + 1], /only .menagerie\/menagerie.json.*unchanged/i)
+})
+
+test('a valid backup index never permits a Git support file link', async t => {
+  const { store, clone, commitFiles, commitLink } = setup(t)
+  const dir = clone(PRIVATE_URL, 'seed')
+  commitFiles(dir, { 'menagerie.json': '{"schemaVersion":1,"kind":"menagerie"}' })
+  await store.connect(PRIVATE_URL, NONE)
+  commitLink(dir, '.gitignore', 'menagerie.json')
+  await store.pull(NONE)
+  assert.equal((await store.read()).ok, false)
+  await refuses(store.write(config()), 'invalid_config')
+  await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
 })

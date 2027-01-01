@@ -645,6 +645,7 @@ test('save plans workspace blueprint PR bound to workspaceBaseRevision and menag
     baseBotFiles: { otto: updatedOttoFiles }
   })
   assert.deepEqual(repair.plan.actions.map(action => action.paths), [['.menagerie/menagerie.json']])
+  assert.match(repair.plan.actions[0]!.summary, /project index/)
   assert.notEqual(repair.digest, idempotent.digest)
 })
 

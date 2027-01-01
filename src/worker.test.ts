@@ -382,6 +382,24 @@ test('workspace PR goes through a managed clone and leaves the dirty checkout un
   writeFileSync(soul, 'Shared instructions.\n')
   assert.equal(value(await worker.request('status.get')).bots[0].state, 'in_sync')
   assert.match(base('fern'), /Shared instructions/)
+
+  // Restore from a project with a reformatted index and an unrelated source directory.
+  mkdirSync(join(other, 'bots/discord/memory'), { recursive: true })
+  writeFileSync(join(other, 'bots/discord/memory/store.ts'), 'export const store = {}')
+  writeFileSync(join(other, '.menagerie/menagerie.json'), '{"schemaVersion":1, "kind":"menagerie-project"}\r\n')
+  writeFileSync(join(other, '.menagerie/bots/fern/SOUL.md'), 'Restore this update.\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-m', 'Update project')
+  git(other, 'push')
+  const backup = join(root, 'backup')
+  git(root, 'clone', repoUrl, backup)
+  writeFileSync(join(backup, '.gitignore'), 'cache/\n')
+  writeFileSync(join(backup, '.gitattributes'), '*.md text eol=lf\n')
+  git(backup, 'commit', '-am', 'Customize Git files')
+  git(backup, 'push')
+  assert.deepEqual(value(await worker.request('status.get')).configIssues, [])
+  await apply(restore)
+  assert.equal(readFileSync(soul, 'utf8'), 'Restore this update.\n')
   assert.equal(git(checkout, 'status', '--porcelain', '-b'), before)
 })
 
@@ -649,6 +667,8 @@ test('publishing from a stale checkout keeps the model, effort and tools already
   const initial = git(other, 'rev-parse', 'HEAD')
   const repair = value(await worker.request('plan.create', publish(false)))
   assert.deepEqual(repair.plan.actions.map(action => action.paths), [[marker]])
+  assert.match(repair.plan.actions[0].summary, /project index/)
+  assert.doesNotMatch(repair.plan.warnings.join(' '), /update it|will be replaced/)
   assert.equal(git(join(root, 'project.git'), 'branch', '--format=%(refname:short)'), 'main')
   const repaired = await apply(publish(false))
   git(other, 'fetch', 'origin', repaired.publications[0].branch)
@@ -777,4 +797,19 @@ test('cannot share a blueprint to the configured private remote under an alias',
   const result = await worker.request('plan.create', { kind: 'publish-blueprint', projectRepoUrl: repoUrl.replace('.git', ''),
     baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest, replaceSettings: false } })
   assert.ok(!result.ok && result.error.code === 'conflict')
+})
+
+test('committed empty backup preview lists every new file before approval', async t => {
+  const { git, root, bare, apply, preview, start, finish } = await setup(t)
+  git(root, 'clone', repoUrl, 'empty')
+  const dir = join(root, 'empty')
+  git(dir, 'commit', '--allow-empty', '-m', 'Empty')
+  git(dir, 'push', 'origin', 'main')
+  const empty = git(dir, 'rev-parse', 'HEAD')
+  await apply(connect)
+  const { plan, digest } = await preview(save)
+  const paths = plan.actions.find(action => action.kind === 'write-config')!.paths
+  assert.equal(git(bare, 'rev-parse', 'main'), empty)
+  assert.equal((await finish(await start(digest))).status, 'succeeded')
+  assert.deepEqual([...paths].sort(), git(bare, 'diff', '--name-only', empty, 'main').split('\n'))
 })

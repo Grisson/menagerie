@@ -1,9 +1,8 @@
 import { set } from 'orca'
 import { preview } from './ui/review.tsx'
-import { choices, share } from './ui/selection.tsx'
 import { defineCheck } from 'orca/testing'
 import type { JobRecord, Plan } from './core/model.ts'
-import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
+import type { CurrentBotResult, DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 
 export function ok<T>(value: T): Reply<T> {
   return { ok: true, value }
@@ -17,7 +16,7 @@ export const ready: StatusSnapshot = {
   repo: { url: 'https://git.example.com/me/private.git', headCommit: 'a'.repeat(40),
     ahead: 0, behind: 0, dirty: false },
   projects: [{ name: 'Teapot', slug: 'teapot', orcaId: 'p1', state: 'in_sync', detail: null }],
-  bots: [{ name: 'Fern', slug: 'fern', orcaId: 'b1', state: 'in_sync', detail: null }]
+  bots: [{ name: 'Fern', slug: 'fern', orcaId: 'b1', source: { kind: 'private' }, state: 'in_sync', detail: null }]
 }
 export const restore: StatusSnapshot = {
   ...ready,
@@ -94,7 +93,7 @@ export const folderPlan: Plan = {
     summary: 'Clone your backups into the backup folder', paths: ['/home/me/Backups/private'], needsUser: false
   }]
 }
-const unsaved: StatusSnapshot = { ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] }
+const unsaved: StatusSnapshot = { ...ready, bots: [{ name: 'Fern', orcaId: 'b1', slug: null, state: 'not_saved', detail: null }] }
 
 const doctor: DoctorReport = {
   checkedAt: now,
@@ -107,11 +106,15 @@ const doctor: DoctorReport = {
   ]
 }
 
-function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan | null = null) {
+export const fern = { kind: 'bot', workspaceId: 'A', bot: sharer.localBots![0] } as const
+
+function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan | null = null, focus: CurrentBotResult = fern) {
   return {
     persisted: { plugin: { view } },
     requests: {
+      'bot.current': ok(focus),
       'status.get': ok(snapshot),
+      'plan.createForBot': ok({ plan: changes ?? plan, digest }),
       'repo.checkVisibility': () => {
         // Visual checks cannot click Preview. Seed only the check renderer after status loads.
         if (changes) set(preview, { plan: changes, digest })
@@ -132,28 +135,10 @@ function reviewing(snapshot: StatusSnapshot, changes: Plan) {
   } } }
 }
 
-/** Opens the settings of a bot that was never saved, as if the user had ticked it. */
-function editing(snapshot: StatusSnapshot) {
-  const base = scenario(snapshot, 'save')
-  return { ...base, requests: { ...base.requests, 'status.get': () => {
-    choices(snapshot, 'save').find(row => row.bot)?.change({ selected: true })
-    return ok(snapshot)
-  } } }
-}
-
-/** Fills in the sharing form, as if the user had picked a bot and a project. */
-function choosing(snapshot: StatusSnapshot) {
-  const base = scenario(snapshot)
-  return { ...base, requests: { ...base.requests, 'status.get': () => {
-    set(share, { botId: 'b1', projectId: 'p2', slug: null, baseRef: null, purpose: '', replace: false })
-    return ok(snapshot)
-  } } }
-}
-
 export default defineCheck({
   fresh: scenario({ ...sharer, projectBlueprints: [blueprint] }),
   'settings-unconfigured': scenario(sharer, 'settings'),
-  'save-unconfigured': scenario(sharer, 'save'),
+  'restore-unconfigured': scenario(sharer, 'restore'),
   settings: scenario(ready, 'settings'),
   'restore-missing': scenario(restore, 'restore'),
   ready: scenario(ready),
@@ -169,22 +154,28 @@ export default defineCheck({
   }),
   'running-job': scenario({ ...ready, job: running }),
   error: scenario(ready, 'doctor'),
-  checklist: scenario(restore, 'checklist'),
-  save: scenario(ready, 'save'),
-  'save-optional-purpose': editing(unsaved),
-  'contributor-blueprints': scenario(contributor),
+  'legacy-checklist': scenario(restore, 'checklist'),
+  'legacy-save': scenario(ready, 'save'),
+  'first-save': scenario(unsaved),
+  'empty-backup': scenario({ ...ready, repo: { ...ready.repo!, headCommit: null }, bots: [], projects: [] }),
+  'connection-preview': scenario({ ...ready, repo: null }, 'settings'),
+  'settings-issues': scenario({ ...dirtyFolder, configIssues: [{ path: 'repo', message: 'Check your connection.' }] }, 'settings'),
+  'finish-setup': scenario({ ...ready, repo: null }),
+  'setup-needed': scenario({ ...ready, configIssues: [{ path: 'repo', message: 'Check your connection.' }] }),
+  'not-bot': scenario(ready, 'sync', null, { kind: 'not_bot', workspaceId: null, reason: 'no_workspace' }),
+  unavailable: scenario(ready, 'sync', null, { kind: 'unavailable', workspaceId: null, reason: 'host_unavailable' }),
+  'contributor-blueprints': scenario(contributor, 'restore'),
   'import-review': reviewing(contributor, importPlan),
   'import-running': scenario({ ...contributor, job: { ...running, kind: 'import-blueprint',
     progress: { completed: 1, total: 2, message: 'Adding Otto’s instructions…' } } }),
   'share-bot': scenario(sharer),
-  'share-bot-chosen': choosing(sharer),
   'share-bot-connected': scenario({ ...ready, localBots: sharer.localBots, localProjects: sharer.localProjects }),
   'publish-review': reviewing(sharer, publishPlan),
   'publish-complete': scenario({ ...sharer, job: { ...running, kind: 'publish-blueprint', status: 'succeeded',
     finishedAt: now, progress: null, publications: [{ botSlug: 'fern', branch: 'menagerie/fern-abcdef',
       commit: 'f'.repeat(40), prUrl: 'https://git.example.com/team/moon-garden/pull/7' }] } }),
-  'backup-folder-edited': scenario(dirtyFolder),
+  'backup-folder-edited': scenario(dirtyFolder, 'settings'),
   'backup-folder-missing': scenario({ ...ready, backupFolder: { path: '/home/me/Backups/private',
-    state: 'not_created', detail: 'The folder will be made the next time you update it.' } }),
-  'backup-folder-review': scenario(ready, 'restore', folderPlan)
+    state: 'not_created', detail: 'The folder will be made the next time you update it.' } }, 'settings'),
+  'backup-folder-review': scenario(ready, 'settings', folderPlan)
 })

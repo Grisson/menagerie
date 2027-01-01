@@ -1,6 +1,6 @@
-import { atom, Button, Card, Checkbox, Heading, Input, read, Select, set, Stack, Switch, Text, update } from 'orca'
-import { hasCredential, parseBinding, parseSlug, repoPaths, type BotTool, type BotManifest, type PlanRequest } from '../core/model.ts'
-import type { ItemStatus, StatusSnapshot } from '../protocol.ts'
+import { atom, Button, Card, Checkbox, Collapsible, Row, Heading, Input, read, Select, set, Stack, Switch, Text, update } from 'orca'
+import { hasCredential, parseBinding, parseRepoUrl, parseSlug, repoPaths, type BotTool, type BotManifest, type BotManifestDraft, type PlanRequest } from '../core/model.ts'
+import type { ItemStatus, LocalBotSummary, StatusSnapshot } from '../protocol.ts'
 import { Paged, short, stateLabel } from './common.tsx'
 
 type Mode = 'save' | 'restore'
@@ -24,7 +24,7 @@ const drafts = atom<Record<string, Draft>>({})
 export function choices(status: StatusSnapshot, mode: Mode) {
   function group(items: ItemStatus[], bot: boolean) {
     return items.filter(item => mode === 'save' ? item.orcaId : item.slug).map(item => {
-      // T1 omits the binding. Accept a validated source when available, otherwise ask.
+      // Require a deliberate choice if a saved binding cannot be verified.
       const binding = bot && item.slug && 'source' in item
         ? parseBinding({ schemaVersion: 1, slug: item.slug, source: item.source }) : null
       const source = binding?.ok ? binding.value.source : null
@@ -172,79 +172,88 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
 }
 
 type Share = {
-  botId: string
   projectId: string
-  /** null until typed over, so the suggestions for the chosen bot and project are used. */
   slug: string | null
   baseRef: string | null
   purpose: string
   replace: boolean
 }
-export const share = atom<Share>({ botId: '', projectId: '', slug: null, baseRef: null, purpose: '', replace: false })
+const initial: Share = { projectId: '', slug: null, baseRef: null, purpose: '', replace: false }
+const share = atom(initial)
 
-/** What the sharing form holds, or null until both a bot and a project are chosen. */
-function sharing(status: StatusSnapshot) {
-  const draft = read(share)
-  const bot = status.localBots?.find(item => item.orcaBotId === draft.botId)
-  const project = status.localProjects?.find(item => item.orcaRepoId === draft.projectId)
-  if (!bot || !project) return null
-  const slug = draft.slug ?? bot.suggestedSlug
-  const baseRef = draft.baseRef ?? project.baseRef ?? 'main'
-  return { draft, bot, project, slug, baseRef }
+export function resetShare() {
+  set(share, initial)
 }
 
-export function publishRequest(status: StatusSnapshot): Extract<PlanRequest, { kind: 'publish-blueprint' }> | null {
-  const form = sharing(status)
-  if (!form) return null
-  const { draft, bot, project, slug, baseRef } = form
-  return {
-    kind: 'publish-blueprint', projectRepoUrl: project.repoUrl, baseRef: baseRef.trim(), botSlug: slug,
-    // The worker checks the online branch and keeps settings it already shares unless replaceSettings is true.
-    bot: { orcaBotId: bot.orcaBotId, replaceSettings: draft.replace, manifest: {
-      schemaVersion: 1, slug, name: bot.name, agent: bot.agent, purpose: draft.purpose.trim() || null,
-      model: null, effort: null, codeWork: null, questions: null, tools: []
-    } }
-  }
-}
-
-export function ShareBot({ status, disabled, preview }: {
-  status: StatusSnapshot; disabled: boolean; preview: () => void
+export function SyncBot({ status, bot, disabled, blocked, preview, settings }: {
+  status: StatusSnapshot; bot: LocalBotSummary; disabled: boolean; blocked: boolean
+  preview: (request: PlanRequest) => void; settings: () => void
 }) {
-  const bots = status.localBots ?? []
-  const projects = status.localProjects ?? []
   const draft = read(share)
-  const form = sharing(status)
   const change = (patch: Partial<Share>) => update(share, old => ({ ...old, ...patch }))
-  const validSlug = !form || parseSlug(form.slug).ok
+  const projects = status.localProjects ?? []
+  // Keep the private option distinct even if Orca supplies a matching project ID.
+  let backupKey = ':private'
+  while (projects.some(item => item.orcaRepoId === backupKey)) backupKey += ':'
+  const options = projects.map(project => ({ value: project.orcaRepoId, label: short(project.name, 200) }))
+  const url = status.settings.privateRepoUrl
+  if (url) {
+    const parsed = parseRepoUrl(url)
+    const name = parsed.ok ? parsed.value.replace(/\/$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '') : null
+    options.unshift({ value: backupKey, label: 'Private backup' + (name ? ' · ' + short(name, 200) : '') })
+  }
+  const selected = options.find(option => option.value === draft.projectId) ?? options[0]
+  const project = projects.find(item => item.orcaRepoId === selected?.value)
+  const saved = status.bots.find(item => item.orcaId === bot.orcaBotId && item.slug)
+  const slug = project ? draft.slug ?? bot.suggestedSlug : saved?.slug ?? bot.suggestedSlug
+  const baseRef = draft.baseRef ?? project?.baseRef ?? 'main'
+  const validSlug = parseSlug(slug).ok
+  const name = short(bot.name, 200)
+  const manifest: BotManifestDraft = {
+    schemaVersion: 1, slug, name: bot.name, agent: bot.agent, purpose: project ? draft.purpose.trim() || null : null,
+    model: null, effort: null, codeWork: null, questions: null, tools: []
+  }
   return <Stack>
-    <Heading level={3}>Share a bot in a project</Heading>
-    {!bots.length || !projects.length ? <Text muted>{bots.length
-      ? 'To share a bot, first add a project with an online Git repository to Orca. Then check status.'
-      : projects.length ? 'To share a bot, first create one in Orca. Then check status.'
-      : 'To share a bot, you need a bot and a project with an online Git repository in Orca.'}</Text> : <Stack>
-      <Text>Add a bot’s instructions, skills and settings to a project. You do not need a private backup repository.</Text>
-      <Select label="Bot" placeholder="Choose a bot" value={draft.botId}
-        options={bots.map(bot => ({ value: bot.orcaBotId, label: short(bot.name, 200) + ' · ' + short(bot.agent, 200) }))}
-        onChange={botId => change({ botId, slug: null, purpose: '', replace: false })}/>
-      <Select label="Project" placeholder="Choose a project" value={draft.projectId}
-        options={projects.map(project => ({ value: project.orcaRepoId,
-          label: short(project.name, 200) + (project.baseRef ? ' · ' + short(project.baseRef, 200) : '') }))}
-        onChange={projectId => change({ projectId, baseRef: null, replace: false })}/>
-      {form && <Stack>
-        <Input label="Project branch" maxLength={200} value={form.baseRef}
+    <Text muted>Bot</Text>
+    <Heading level={3}>{name}</Heading>
+    {selected ? <Select label="Project" value={selected.value} options={options} disabled={disabled}
+      onChange={projectId => set(share, { ...initial, projectId })}/>
+      : <Text muted>To share a bot, first add a project with an online Git repository to Orca.</Text>}
+    {selected?.value === backupKey && (!status.repo
+      ? <Button disabled={disabled} onPress={settings}>Finish setup</Button>
+      : <Stack>
+        <Row wrap>
+          <Button icon="upload" disabled={disabled || blocked || !!saved && !saved.source}
+            onPress={() => preview({ kind: 'save', projects: [], bots: [{
+              orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
+              manifest: saved ? null : manifest
+            }] })}>Save {name}</Button>
+          <Button icon="download" disabled={disabled || blocked || !saved}
+            onPress={() => preview({ kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null })}>
+            Restore {name}
+          </Button>
+        </Row>
+        {!saved && <Text muted>First save uses Orca defaults.</Text>}
+      </Stack>)}
+    {project && <Stack>
+      <Button icon="upload" disabled={disabled || !validSlug || !baseRef.trim()}
+        onPress={() => preview({ kind: 'publish-blueprint', projectRepoUrl: project.repoUrl,
+          baseRef: baseRef.trim(), botSlug: slug,
+          bot: { orcaBotId: bot.orcaBotId, replaceSettings: draft.replace, manifest }
+        })}>Share {name}</Button>
+      <Collapsible title="Options">
+        <Input label="Project branch" maxLength={200} value={baseRef}
           onChange={baseRef => change({ baseRef, replace: false })}/>
-        <Input label="Short name" maxLength={64} value={form.slug} invalid={!validSlug}
+        <Input label="Short name" maxLength={64} value={slug} invalid={!validSlug}
           onChange={slug => change({ slug, replace: false })}/>
         {!validSlug && <Text tone="warning">Use lowercase letters, numbers and single hyphens.</Text>}
         <Input label="Purpose (optional)" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
         <Text muted>Leave it blank to keep the purpose already shared. For a new bot, Menagerie fills it in from SOUL.md, or from the bot’s name.</Text>
         <Switch label="Replace saved settings" checked={draft.replace} onChange={replace => change({ replace })}/>
         {draft.replace
-          ? <Text tone="warning">If the project already shares this bot, its agent becomes {short(form.bot.agent, 200)}. Its model, effort, work choices and tools are reset.</Text>
+          ? <Text tone="warning">If the project already shares this bot, its agent becomes {short(bot.agent, 200)}. Its model, effort, work choices and tools are reset.</Text>
           : <Text muted>If the project already shares this bot, its settings and tools stay the same.</Text>}
-      </Stack>}
-      <Button icon="upload" disabled={disabled || !form || !validSlug || !form.baseRef.trim()}
-        onPress={preview}>Preview publish</Button>
+      </Collapsible>
     </Stack>}
   </Stack>
 }

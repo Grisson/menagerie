@@ -33,7 +33,7 @@ export function SettingsForm({ fields, disabled, change, save }: {
 }
 
 export function PrivateBackupNotice({ disabled, openSettings }: {
-  disabled: boolean; openSettings: () => void
+  disabled: boolean; openSettings?: () => void
 }) {
   return <Card>
     <Row wrap justify="between">
@@ -42,7 +42,7 @@ export function PrivateBackupNotice({ disabled, openSettings }: {
     </Row>
     <Text>Set a private backup repo URL in Settings to back up or restore your bots and projects.</Text>
     <Text muted>Optional. You can still share and import bots in projects without a private backup repo.</Text>
-    <Button icon="settings" disabled={disabled} onPress={openSettings}>Open Settings</Button>
+    {openSettings && <Button icon="settings" disabled={disabled} onPress={openSettings}>Open Settings</Button>}
   </Card>
 }
 
@@ -67,7 +67,7 @@ export function Connection({ status, visibility, target }: {
     </Stack> : target ? <Text>{target}</Text> :
       <Text>Check the private backup repo URL on the Settings tab.</Text>}
     {access === 'public' && <Problem message="Choose a private repository on the Settings tab before syncing."/>}
-    {access === 'unknown' && <Text tone="warning">Check your connection and try Check Status again.</Text>}
+    {access === 'unknown' && <Text tone="warning">Check your connection and try Check setup again.</Text>}
     {visibility?.detail && <Text muted>{safeMessage(visibility.detail)}</Text>}
   </Card>
 }
@@ -121,7 +121,8 @@ export function Drift({ status }: { status: StatusSnapshot }) {
   const items = [...status.projects, ...status.bots]
   const changed = items.filter(item => item.state !== 'in_sync')
   return <Stack>
-    <Heading level={3}>{status.projects.length} {status.projects.length === 1 ? 'project' : 'projects'} · {status.bots.length} {status.bots.length === 1 ? 'bot' : 'bots'}</Heading>
+    <Heading level={3}>Changes</Heading>
+    <Text>{status.projects.length} {status.projects.length === 1 ? 'project' : 'projects'} · {status.bots.length} {status.bots.length === 1 ? 'bot' : 'bots'}</Text>
     <Text>{!items.length ? 'No projects or bots found.' : changed.length
       ? changed.length + ' need attention' : 'Everything is up to date.'}</Text>
     <Paged id="drift" items={changed} render={page => page.map((item, i) =>
@@ -160,6 +161,7 @@ export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () =>
 
 export function SetupReport({ report }: { report: DoctorReport }) {
   return <Stack>
+    <Heading level={3}>System checks</Heading>
     <Text>Checked <RelativeTime at={report.checkedAt}/></Text>
     {!report.checks.length && <Text>No checks were reported.</Text>}
     <Paged id="checks" items={report.checks} render={page => page.map(check =>

@@ -1872,7 +1872,7 @@ test('v0.2.0: visible backup folder plans update-backup-folder for not_created/b
   for (const state of ['not_created', 'behind'] as const) {
     const expectedMode = state === 'behind' ? 'fast-forward' : 'clone'
 
-    // Connected repo + connect request (panel "Preview folder setup" / "Preview folder update").
+    // Connected repo + connect request (panel "Set up backup folder" / "Update backup folder").
     const connectPlan = await createPlan(
       baseInput({
         request: { kind: 'connect' },

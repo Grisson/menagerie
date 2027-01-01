@@ -14,7 +14,7 @@ function expect(condition: unknown, detail: string) {
 }
 
 function clean(p: TestPanel) {
-  expect(!/I approve|I trust|Apply changes|Preview/.test(JSON.stringify(p.tree())), 'approval step shown')
+  expect(!/I (?:approve|trust)|Apply[ ]changes|Preview/.test(JSON.stringify(p.tree())), 'approval step shown')
   const issues = [...p.warnings, ...p.errors, ...p.refusals]
   expect(!issues.length, JSON.stringify(issues))
   p.unmount()

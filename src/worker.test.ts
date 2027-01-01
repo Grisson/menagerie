@@ -952,3 +952,25 @@ test('zero-action job succeeds with up-to-date message and leaves merge bases an
   assert.equal(readFileSync(soul, 'utf8'), beforeSoul)
   assert.equal(readFileSync(memory, 'utf8'), beforeMemory)
 })
+
+test('job.outcome redacts scanText tokens in blueprint tool warnings and never persists them', async t => {
+  const { overrides, apply, worker, host, git, root, checkout } = await setup(t)
+  const npmToken = ['npm', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  mkdirSync(join(checkout, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(checkout, '.menagerie/bots/fern/bot.json'), JSON.stringify({
+    ...manifest, model: null, effort: null,
+    tools: [{ kind: 'command', name: 'pkg', command: `npx pkg ${npmToken}` }]
+  }))
+  writeFileSync(join(checkout, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(checkout, 'add', '--all')
+  git(checkout, 'commit', '-m', 'Add blueprint with npm token tool')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null })
+  const job = await apply({ kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' })
+  assert.ok(job.outcome?.warnings.includes('Sensitive details hidden.'), JSON.stringify(job.outcome))
+  const serialized = JSON.stringify([job, worker.posts, worker.logs, host.data().storage.job])
+  assert.equal(serialized.includes(npmToken), false)
+})

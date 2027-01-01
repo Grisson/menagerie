@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { mkdir } from 'node:fs/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createJournal } from './adapters/files/journal.ts'
-import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
+import { hasCredential, JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
   type JobOutcome, type JobRecord, type PlanRequest } from './core/model.ts'
 import { normalizeAbsolutePath, type Platform } from './core/paths.ts'
 import { resolveCurrentBot } from './jobs/current-bot.ts'
@@ -12,6 +12,7 @@ import { bareBranch, prepare, type Prepared } from './jobs/plan.ts'
 import { checkCancelled, defaults, failure, readSettings, runtime, valid, type Dependencies, type Runtime } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
 import type { Reply } from './protocol.ts'
+import { scanText } from './security/scanner.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -23,26 +24,38 @@ declare module 'orca' {
 type Scope = { workspaceId: string; orcaBotId: string }
 
 const MAX_OUTCOME_ITEMS = 100
+const MAX_OUTCOME_TEXT = 500
+
+function safeOutcomeText(value: string, fallback = 'Sensitive details hidden.'): string {
+  const clean = hasCredential(value) || scanText('outcome', value).length > 0 ? fallback : value
+  return clean.length > MAX_OUTCOME_TEXT ? clean.slice(0, MAX_OUTCOME_TEXT - 1) + '…' : clean
+}
 
 function capStrings(items: readonly string[]): string[] {
-  if (items.length <= MAX_OUTCOME_ITEMS) return [...items]
-  return [...items.slice(0, MAX_OUTCOME_ITEMS - 1), `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more`]
+  const mapped = items.slice(0, items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1)
+    .map(item => safeOutcomeText(item))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more`]
 }
 
 function capProblems(items: readonly { path: string; message: string }[]): { path: string; message: string }[] {
-  if (items.length <= MAX_OUTCOME_ITEMS) return items.map(({ path, message }) => ({ path, message }))
-  return [
-    ...items.slice(0, MAX_OUTCOME_ITEMS - 1).map(({ path, message }) => ({ path, message })),
-    { path: 'summary', message: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }
-  ]
+  const limit = items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1
+  const mapped = items.slice(0, limit).map(({ path, message }) => ({
+    path: safeOutcomeText(path, '[redacted]'),
+    message: safeOutcomeText(message)
+  }))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, { path: 'summary', message: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }]
 }
 
 function capSteps(items: readonly { botSlug: string | null; summary: string }[]): { botSlug: string | null; summary: string }[] {
-  if (items.length <= MAX_OUTCOME_ITEMS) return items.map(({ botSlug, summary }) => ({ botSlug, summary }))
-  return [
-    ...items.slice(0, MAX_OUTCOME_ITEMS - 1).map(({ botSlug, summary }) => ({ botSlug, summary })),
-    { botSlug: null, summary: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }
-  ]
+  const limit = items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1
+  const mapped = items.slice(0, limit).map(({ botSlug, summary }) => ({
+    botSlug,
+    summary: safeOutcomeText(summary)
+  }))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, { botSlug: null, summary: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }]
 }
 
 function subjectOf(prepared: Prepared, scope: Scope | null): string | null {
@@ -286,7 +299,8 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       if (scope && !resolvesTo(prepared, scope)) {
         throw new MenagerieError('conflict', 'This backup does not belong to the selected bot.')
       }
-      const subject = subjectOf(prepared, scope)
+      const rawSubject = subjectOf(prepared, scope)
+      const subject = rawSubject ? safeOutcomeText(rawSubject, '[redacted]') : null
       if (prepared.plan.conflicts.length > 0) {
         job.outcome = {
           subject,
@@ -322,11 +336,12 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         await writes
         if (persistenceError) throw persistenceError
         const warnings = note ? [...prepared.plan.warnings, note] : prepared.plan.warnings
+        const folderSkipped = Boolean(prepared.effects.backupFolderUpdate && note)
         const steps = prepared.plan.actions
           .filter(action => action.needsUser)
           .map(action => ({ botSlug: action.botSlug, summary: action.summary }))
         const changes = prepared.plan.actions
-          .filter(action => !action.needsUser)
+          .filter(action => !action.needsUser && !(folderSkipped && action.kind === 'update-backup-folder'))
           .map(action => action.summary)
         const outcome: JobOutcome = {
           subject,

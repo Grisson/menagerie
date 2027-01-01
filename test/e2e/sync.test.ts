@@ -494,7 +494,7 @@ test('secrets stop a save wherever they are, and are never repeated', async t =>
   await a.apply(saveBot())
 })
 
-test('a public repository is refused, also when it becomes public later', async t => {
+test('a public repository is refused, also when it becomes public mid-job before push', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
   a.addBot({ 'SOUL.md': SOUL, 'MEMORY.md': MEMORY })
@@ -507,7 +507,17 @@ test('a public repository is refused, also when it becomes public later', async 
   await expectPublic(CONNECT)
   a.state.visibility = 'private'
   await a.apply(CONNECT)
-  a.state.visibility = 'public'
+  // Flip visibility to public after prepare() passes, right before store.publish() pushes.
+  let flipped = false
+  a.state.before = request => {
+    if (!flipped && request.args.includes('commit-tree')) {
+      flipped = true
+      a.state.visibility = 'public'
+    }
+  }
+  await expectPublic(saveBot())
+  assert.equal(flipped, true)
+  a.state.before = null
   await expectPublic(saveBot())
   assert.equal(world.refs(PRIVATE), '')
 })
@@ -946,6 +956,7 @@ test('a visible edit during the private push leaves Save successful', async t =>
   const job = await a.apply(saveBot())
   assert.ok(duringPush)
   assert.match(job.progress!.message, /Backup folder left alone/)
+  assert.equal(job.outcome?.changes.some(item => /backup folder/i.test(item)), false, JSON.stringify(job.outcome?.changes))
   assert.deepEqual(fingerprint(path), duringPush)
   assert.ok(world.files(PRIVATE).includes('bots/fern/blueprint/bot.json'))
 })
@@ -1074,7 +1085,25 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
   await a.refused(publishRequest)
   rmSync(join(a.folder, 'skills/watering/MEMORY.md'))
 
-  // 4) Direct publish publishes PR branch via managed clone, leaves dirty checkout untouched,
+  // 4) Remote base branch moving mid-job fails with plan_stale and pushes nothing.
+  const other = world.clone(TEAPOT, join(world.root, 'other-mover'))
+  let lsRemotes = 0
+  let movedMidJob = false
+  a.state.before = request => {
+    if (request.args.includes('ls-remote') && request.args.includes(TEAPOT) && ++lsRemotes === 2) {
+      movedMidJob = true
+      write(other, { 'moved.txt': 'upstream change\n' })
+      world.commit(other, 'Move main')
+    }
+  }
+  const staleBase = await a.finish(value(await a.runJob(publishRequest)))
+  assert.equal(movedMidJob, true)
+  assert.equal(staleBase.status, 'failed')
+  assert.equal(staleBase.error?.code, 'plan_stale')
+  assert.deepEqual(staleBase.publications, [])
+  a.state.before = null
+
+  // 5) Direct publish publishes PR branch via managed clone, leaves dirty checkout untouched,
   //    excludes MEMORY.md / memory/*, writes zero private repo refs, and records PR URL.
   const job = await a.apply(publishRequest)
   assert.equal(job.kind, 'publish-blueprint')
@@ -1098,8 +1127,7 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
   assert.equal(world.refs(PRIVATE), '')
   assert.deepEqual(fingerprint(checkout), checkoutBefore)
 
-  // 5) Merge the PR; an unrelated bot trying to publish under slug "fern" is blocked, while Fern updates cleanly!
-  const other = world.clone(TEAPOT, join(world.root, 'other-mover'))
+  // 6) Merge the PR; an unrelated bot trying to publish under slug "fern" is blocked, while Fern updates cleanly!
   world.git(other, 'fetch', 'origin')
   world.git(other, 'merge', '--quiet', '--no-ff', '-m', 'Merge Fern blueprint', 'origin/' + branch)
   world.git(other, 'push', '--quiet', 'origin', 'HEAD:main')

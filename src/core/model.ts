@@ -884,12 +884,14 @@ const errorCheck = object<ErrorInfo>({
   retryable: bool
 })
 
+const outcomeText = text(wellFormed, maxLength(500))
+
 const jobOutcomeCheck = object<JobOutcome>({
-  subject: nullable(document),
-  problems: array(object({ path: document, message: document })),
-  warnings: array(document),
-  steps: array(object({ botSlug: nullable(slug), summary: document })),
-  changes: array(document)
+  subject: nullable(outcomeText),
+  problems: array(object({ path: outcomeText, message: outcomeText })),
+  warnings: array(outcomeText),
+  steps: array(object({ botSlug: nullable(slug), summary: outcomeText })),
+  changes: array(outcomeText)
 })
 
 const jobCheck = object<JobRecord>(

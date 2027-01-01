@@ -461,6 +461,7 @@ test('job records keep their status and fields consistent', () => {
   assert.deepEqual(value(model.parseJob(legacyV030)), { ...legacyV030, outcome: null })
   rejects(model.parseJob({ ...done, outcome: 'invalid' }), '$.outcome')
   rejects(model.parseJob({ ...done, outcome: { ...withOutcome.outcome, steps: [{ botSlug: '../bad', summary: 'x' }] } }), '$.outcome.steps[0].botSlug')
+  rejects(model.parseJob({ ...done, outcome: { ...withOutcome.outcome, warnings: ['a'.repeat(501)] } }), '$.outcome.warnings[0]')
   rejects(model.parseJob({ ...job, finishedAt: 3000 }), '$.finishedAt')
   rejects(model.parseJob({ ...done, finishedAt: null }), '$.finishedAt')
   rejects(model.parseJob({ ...done, childPid: 4321 }), '$.childPid')

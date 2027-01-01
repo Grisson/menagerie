@@ -5,6 +5,7 @@ import type { BotBlueprint, BotTool } from '../../core/model.ts'
 import type { GitRunner, OrcaRepo } from '../../core/ports.ts'
 import { remotesEqual } from '../../core/remotes.ts'
 import type { ProjectBlueprintSummary } from '../../protocol.ts'
+import { scanText } from '../../security/scanner.ts'
 import { allowedPaths, readBlueprintFiles } from './files.ts'
 import type { RepoFile } from './files.ts'
 import { UNTRACKED } from './repo.ts'
@@ -111,9 +112,11 @@ export async function readProjectBlueprint(input: Source & { botSlug: string }):
 
 function summarizeTool(tool: BotTool): string {
   if (tool.kind === 'command') {
-    return hasCredential(tool.command) ? `${tool.name} (command hidden)` : `${tool.name}: ${tool.command}`
+    return hasCredential(tool.command) || scanText('tool', tool.command).length > 0
+      ? `${tool.name} (command hidden)` : `${tool.name}: ${tool.command}`
   }
-  return hasCredential(tool.url) ? `${tool.name} (URL hidden)` : `${tool.name}: ${tool.url}`
+  return hasCredential(tool.url) || scanText('tool', tool.url).length > 0
+    ? `${tool.name} (URL hidden)` : `${tool.name}: ${tool.url}`
 }
 
 /** Only registered local checkouts are scanned. No network fallback or reads of uncommitted files. */

@@ -180,3 +180,19 @@ test('unsafe bots are rejected independently, including links stored in the Git 
   await assert.rejects(readProjectBlueprint({ ...input, baseRef: '--help' }))
   await assert.rejects(readProjectBlueprint({ ...input, repoUrl: repoUrl + '-other' }), /does not match/)
 })
+
+test('listProjectBlueprints redacts tool commands matching scanText tokens', async t => {
+  const { add, commit, project, runner } = setup(t)
+  const folder = add('otto')
+  const npmToken = ['npm', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  writeFileSync(join(folder, 'bot.json'), JSON.stringify({
+    schemaVersion: 1, slug: 'otto', name: 'Reviewer', agent: 'codex', purpose: 'Review code.',
+    codeWork: null, effort: null, questions: null, model: null,
+    tools: [{ kind: 'command', name: 'review', command: `npx review ${npmToken}` }]
+  }))
+  commit()
+  const list = await listProjectBlueprints({ projects: [project], runner })
+  assert.equal(list.length, 1)
+  assert.deepEqual(list[0]!.tools, ['review (command hidden)'])
+  assert.equal(JSON.stringify(list).includes(npmToken), false)
+})

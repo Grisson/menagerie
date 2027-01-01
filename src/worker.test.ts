@@ -28,7 +28,8 @@ function value<T>(result: Reply<T>) {
   return result.value
 }
 
-async function setup(t: TestContext, previous?: JobRecord, failRecovery = false, legacyBackup = false) {
+async function setup(t: TestContext, previous?: JobRecord, failRecovery = false, legacyBackup = false,
+  legacy: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'menagerie-worker-'))
   const userData = join(root, 'data')
   const botsRoot = join(root, 'bots')
@@ -85,7 +86,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
   } }
   if (previous) await createJournal(userData, 'old').saveJob(previous)
   const host = mockHost({ settings: { privateRepoUrl: repoUrl,
-    backupParentDir: legacyBackup ? root : '', orcaCliPath: process.execPath },
+    backupParentDir: legacyBackup ? root : '', orcaCliPath: process.execPath, ...legacy },
     storage: previous ? { job: previous } : {} })
   const overrides: Record<string, string | null> = {}
   const worker = await mountWorker({ default: orca => register({ ...orca,
@@ -172,6 +173,41 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
   return { overrides, worker, host, state, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
     base, folder, botsRoot }
 }
+
+test('migration preserves valid settings and reports a bad legacy folder until corrected', async t => {
+  const { worker, host, root } = await setup(t, undefined, false, false, { backupParentDir: 'Backups' })
+  const expected = { privateRepoUrl: repoUrl, backupParentDir: null, orcaCliPath: process.execPath }
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, expected)
+  assert.deepEqual(host.data().storage.settings, expected)
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.backupParentDir'])
+  const blocked = await worker.request('plan.create', connect)
+  assert.ok(!blocked.ok && blocked.error.code === 'invalid_input')
+  value(await worker.request('settings.save', { ...expected, backupParentDir: root }))
+  const fixed = value(await worker.request('status.get'))
+  assert.deepEqual(fixed.settingsIssues, [])
+  assert.deepEqual(fixed.settings, { ...expected, backupParentDir: root })
+})
+
+test('migration drops a credential-bearing URL without losing valid paths or echoing the secret', async t => {
+  const { worker, host, root } = await setup(t, undefined, false, true, {
+    privateRepoUrl: 'https://me:neverEchoThis@example.com/repo'
+  })
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, { privateRepoUrl: null, orcaCliPath: process.execPath, backupParentDir: root })
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.privateRepoUrl'])
+  assert.doesNotMatch(JSON.stringify([snapshot, host.data().storage, worker.logs]), /neverEchoThis/)
+})
+
+test('migration rejects unsafe legacy paths without dropping the private repo', async t => {
+  const { worker, host } = await setup(t, undefined, false, false, {
+    backupParentDir: '~/../backup', orcaCliPath: '~/token=neverEchoThis'
+  })
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, { privateRepoUrl: repoUrl, orcaCliPath: null, backupParentDir: null })
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.backupParentDir', '$.orcaCliPath'])
+  assert.doesNotMatch(JSON.stringify([snapshot, host.data().storage, worker.logs]), /neverEchoThis/)
+})
 
 test('panel settings migrate, validate without leaking credentials and invalidate approvals', async t => {
   const { worker, host, preview, root } = await setup(t, undefined, false, true)

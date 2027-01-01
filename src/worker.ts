@@ -131,11 +131,12 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         }
       }
       const previous = await readSettings(orca)
-      if (!previous.ok || previous.value.privateRepoUrl !== parsed.value.privateRepoUrl ||
-          previous.value.backupParentDir !== parsed.value.backupParentDir) {
+      if (previous.settingsIssues.length || previous.settings.privateRepoUrl !== parsed.value.privateRepoUrl ||
+          previous.settings.backupParentDir !== parsed.value.backupParentDir) {
         await orca.storage.set('confirmedPrivate', [])
       }
       await orca.storage.set('settings', parsed.value)
+      if (previous.settingsIssues.length) await orca.storage.set('invalidLegacyFields', [])
       preview = null
       return parsed.value
     })

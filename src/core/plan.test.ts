@@ -1425,6 +1425,48 @@ test('N1: restore emits a conflict instead of cloning when target folder was not
   assert.match(res.plan.conflicts[0]!.message, /not inspected/)
 })
 
+const staleProjectState: LocalState = {
+  schemaVersion: SCHEMA_VERSION, lastSyncedCommit: COMMIT_A, lastSyncedAt: 1000, bots: [],
+  projects: [{ slug: 'teapot', orcaRepoId: 'removed', path: '/old/teapot' }]
+}
+
+test('restore reuses a verified checkout registered under a new ID and refuses ambiguity', async () => {
+  const repo: OrcaRepo = { id: 'new', name: 'Teapot', path: '/moved/tea', kind: 'git',
+    remoteUrl: teapotProject().repoUrl }
+  const input = baseInput({
+    request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [], cloneRoot: null },
+    localState: staleProjectState, orcaRepos: [repo],
+    existingFolders: { [repo.path]: { exists: true, isEmpty: false, isGitRepo: true, remoteUrl: repo.remoteUrl } }
+  })
+  const reused = await createPlan(input)
+  assert.deepEqual(reused.plan.conflicts, [])
+  assert.deepEqual(reused.plan.actions, [])
+  assert.deepEqual(reused.effects.projectClones, [])
+  assert.deepEqual(reused.effects.projectRegistrations, [])
+
+  const mismatch = await createPlan({ ...input, existingFolders: {
+    [repo.path]: { exists: true, isEmpty: false, isGitRepo: true, remoteUrl: 'https://github.com/acme/other.git' }
+  } })
+  assert.match(mismatch.plan.conflicts[0]!.message, /different Git remote/)
+  const ambiguous = await createPlan({ ...input, orcaRepos: [repo, { ...repo, id: 'second', path: '/other' }] })
+  assert.match(ambiguous.plan.conflicts[0]!.message, /Multiple Orca projects/)
+})
+
+test('restore previews and clones at the chosen destination after a registration disappears', async () => {
+  const request = { kind: 'restore' as const, projectSlugs: ['teapot'], botSlugs: [], cloneRoot: '/new' }
+  const input = baseInput({ request, localState: staleProjectState,
+    existingFolders: { '/new/teapot': { exists: false, isEmpty: true, isGitRepo: false, remoteUrl: null } }
+  })
+  const { plan, effects } = await createPlan(input)
+  assert.deepEqual(plan.conflicts, [])
+  assert.deepEqual(plan.actions.map(action => action.paths), [['/new/teapot'], ['/new/teapot']])
+  assert.equal(effects.projectClones[0]!.targetPath, '/new/teapot')
+  assert.equal(effects.projectRegistrations[0]!.targetPath, '/new/teapot')
+  const missing = await createPlan({ ...input, request: { ...request, cloneRoot: null } })
+  assert.match(missing.plan.conflicts[0]!.message, /Choose a folder/)
+  assert.deepEqual(missing.effects.projectClones, [])
+})
+
 test('N2: restore emits a conflict when Orca registered repo moved away from LocalState targetPath', async () => {
   const localState: LocalState = {
     schemaVersion: SCHEMA_VERSION,

@@ -47,7 +47,10 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   if (standalone) {
     const issue = r.settingsIssues.find(item => item.path === '$.orcaCliPath')
     if (issue) throw new MenagerieError('invalid_input', issue.message)
-  } else if (!url) throw new MenagerieError('not_configured', 'Check the private repository URL and settings.')
+  } else {
+    if (!url) throw new MenagerieError('not_configured', 'Check the private repository URL and settings.')
+    if (r.settingsIssues.length) throw new MenagerieError('invalid_input', r.settingsIssues[0].message)
+  }
   const confirm = !standalone && !!url && await r.privacy(url)
   let repoStatus = standalone ? null : await store.status()
   if (!standalone && !repoStatus && request.kind !== 'connect') throw new MenagerieError('not_configured', 'Connect first.')

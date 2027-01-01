@@ -345,7 +345,7 @@ export function resolveWithinRoot(
 }
 
 /**
- * Prefers a saved path, then a unique Orca remote match, before falling back to
+ * Prefers a still-registered saved path, then a unique Orca remote match, before falling back to
  * `projectsRoot + project.directory` with native OS separators and containment enforcement.
  */
 export function resolveProjectPath(input: {
@@ -358,7 +358,8 @@ export function resolveProjectPath(input: {
   requireOverrideContainment?: boolean
 }): ValidationResult<ResolvedProjectPath> {
   const homeDir = input.homeDir ?? null
-  const saved = input.localState?.projects.find((entry) => entry.slug === input.project.slug)
+  const saved = input.localState?.projects.find(entry => entry.slug === input.project.slug &&
+    (!input.orcaRepos || input.orcaRepos.some(repo => repo.id === entry.orcaRepoId)))
   const { repoUrl } = input.project
   const matches = !saved && repoUrl
     ? input.orcaRepos?.filter(repo => repo.remoteUrl && remotesEqual(repo.remoteUrl, repoUrl)) ?? []

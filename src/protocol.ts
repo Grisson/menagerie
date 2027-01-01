@@ -47,9 +47,28 @@ export type ProjectBlueprintSummary = {
   installedLocally: boolean
 }
 
+export type LocalBotSummary = {
+  orcaBotId: string
+  name: string
+  agent: string
+  suggestedSlug: string
+}
+
+export type LocalProjectSummary = {
+  orcaRepoId: string
+  name: string
+  path: string
+  repoUrl: string
+  baseRef: string | null
+}
+
 export type StatusSnapshot = {
   backupFolder: BackupFolderStatus | null
   projectBlueprints: readonly ProjectBlueprintSummary[]
+  /** Local Orca bots on this computer, populated even without a private repository. */
+  localBots?: readonly LocalBotSummary[]
+  /** Registered Orca Git projects with safe remote URLs, populated even without a private repository. */
+  localProjects?: readonly LocalProjectSummary[]
   /** Problems with the plugin's settings. */
   settingsIssues: ValidationIssue[]
   /** null until a private repository is connected. */

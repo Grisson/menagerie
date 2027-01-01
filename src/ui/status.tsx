@@ -25,7 +25,7 @@ export function Connection({ status, visibility, target }: {
       {lastSyncedAt === null ? <Text muted>Never synced</Text>
         : <Text muted>Last synced <RelativeTime at={lastSyncedAt}/></Text>}
     </Stack> : target ? <Text>{target}</Text> :
-      <Text>{status.projectBlueprints.length > 0 && 'You only need this to back up your own bots. You can import the bot blueprints below without it. '}In Menagerie settings, enter your Private repository URL and Projects folder. Leave passwords and tokens out of the URL. Then check status.</Text>}
+      <Text>You only need this to back up your own setup. Sharing and importing bots works without it. In Menagerie settings, enter your Private repository URL and Projects folder. Leave passwords and tokens out of the URL. Then check status.</Text>}
     {access === 'public' && <Problem message="Choose a private repository in Menagerie settings before syncing."/>}
     {access === 'unknown' && <Text tone="warning">Check your connection and try Check Status again.</Text>}
     {visibility?.detail && <Text muted>{safeMessage(visibility.detail)}</Text>}
@@ -97,7 +97,9 @@ export function Drift({ status }: { status: StatusSnapshot }) {
 export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () => void; cancelling: boolean }) {
   const p = job.progress
   const label = {
-    connect: 'Connection', save: 'Save', restore: 'Restore', 'import-blueprint': 'Bot blueprint import'
+    connect: 'Connection', save: 'Save', restore: 'Restore',
+    'import-blueprint': 'Bot blueprint import',
+    'publish-blueprint': 'Bot blueprint publish'
   }[job.kind]
   const state = { running: 'in progress', succeeded: 'complete', failed: 'failed',
     cancelled: 'cancelled', interrupted: 'interrupted' }[job.status]

@@ -64,7 +64,8 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
   const calls: string[][] = []
   const state = { busy: false, visibility: 'auth_required', hold: false, agent: 'codex', failSet: false,
     otto: false, forgetError: 'No line in MEMORY.md states that fact. Pass its words as the line has them.',
-    failHeartbeat: false, largestWrite: 0 }
+    failHeartbeat: false, largestWrite: 0,
+    availableAgents: null as null | { agent: string; models: { id: string; resolvedModel?: string }[]; error?: string }[] }
   const real = createProcessRunner()
   const exec: ProcessRunner['exec'] = async (request, options) => {
     if (request.command === 'gh') return { exitCode: 0, stdout: Buffer.from('https://github.com/me/project/pull/7'), stderr: '' }
@@ -127,6 +128,9 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
         case 'bot memory':
           assert.equal(readFileSync(memory, 'utf8').includes('Forget this'), false)
           return JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: state.forgetError } })
+        case 'agent models':
+          if (state.availableAgents === null) throw new Error('Unexpected CLI command')
+          return reply(state.availableAgents)
         default: throw new Error('Unexpected CLI command')
       }
     }
@@ -201,10 +205,15 @@ test('private save, busy refusal, write before forget, manual work choices and i
   assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
   state.busy = false
   state.failSet = true
-  assert.equal((await apply(restore, 'failed')).error?.code, 'orca_cli_failed')
+  const failedLaunch = await apply(restore, 'failed')
+  assert.equal(failedLaunch.error?.code, 'orca_cli_failed')
+  assert.match(failedLaunch.error!.message, /agent "codex".*model "example"/)
+  // setBotLaunch runs before botFiles.write so local bot files remain byte-identical on failure.
+  assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
+  assert.equal(readFileSync(memory, 'utf8'), '- Remember\n- Forget this\n')
   const retry = (await preview(restore)).plan.actions
   assert.deepEqual(retry.map(item => [item.id, item.needsUser]),
-    [['configure-bot:fern', false], ['work-choices:fern', true]])
+    [['configure-bot:fern', false], ['work-choices:fern', true], ['write-bot-files:fern', false]])
   assert.equal(retry[1].summary,
     'In Bot Settings for "Fern", turn off "Use worker agents" and turn off "Track tasks and questions".')
   state.failSet = false
@@ -477,4 +486,189 @@ test('direct import rejects an invalid CLI path and unregistered sources', async
   overrides.orcaCliPath = process.execPath
   const missing = await worker.request('plan.create', request)
   assert.ok(!missing.ok && missing.error.code === 'conflict')
+})
+
+test('doctor reports installed agents and restore preview blocks missing agents or models', async t => {
+  const { apply, preview, worker, state } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  state.availableAgents = [
+    { agent: 'claude', models: [{ id: 'claude-opus-5-6', resolvedModel: 'claude-opus-5-6' }] },
+    { agent: 'copilot', models: [], error: 'Model list unavailable' }
+  ]
+  const checks = value(await worker.request('doctor.run')).checks
+  const agentsCheck = checks.find(check => check.id === 'agents')
+  assert.ok(agentsCheck)
+  assert.equal(agentsCheck.label, 'Installed agents')
+  assert.equal(agentsCheck.result, 'ok')
+  assert.equal(agentsCheck.detail, 'claude, copilot')
+
+  // Restore preview blocks missing agent ("codex" not in availableAgents).
+  const missingAgent = await preview(restore)
+  assert.ok(missingAgent.plan.conflicts.some(c => /Agent "codex"/.test(c.message)))
+  assert.equal(missingAgent.plan.actions.length, 0)
+
+  // Adding codex with different models blocks unavailable model ("example").
+  state.availableAgents.push({ agent: 'codex', models: [{ id: 'gpt-5-codex' }] })
+  const missingModel = await preview(restore)
+  assert.ok(missingModel.plan.conflicts.some(c => /Model "example".*agent "codex"/.test(c.message)))
+  assert.equal(missingModel.plan.actions.length, 0)
+
+  // Adding the expected model unblocks preview.
+  state.availableAgents[2].models.push({ id: 'example' })
+  const okPlan = await preview(restore)
+  assert.deepEqual(okPlan.plan.conflicts, [])
+})
+
+test('status exposes localBots and localProjects without privateRepoUrl and publish-blueprint validates CLI path', async t => {
+  const { overrides, worker, git, root, checkout } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  const snapshot = value(await worker.request('status.get'))
+  assert.equal(snapshot.repo, null)
+  assert.deepEqual(snapshot.localBots, [{ orcaBotId: 'bot1', name: 'Fern', agent: 'codex', suggestedSlug: 'fern' }])
+  assert.deepEqual(snapshot.localProjects, [{
+    orcaRepoId: 'repo1', name: 'Project', path: checkout, repoUrl: workspace, baseRef: 'main'
+  }])
+
+  overrides.orcaCliPath = 'relative'
+  const invalid = await worker.request('plan.create', {
+    kind: 'publish-blueprint',
+    projectRepoUrl: workspace,
+    baseRef: 'main',
+    botSlug: 'fern',
+    bot: { orcaBotId: 'bot1', manifest: { ...manifest, purpose: null }, replaceSettings: false }
+  })
+  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+})
+
+test('publishing from a stale checkout keeps the model, effort and tools already on the remote branch', async t => {
+  const { apply, overrides, worker, git, root, checkout } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+
+  // Someone else shares Fern with their own settings. The local checkout never fetches it.
+  const shared: BotManifest = { ...manifest, tools: [{ kind: 'url', name: 'almanac', url: 'https://mcp.example.com/almanac' }] }
+  const other = join(root, 'other')
+  git(root, 'clone', workspace, other)
+  mkdirSync(join(other, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(other, '.menagerie/bots/fern/bot.json'), JSON.stringify(shared))
+  writeFileSync(join(other, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(other, 'add', '--all')
+  git(other, 'commit', '-m', 'Share Fern')
+  git(other, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  assert.deepEqual(value(await worker.request('status.get')).projectBlueprints, [])
+  const defaults = { ...manifest, purpose: null, model: null, effort: null, questions: null, codeWork: null, tools: [] }
+  const publish = (replaceSettings: boolean): PlanRequest => ({ kind: 'publish-blueprint', projectRepoUrl: workspace,
+    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest: defaults, replaceSettings } })
+  const published = (branch: string) =>
+    JSON.parse(git(join(root, 'project.git'), 'show', branch + ':.menagerie/bots/fern/bot.json'))
+
+  const same = value(await worker.request('plan.create', publish(false)))
+  assert.deepEqual([same.plan.conflicts, same.plan.actions], [[], []], 'nothing differs, so nothing is published')
+  mkdirSync(join(root, 'bots/local/skills/watering'), { recursive: true })
+  writeFileSync(join(root, 'bots/local/skills/watering/SKILL.md'), 'Water the driest plant first.\n')
+  const kept = await apply(publish(false))
+  assert.deepEqual(published(kept.publications[0].branch), shared)
+  const replaced = await apply(publish(true))
+  assert.deepEqual(published(replaced.publications[0].branch), { ...defaults, purpose: manifest.purpose })
+})
+
+test('setBotLaunch failure redacts secret-shaped model values in JobRecord and logs', async t => {
+  const { apply, git, root, state, worker, host } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  const secretModel = ['sk', 'ant', 'api03-1234567890abcdefghij'].join('-')
+  const other = join(root, 'other')
+  git(root, 'clone', repoUrl, other)
+  writeFileSync(
+    join(other, 'bots/fern/blueprint/bot.json'),
+    JSON.stringify({ ...manifest, model: secretModel })
+  )
+  git(other, 'commit', '-am', 'Secret-like model')
+  git(other, 'push')
+
+  state.failSet = true
+  const failed = await apply(restore, 'failed')
+  assert.equal(failed.error?.code, 'orca_cli_failed')
+  assert.match(failed.error!.message, /model "\[redacted\]"/)
+  const serialized = JSON.stringify([failed, worker.posts, worker.logs, host.data().storage])
+  assert.equal(serialized.includes(secretModel), false)
+})
+
+test('blocked preview after a merged workspace PR does not prematurely persist an adopted base', async t => {
+  const { apply, preview, git, root, checkout, base, soul, host } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+  await apply(connect)
+  const publish: PlanRequest = {
+    kind: 'save',
+    projects: [{ slug: 'project', orcaRepoId: 'repo1' }],
+    bots: [{ slug: 'fern', orcaBotId: 'bot1', manifest,
+      source: { kind: 'workspace', projectSlug: 'project', path: '.menagerie/bots/fern' } }]
+  }
+  const job = await apply(publish)
+  const beforeBase = base('fern')
+  const hostKey = Object.keys(host.data().storage).find(key => key.startsWith('host-'))!
+  const beforePending = JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints)
+
+  // Merge PR on remote, then put a secret in local SOUL.md so preview is blocked!
+  git(join(root, 'project.git'), 'update-ref', 'refs/heads/main', 'refs/heads/' + job.publications[0].branch)
+  const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  writeFileSync(soul, secret + '\n')
+  const blocked = await preview(publish)
+  assert.ok(blocked.plan.conflicts.some(c => c.message.includes('secret_detected')))
+  // Base on disk and pendingBlueprints in storage MUST remain unchanged by the blocked preview!
+  assert.equal(base('fern'), beforeBase)
+  assert.equal(
+    JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints),
+    beforePending
+  )
+})
+
+test('file-only restore keeps the same approval digest when availableAgents changes between preview and start', async t => {
+  const { apply, preview, start, finish, git, root, state, soul } = await setup(t)
+  await apply(connect)
+  await apply({
+    ...save,
+    bots: [{
+      slug: 'fern',
+      orcaBotId: 'bot1',
+      source: { kind: 'private' },
+      manifest: { ...manifest, model: null, effort: null }
+    }]
+  })
+  const other = join(root, 'other')
+  git(root, 'clone', repoUrl, other)
+  writeFileSync(join(other, 'bots/fern/blueprint/SOUL.md'), 'Updated file-only soul.\n')
+  git(other, 'commit', '-am', 'File-only update')
+  git(other, 'push')
+
+  state.availableAgents = []
+  const approved = await preview(restore)
+  assert.deepEqual(approved.plan.conflicts, [])
+  assert.ok(approved.plan.actions.some(action => action.kind === 'write-bot-files'))
+  assert.equal(approved.plan.actions.some(action => action.id === 'configure-bot:fern'), false)
+
+  // Change availableAgents between plan.create and job.start (e.g. [] -> null).
+  state.availableAgents = null
+  const job = await finish(await start(approved.digest))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.equal(readFileSync(soul, 'utf8'), 'Updated file-only soul.\n')
 })

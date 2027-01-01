@@ -1,5 +1,5 @@
 import { atom, Button, Card, Checkbox, Heading, Input, read, Select, Stack, Switch, Text, update } from 'orca'
-import { hasCredential, parseBinding, repoPaths, type BotTool, type BotManifest, type PlanRequest } from '../core/model.ts'
+import { hasCredential, parseBinding, parseSlug, repoPaths, type BotTool, type BotManifest, type PlanRequest } from '../core/model.ts'
 import type { ItemStatus, StatusSnapshot } from '../protocol.ts'
 import { Paged, short, stateLabel } from './common.tsx'
 
@@ -153,5 +153,83 @@ export function Selection({ status, mode }: { status: StatusSnapshot; mode: Mode
         </Stack>}
       </Card>
     })}/>
+  </Stack>
+}
+
+type Share = {
+  botId: string
+  projectId: string
+  /** null until typed over, so the suggestions for the chosen bot and project are used. */
+  slug: string | null
+  baseRef: string | null
+  purpose: string
+  replace: boolean
+}
+export const share = atom<Share>({ botId: '', projectId: '', slug: null, baseRef: null, purpose: '', replace: false })
+
+/** What the sharing form holds, or null until both a bot and a project are chosen. */
+function sharing(status: StatusSnapshot) {
+  const draft = read(share)
+  const bot = status.localBots?.find(item => item.orcaBotId === draft.botId)
+  const project = status.localProjects?.find(item => item.orcaRepoId === draft.projectId)
+  if (!bot || !project) return null
+  const slug = draft.slug ?? bot.suggestedSlug
+  const baseRef = draft.baseRef ?? project.baseRef ?? 'main'
+  return { draft, bot, project, slug, baseRef }
+}
+
+export function publishRequest(status: StatusSnapshot): Extract<PlanRequest, { kind: 'publish-blueprint' }> | null {
+  const form = sharing(status)
+  if (!form) return null
+  const { draft, bot, project, slug, baseRef } = form
+  return {
+    kind: 'publish-blueprint', projectRepoUrl: project.repoUrl, baseRef: baseRef.trim(), botSlug: slug,
+    // The worker checks the online branch and keeps settings it already shares unless replaceSettings is true.
+    bot: { orcaBotId: bot.orcaBotId, replaceSettings: draft.replace, manifest: {
+      schemaVersion: 1, slug, name: bot.name, agent: bot.agent, purpose: draft.purpose.trim() || null,
+      model: null, effort: null, codeWork: null, questions: null, tools: []
+    } }
+  }
+}
+
+export function ShareBot({ status, disabled, preview }: {
+  status: StatusSnapshot; disabled: boolean; preview: () => void
+}) {
+  const bots = status.localBots ?? []
+  const projects = status.localProjects ?? []
+  const draft = read(share)
+  const form = sharing(status)
+  const change = (patch: Partial<Share>) => update(share, old => ({ ...old, ...patch }))
+  const validSlug = !form || parseSlug(form.slug).ok
+  return <Stack>
+    <Heading level={3}>Share a bot in a project</Heading>
+    {!bots.length || !projects.length ? <Text muted>{bots.length
+      ? 'To share a bot, first add a project with an online Git repository to Orca. Then check status.'
+      : projects.length ? 'To share a bot, first create one in Orca. Then check status.'
+      : 'To share a bot, you need a bot and a project with an online Git repository in Orca.'}</Text> : <Stack>
+      <Text>Add a bot’s instructions, skills and settings to a project. You do not need a private backup repository.</Text>
+      <Select label="Bot" placeholder="Choose a bot" value={draft.botId}
+        options={bots.map(bot => ({ value: bot.orcaBotId, label: short(bot.name, 200) + ' · ' + short(bot.agent, 200) }))}
+        onChange={botId => change({ botId, slug: null, purpose: '', replace: false })}/>
+      <Select label="Project" placeholder="Choose a project" value={draft.projectId}
+        options={projects.map(project => ({ value: project.orcaRepoId,
+          label: short(project.name, 200) + (project.baseRef ? ' · ' + short(project.baseRef, 200) : '') }))}
+        onChange={projectId => change({ projectId, baseRef: null, replace: false })}/>
+      {form && <Stack>
+        <Input label="Project branch" maxLength={200} value={form.baseRef}
+          onChange={baseRef => change({ baseRef, replace: false })}/>
+        <Input label="Short name" maxLength={64} value={form.slug} invalid={!validSlug}
+          onChange={slug => change({ slug, replace: false })}/>
+        {!validSlug && <Text tone="warning">Use lowercase letters, numbers and single hyphens.</Text>}
+        <Input label="Purpose (optional)" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
+        <Text muted>Leave it blank to keep the purpose already shared. For a new bot, Menagerie fills it in from SOUL.md, or from the bot’s name.</Text>
+        <Switch label="Replace saved settings" checked={draft.replace} onChange={replace => change({ replace })}/>
+        {draft.replace
+          ? <Text tone="warning">If the project already shares this bot, its agent becomes {short(form.bot.agent, 200)}. Its model, effort, work choices and tools are reset.</Text>
+          : <Text muted>If the project already shares this bot, its settings and tools stay the same.</Text>}
+      </Stack>}
+      <Button icon="upload" disabled={disabled || !form || !validSlug || !form.baseRef.trim()}
+        onPress={preview}>Preview publish</Button>
+    </Stack>}
   </Stack>
 }

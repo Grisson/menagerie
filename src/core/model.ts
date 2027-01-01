@@ -196,11 +196,25 @@ export type SaveBotSelection = {
   /** New portable settings, or null to keep those already saved. */
   manifest: BotManifestDraft | null
 }
+export type PublishBlueprintBot = {
+  orcaBotId: string
+  /** Settings for a blueprint the project does not have yet. A typed purpose also updates an existing one. */
+  manifest: BotManifestDraft | null
+  /** True only when the user chose to replace the settings and tools the project already shares. */
+  replaceSettings: boolean
+}
 export type PlanRequest =
   | { kind: 'connect' }
   | { kind: 'save'; projects: SaveProjectSelection[]; bots: SaveBotSelection[] }
   | { kind: 'restore'; projectSlugs: string[]; botSlugs: string[] }
   | { kind: 'import-blueprint'; repoUrl: string; baseRef: string; botSlug: string }
+  | {
+      kind: 'publish-blueprint'
+      projectRepoUrl: string
+      baseRef: string
+      botSlug: string
+      bot: PublishBlueprintBot
+    }
 
 export type PlanActionKind =
   | 'connect-repo'
@@ -810,7 +824,24 @@ const planRequestCheck = byKind<PlanRequest>({
     repoUrl: text(repoUrlRule),
     baseRef: gitRef,
     botSlug: slug
-  })
+  }),
+  'publish-blueprint': object<Extract<PlanRequest, { kind: 'publish-blueprint' }>>(
+    {
+      kind: oneOf('publish-blueprint'),
+      projectRepoUrl: text(repoUrlRule),
+      baseRef: gitRef,
+      botSlug: slug,
+      bot: object<PublishBlueprintBot>({
+        orcaBotId: token,
+        manifest: nullable(botManifestDraftCheck),
+        replaceSettings: bool
+      })
+    },
+    (value) =>
+      value.bot.manifest && value.bot.manifest.slug !== value.botSlug
+        ? { key: 'bot.manifest.slug', message: 'must match the selected bot slug' }
+        : null
+  )
 })
 
 const publicationCheck = object<WorkspacePublication>(
@@ -843,7 +874,7 @@ const jobCheck = object<JobRecord>(
   {
     schemaVersion: version,
     id: token,
-    kind: oneOf('connect', 'save', 'restore', 'import-blueprint'),
+    kind: oneOf('connect', 'save', 'restore', 'import-blueprint', 'publish-blueprint'),
     status: oneOf('running', 'succeeded', 'failed', 'cancelled', 'interrupted'),
     workerInstanceId: token,
     startedAt: count,

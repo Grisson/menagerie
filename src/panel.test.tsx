@@ -1,8 +1,8 @@
 import { settings } from 'orca'
 import { mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panel from './panel.tsx'
-import scenarios, { blueprint, contributor, digest, dirtyFolder, folderPlan, importPlan, ok, plan, ready,
-  restore, running } from './panel.check.ts'
+import scenarios, { blueprint, contributor, digest, dirtyFolder, folderPlan, importPlan, ok, plan,
+  publishPlan, ready, restore, running, sharer } from './panel.check.ts'
 import type { PlanRequest } from './core/model.ts'
 import type { BackupFolderState } from './protocol.ts'
 
@@ -502,6 +502,115 @@ test('a missing or outdated backup folder can be previewed, other states cannot'
       expect(kind === 'connect' && p.find({ text: /never overwrites your edits/ }) &&
         p.find({ text: folderPlan.actions[0].paths[0] }) && p.find(apply)?.disabled, 'unclear folder review')
     }
+    clean(p)
+  }
+})
+
+/** Picks the only bot and project in the sharing form. */
+async function choose(p: TestPanel) {
+  await p.select({ label: 'Bot' }, 'b1')
+  await p.select({ label: 'Project' }, 'p2')
+}
+
+test('a bot can be published to a project without a private repository', async () => {
+  const requests: PlanRequest[] = []
+  const starts: string[] = []
+  const p = await open('share-bot', {
+    'status.get': ok({ ...sharer, settingsIssues: [{ path: '$.projectsRoot', message: 'Choose a full path.' }] }),
+    'repo.checkVisibility': () => { throw new Error('nothing to check') },
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan: { ...publishPlan, request }, digest })
+    },
+    'job.start': input => {
+      starts.push(input.planDigest)
+      return ok({ ...running, kind: 'publish-blueprint' as const })
+    }
+  }, { privateRepoUrl: '' })
+  const publish = button('Preview publish')
+  expect(p.find(publish)?.disabled, 'nothing chosen yet')
+  await choose(p)
+  expect(p.valueOf({ label: 'Short name' }) === 'fern' && p.valueOf({ label: 'Project branch' }) === 'main', 'not filled in')
+  await p.type({ label: 'Short name' }, 'Fern Bot', { replace: true })
+  expect(p.find(publish)?.disabled && p.find({ text: /lowercase letters/ }), 'bad short name allowed')
+  await p.type({ label: 'Short name' }, 'fern', { replace: true })
+  await p.press(publish)
+  expect(JSON.stringify(requests) === JSON.stringify([publishPlan.request]), JSON.stringify(requests))
+  expect(p.find({ type: 'Heading', text: 'Review bot blueprint publish' }) && !p.find({ text: 'Set up sync' }), 'wrong review')
+  const tree = JSON.stringify(p.tree())
+  for (const text of [...Object.values(publishPlan.workspacePublications[0]).filter(item => item !== 'moon-garden'),
+    'SOUL.md', 'bot.json', 'MEMORY.md', 'never published']) expect(tree.includes(text), 'missing ' + text)
+  await p.toggle(approve)
+  expect(!starts.length && p.find(apply)?.disabled, 'trust required')
+  await p.toggle(trust)
+  await p.press(apply)
+  expect(starts.length === 1 && starts[0] === digest, 'publish not started')
+  expect(p.find({ label: 'Bot blueprint publish in progress' }) && p.find(publish)?.disabled, 'second publish allowed while running')
+  const prUrl = 'https://git.example.com/team/moon-garden/pull/7'
+  await p.post('job.changed', { ...running, kind: 'publish-blueprint', status: 'succeeded', finishedAt: Date.now(),
+    publications: [{ botSlug: 'fern', branch: 'menagerie/fern-abcdef', commit: 'f'.repeat(40), prUrl }] })
+  expect(p.find({ type: 'Link' })?.props.href === prUrl, 'missing pull request')
+  clean(p)
+})
+
+test('publishing ignores private repository privacy and keeps the form after Back', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('share-bot-connected', {
+    'status.get': ok({ ...ready, localBots: sharer.localBots,
+      localProjects: [{ ...sharer.localProjects![0], baseRef: null }] }),
+    'repo.checkVisibility': ok({ visibility: 'public', detail: null, checkedAt: 1 }),
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan: { ...publishPlan, request }, digest })
+    }
+  })
+  expect(p.find(button('Go to Save'))?.disabled, 'save should stay blocked')
+  await choose(p)
+  expect(p.valueOf({ label: 'Project branch' }) === 'main', 'no default branch')
+  await p.type({ label: 'Project branch' }, 'two words', { replace: true })
+  await p.press(button('Preview publish'))
+  expect(!requests.length && p.find({ text: /name of a branch/ }), 'bad branch sent')
+  await p.type({ label: 'Project branch' }, 'develop', { replace: true })
+  await p.type({ label: 'Purpose (optional)' }, ' Tend plants ')
+  await p.press(button('Preview publish'))
+  const [request] = requests
+  expect(request.kind === 'publish-blueprint' && request.baseRef === 'develop' &&
+    request.bot.manifest?.purpose === 'Tend plants', 'wrong publish request')
+  await p.press(button('Back'))
+  expect(p.valueOf({ label: 'Project branch' }) === 'develop', 'form lost')
+  clean(p)
+})
+
+test('shared settings are only replaced when the user asks, whatever the local checkout shows', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('share-bot', {
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan: { ...publishPlan, request, workspacePublications: [], actions: [] }, digest })
+    }
+  })
+  const replace = { label: 'Replace saved settings' }
+  await choose(p)
+  await p.press(button('Preview publish'))
+  expect(p.find({ text: /nothing to publish/ }) && !p.find(apply), 'empty publish can be applied')
+  expect(p.find({ text: /settings and tools stay the same/ }), 'kept settings not explained')
+  await p.press(button('Back'))
+  await p.toggle(replace)
+  await p.press(button('Preview publish'))
+  expect(!p.find({ text: /settings and tools stay the same/ }), 'wrong promise')
+  await p.press(button('Back'))
+  await p.type({ label: 'Project branch' }, 'other', { replace: true })
+  expect(!p.valueOf(replace), 'choice carried over to another branch')
+  await p.press(button('Preview publish'))
+  const choices = requests.map(request => request.kind === 'publish-blueprint' && request.bot.replaceSettings)
+  expect(JSON.stringify(choices) === '[false,true,false]', JSON.stringify(choices))
+  clean(p)
+})
+
+test('sharing explains what is missing when there is no bot or project', async () => {
+  for (const [missing, help] of [[{ localBots: [] }, /first create one/], [{ localProjects: [] }, /first add a project/]] as const) {
+    const p = await open('share-bot', { 'status.get': ok({ ...sharer, ...missing }) })
+    expect(p.find({ text: help }) && !p.find(button('Preview publish')), 'missing help')
     clean(p)
   }
 })

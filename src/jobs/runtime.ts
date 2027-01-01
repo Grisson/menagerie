@@ -58,9 +58,13 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   const settings = parsed.ok ? parsed.value : valid(parseSettings({}))
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.
-  // A contributor import never owns a private bot's merge base, even for identical slugs.
-  const importSource = request?.kind === 'import-blueprint'
-    ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug } : null
+  // A contributor import or standalone publish never owns a private bot's merge base, even for identical slugs.
+  const importSource =
+    request?.kind === 'import-blueprint'
+      ? { repoUrl: request.repoUrl, baseRef: request.baseRef, botSlug: request.botSlug }
+      : request?.kind === 'publish-blueprint'
+        ? { repoUrl: request.projectRepoUrl, baseRef: request.baseRef, botSlug: request.botSlug }
+        : null
   const scope = importSource
     ? canonicalJson(['import', canonicalRemoteKey(importSource.repoUrl), importSource.baseRef]) : url ?? ''
   const key = createHash('sha256').update(scope).digest('hex')
@@ -81,7 +85,13 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     atomic(basePath(slug), canonicalJson(files))
     baseBotFiles[slug] = files
   })
-  async function readBase(slug: string, id: string, local: LocalBotFiles | null, target?: BotBlueprint | null) {
+  async function readBase(
+    slug: string,
+    id: string,
+    local: LocalBotFiles | null,
+    target?: BotBlueprint | null,
+    persist = true
+  ) {
     const row = host.localState.bots.find(item => item.slug === slug && item.orcaBotId === id)
     if (!row) return
     const files = stored?.baseBotFiles?.[slug] ?? io(() => {
@@ -98,10 +108,15 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     const digest = await botFilesDigest(adopted)
     const merged = host.pendingBlueprints[slug] === await digestOf(target)
     if (merged || (row.syncedDigest !== digest && await botFilesDigest({ ...local, memory }) === digest)) {
-      writeBase(slug, adopted)
-      row.syncedDigest = digest
-      if (merged) delete host.pendingBlueprints[slug]
-      await save()
+      if (persist) {
+        writeBase(slug, adopted)
+        row.syncedDigest = digest
+        if (merged) delete host.pendingBlueprints[slug]
+        await save()
+      } else {
+        // Preview/prepare must never persist merge bases before collision and availability checks pass.
+        baseBotFiles[slug] = adopted
+      }
     }
   }
   async function save() {
@@ -113,6 +128,34 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
       delete stored.baseBotFiles
     }
     await orca.storage.set(stateKey, host)
+  }
+  async function knownBotOwners(): Promise<Record<string, string[]>> {
+    const owners = new Map<string, Set<string>>()
+    const add = (bots: readonly { slug: string; orcaBotId: string }[]) => {
+      for (const row of bots) {
+        let slugs = owners.get(row.orcaBotId)
+        if (!slugs) {
+          slugs = new Set()
+          owners.set(row.orcaBotId, slugs)
+        }
+        slugs.add(row.slug)
+      }
+    }
+    add(host.localState.bots)
+    // Listing the keys also finds scopes saved by v0.2.0, which kept no index of them.
+    // Only who owns each bot crosses scopes. Merge bases never do.
+    for (const otherKey of await orca.storage.keys()) {
+      if (otherKey === stateKey || !/^host-[a-f0-9]{64}$/.test(otherKey)) continue
+      const other = await orca.storage.get(otherKey) as LocalHostState | null
+      if (!other) continue
+      const parsedState = parseLocalState(other.localState)
+      if (parsedState.ok) add(parsedState.value.bots)
+    }
+    const result: Record<string, string[]> = {}
+    for (const id of [...owners.keys()].sort()) {
+      result[id] = [...owners.get(id)!].sort()
+    }
+    return result
   }
   const confirmed = async () => {
     const urls = await orca.storage.get('confirmedPrivate')
@@ -135,7 +178,7 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   })
   return {
     git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
-    importSource, host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
+    importSource, host, baseBotFiles, readBase, writeBase, save, knownBotOwners, store, visibility, privacy, confirm,
     cli: createOrcaCli({ ...options, orcaCliPath: settings.orcaCliPath, runner: deps.cliRunner }),
     files: createBotFileStore(deps.userData, deps.botsRoot)
   }

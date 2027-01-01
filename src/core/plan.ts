@@ -6,10 +6,12 @@ import {
   SCHEMA_VERSION,
   canonicalJson,
   digestOf,
+  hasCredential,
   parseBlueprint,
   parsePlanRequest,
   parsePrivateConfig,
   parseProject,
+  parseSlug,
   parseWorkspacePublication,
   publicationBranch,
   repoPaths
@@ -32,6 +34,7 @@ import type {
   WorkspacePublication
 } from './model.ts'
 import type {
+  AvailableAgentInfo,
   ConfigRepoStatus,
   LocalBotFiles,
   OrcaBot,
@@ -110,8 +113,14 @@ export type PlanInput = {
   localBotTools: Readonly<Record<string, readonly string[]>>
   /** Inspected local folder state keyed by resolved path (or project slug fallback). */
   existingFolders: Readonly<Record<string, ExistingFolderInfo>>
-  /** Project repository bot blueprint snapshots keyed by bot slug. */
+  /** Project repository bot blueprint snapshots keyed by bot slug (destination on save, source on restore). */
   workspaceSources: Readonly<Record<string, WorkspaceSourceSnapshot>>
+  /**
+   * Optional existing saved owner's workspace blueprint snapshots keyed by bot slug.
+   * Kept separate from `workspaceSources` when switching a workspace bot to a different project
+   * so slug ownership is verified against the current owner rather than the destination project.
+   */
+  existingWorkspaceSources?: Readonly<Record<string, WorkspaceSourceSnapshot | null>>
   /**
    * Last-synced bot files per bot slug for 3-way merge.
    * Absent or `null` means first sync / after reinstall (never infers MEMORY.md deletions).
@@ -131,6 +140,14 @@ export type PlanInput = {
   projectBlueprint?: ProjectBlueprintInput | null
   /** Source of a verified merge base loaded from isolated contributor import state. */
   importBaseProvenance?: Pick<ProjectBlueprintInput, 'repoUrl' | 'baseRef' | 'botSlug'> | null
+  /** Optional list of agents and models available in Orca on this computer (`orca agent models --json`). */
+  availableAgents?: readonly AvailableAgentInfo[] | null
+  /**
+   * Optional cross-scope bot ownership map (`orcaBotId -> owning slugs`) across all saved import
+   * scopes and private sync, used to block importing a different slug onto an already-owned local
+   * bot while keeping merge bases strictly isolated per `(repoUrl, baseRef)`.
+   */
+  knownBotOwners?: Readonly<Record<string, readonly string[]>> | null
   /** Optional digest helper; defaults to `model.digestOf` (Web Crypto SHA-256). */
   digestFn?: (value: unknown) => Promise<string>
 }
@@ -447,6 +464,87 @@ function shortIdFromDigest(digest: string): string {
   const hex = digest.startsWith('sha256:') ? digest.slice(7) : digest
   const clean = hex.toLowerCase().replace(/[^a-z0-9]/g, '')
   return clean.slice(0, 8).padEnd(8, '0')
+}
+
+function deriveProjectSlugFromUrl(repoUrl: string): string {
+  const parsed = parseRemote(repoUrl)
+  const raw = parsed.ok ? (parsed.value.segments.at(-1) ?? '') : ''
+  const candidate = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/, '')
+  return parseSlug(candidate).ok ? candidate : 'project'
+}
+
+function relevantAvailableAgentsForDigest(
+  availableAgents: readonly AvailableAgentInfo[] | null | undefined,
+  effects: PlanEffects,
+  orcaBots: readonly OrcaBot[]
+): { agent: string; models: string[]; modelsKnown: boolean }[] | null {
+  if (availableAgents === undefined || availableAgents === null) return null
+  const orcaBotsById = new Map(orcaBots.map((bot) => [bot.id, bot]))
+  const neededAgents = new Set<string>()
+  for (const offer of effects.botOffers) {
+    neededAgents.add(offer.agent.toLowerCase())
+  }
+  for (const update of effects.botUpdates) {
+    if (update.launch === null) continue
+    const agent = update.launch.agent ?? orcaBotsById.get(update.orcaBotId)?.agent ?? null
+    if (agent !== null) neededAgents.add(agent.toLowerCase())
+  }
+  if (neededAgents.size === 0) return null
+  return [...availableAgents]
+    .filter((entry) => neededAgents.has(entry.agent.toLowerCase()))
+    .map((entry) => ({
+      agent: entry.agent.toLowerCase(),
+      models: sortStrings(entry.models),
+      modelsKnown: entry.modelsKnown
+    }))
+    .sort((a, b) => compareStrings(a.agent, b.agent))
+}
+
+function safeConflictValue(value: string): string {
+  return hasCredential(value) ? '[redacted]' : value
+}
+
+function checkAgentAndModelAvailability(params: {
+  availableAgents: readonly AvailableAgentInfo[] | null | undefined
+  botSlug: string
+  botName: string
+  requiredAgent: string
+  requiredModel: string | null
+  conflicts: { path: string; message: string }[]
+}): boolean {
+  const { availableAgents, botSlug, botName, requiredAgent, requiredModel, conflicts } = params
+  if (availableAgents === undefined || availableAgents === null) return true
+  const agentEntry =
+    availableAgents.find((a) => a.agent.toLowerCase() === requiredAgent.toLowerCase()) ?? null
+  if (agentEntry === null) {
+    conflicts.push({
+      path: repoPaths.botBinding(botSlug),
+      message: `Agent "${safeConflictValue(requiredAgent)}" is not installed or available on this computer for bot "${safeConflictValue(botName)}". Install it in Orca first.`
+    })
+    return false
+  }
+  if (
+    requiredModel !== null &&
+    requiredModel.toLowerCase() !== 'default' &&
+    agentEntry.modelsKnown
+  ) {
+    const modelAvailable = agentEntry.models.some(
+      (model) => model.toLowerCase() === requiredModel.toLowerCase()
+    )
+    if (!modelAvailable) {
+      conflicts.push({
+        path: repoPaths.botBinding(botSlug),
+        message: `Model "${safeConflictValue(requiredModel)}" is not available for agent "${safeConflictValue(requiredAgent)}" on this computer for bot "${safeConflictValue(botName)}".`
+      })
+      return false
+    }
+  }
+  return true
 }
 
 function normalizeWorkspaceSourceForDigest(
@@ -792,10 +890,65 @@ async function buildSavePlan(
       const effectiveBaseFiles = resolveEffectiveBaseBotFiles(input, selection.slug, orcaBot.id)
       const existingBot = botsBySlug.get(selection.slug) ?? null
       const wsSnapshot = input.workspaceSources[selection.slug] ?? null
+      const sourceChanged =
+        existingBot !== null && !sameBotSource(existingBot.binding.source, selection.source)
+      const oldOwnerWsSnapshot =
+        existingBot?.binding.source.kind === 'workspace'
+          ? selection.source.kind === 'workspace' && sourceChanged
+            ? (input.existingWorkspaceSources?.[selection.slug] ?? null)
+            : (input.existingWorkspaceSources?.[selection.slug] ?? wsSnapshot)
+          : null
+      const localBotState = input.localState?.bots.find((b) => b.slug === selection.slug) ?? null
+      const hasLiveOldId = localBotState !== null && orcaBotsById.has(localBotState.orcaBotId)
 
       // Resolve BotManifest. Never treat OrcaBot.choices === null as defaults or overwrite saved choices.
-      const existingManifest =
+      const existingSavedManifest =
         existingBot?.blueprint?.manifest ??
+        (existingBot?.binding.source.kind === 'workspace'
+          ? (oldOwnerWsSnapshot?.blueprint?.manifest ?? null)
+          : null)
+
+      // Save slug collision guard: refuse to let an unrelated local bot take over an existing saved slug.
+      if (existingBot !== null) {
+        const isSameBot =
+          (localBotState !== null && localBotState.orcaBotId === orcaBot.id) ||
+          (!hasLiveOldId &&
+            existingSavedManifest !== null &&
+            existingSavedManifest.name.toLowerCase() === orcaBot.name.toLowerCase())
+        if (!isSameBot) {
+          const ownerDetail = existingSavedManifest
+            ? ` ("${existingSavedManifest.name}")`
+            : ''
+          conflicts.push({
+            path: repoPaths.botBinding(selection.slug),
+            message: `Slug "${selection.slug}" is already used by another saved bot${ownerDetail}. Pick a different short name for "${orcaBot.name}".`
+          })
+          continue
+        }
+      }
+
+      // Also refuse overwriting an unrelated bot's blueprint already committed in the target project repo.
+      if (
+        selection.source.kind === 'workspace' &&
+        wsSnapshot !== null &&
+        wsSnapshot.blueprint !== null &&
+        wsSnapshot.blueprint.manifest.name.toLowerCase() !== orcaBot.name.toLowerCase() &&
+        !(
+          existingBot !== null &&
+          sameBotSource(existingBot.binding.source, selection.source) &&
+          localBotState !== null &&
+          localBotState.orcaBotId === orcaBot.id
+        )
+      ) {
+        conflicts.push({
+          path: selection.source.path,
+          message: `Project blueprint "${selection.slug}" already belongs to another bot ("${wsSnapshot.blueprint.manifest.name}"). Pick a different short name for "${orcaBot.name}".`
+        })
+        continue
+      }
+
+      const existingManifest =
+        existingSavedManifest ??
         (selection.source.kind === 'workspace' ? (wsSnapshot?.blueprint?.manifest ?? null) : null)
       const draft = selection.manifest
       let manifest: BotManifest | null = null
@@ -844,9 +997,6 @@ async function buildSavePlan(
         index: memIndexMerge.merged,
         files: memFilesMerge.files
       }
-
-      const sourceChanged =
-        existingBot !== null && !sameBotSource(existingBot.binding.source, selection.source)
 
       if (selection.source.kind === 'private') {
         const remoteBp = existingBot?.blueprint ?? null
@@ -1107,7 +1257,14 @@ async function buildSavePlan(
         input.baseBotFiles[b.slug] === undefined || input.baseBotFiles[b.slug] === null
           ? null
           : normalizeLocalBotFiles(input.baseBotFiles[b.slug]!),
-      workspaceSource: normalizeWorkspaceSourceForDigest(input.workspaceSources[b.slug] ?? null)
+      workspaceSource: normalizeWorkspaceSourceForDigest(input.workspaceSources[b.slug] ?? null),
+      ...(input.existingWorkspaceSources && Object.hasOwn(input.existingWorkspaceSources, b.slug)
+        ? {
+            existingWorkspaceSource: normalizeWorkspaceSourceForDigest(
+              input.existingWorkspaceSources[b.slug] ?? null
+            )
+          }
+        : {})
     })),
     ...(backupFolderDigest !== null ? { backupFolder: backupFolderDigest } : {})
   })
@@ -1229,7 +1386,37 @@ async function planBotApply(params: {
     existingBot = nameMatches[0] ?? null
   }
 
+  // Guard sequential same-name imports across all saved scopes: refuse to overwrite a local bot
+  // already linked to a different slug while keeping merge bases isolated per (repoUrl, baseRef).
+  if (offerMode === 'import' && existingBot !== null) {
+    const localOwners = (input.localState?.bots ?? [])
+      .filter((row) => row.orcaBotId === existingBot.id)
+      .map((row) => row.slug)
+    const crossScopeOwners = input.knownBotOwners?.[existingBot.id] ?? []
+    const otherOwnerSlug =
+      [...localOwners, ...crossScopeOwners].find((slug) => slug !== botSlug) ?? null
+    if (otherOwnerSlug !== null) {
+      conflicts.push({
+        path: repoPaths.botBinding(botSlug),
+        message: `Local Orca bot "${existingBot.name}" is already linked to bot "${otherOwnerSlug}"; cannot also import bot "${botSlug}" onto it.`
+      })
+      return { matchedBotId: null, reusedBase: false }
+    }
+  }
+
   if (existingBot === null) {
+    if (
+      !checkAgentAndModelAvailability({
+        availableAgents: input.availableAgents,
+        botSlug,
+        botName: manifest.name,
+        requiredAgent: manifest.agent,
+        requiredModel: manifest.model,
+        conflicts
+      })
+    ) {
+      return { matchedBotId: null, reusedBase: false }
+    }
     // Missing bot: cannot be created silently; emit needsUser checklist via offer-bot.
     effects.botOffers.push({
       botSlug,
@@ -1381,6 +1568,23 @@ async function planBotApply(params: {
         // Switching model can clear effort in Orca, so re-send desired effort alongside a new model.
         effort: needsEffort || needsModel ? manifest.effort : null
       }
+    }
+  }
+
+  // Only enforce availableAgents on an existing bot when we actually need a setBotLaunch change.
+  // File-only restores/imports onto a matching local agent must not be falsely blocked.
+  if (launchUpdate !== null) {
+    if (
+      !checkAgentAndModelAvailability({
+        availableAgents: input.availableAgents,
+        botSlug,
+        botName: manifest.name,
+        requiredAgent: launchUpdate.agent ?? existingBot.agent,
+        requiredModel: launchUpdate.model,
+        conflicts
+      })
+    ) {
+      return { matchedBotId: existingBot.id, reusedBase: allowBaseReuse }
     }
   }
 
@@ -1618,6 +1822,11 @@ async function buildImportBlueprintPlan(
       ? normalizeManifest(input.baseBotManifests[request.botSlug]!)
       : null
 
+  const availableAgentsForDigest = relevantAvailableAgentsForDigest(
+    input.availableAgents,
+    effects,
+    input.orcaBots
+  )
   const localDigest = await digestFn({
     kind: 'import-blueprint',
     platform: input.platform,
@@ -1638,7 +1847,8 @@ async function buildImportBlueprintPlan(
       .sort(compareStrings)
       .map((id) => ({ id, tools: sortStrings(input.localBotTools[id] ?? []) })),
     baseBotFiles: effectiveBaseFiles,
-    baseBotManifest: effectiveBaseManifest
+    baseBotManifest: effectiveBaseManifest,
+    ...(availableAgentsForDigest !== null ? { availableAgents: availableAgentsForDigest } : {})
   })
 
   const plan: Plan = {
@@ -1652,6 +1862,256 @@ async function buildImportBlueprintPlan(
     baseCommit: null,
     localDigest,
     workspacePublications: [],
+    actions,
+    conflicts,
+    warnings
+  }
+  return { plan, digest: await digestFn(plan), effects }
+}
+
+async function buildPublishBlueprintPlan(
+  input: PlanInput,
+  request: Extract<PlanRequest, { kind: 'publish-blueprint' }>,
+  digestFn: DigestFn
+): Promise<PlanBuildResult> {
+  const conflicts: { path: string; message: string }[] = []
+  const warnings: string[] = []
+  const actions: PlanAction[] = []
+  const workspacePublications: WorkspacePublication[] = []
+  const effects = emptyEffects()
+
+  const blueprintPath = repoPaths.workspaceBlueprint(request.botSlug)
+  const parsedRemote = parseRemote(request.projectRepoUrl)
+  if (!parsedRemote.ok) {
+    conflicts.push({
+      path: blueprintPath,
+      message:
+        parsedRemote.issues[0]?.message ?? 'Project repository URL is unsafe or contains credentials.'
+    })
+  }
+
+  const orcaBot = input.orcaBots.find((b) => b.id === request.bot.orcaBotId) ?? null
+  if (orcaBot === null) {
+    conflicts.push({
+      path: blueprintPath,
+      message: `Orca bot "${request.bot.orcaBotId}" was not found.`
+    })
+  }
+
+  const localFilesRaw =
+    orcaBot === null ? null : (input.localBotFiles[request.bot.orcaBotId] ?? null)
+  if (orcaBot !== null && localFilesRaw === null) {
+    conflicts.push({
+      path: blueprintPath,
+      message: `Local files for bot "${request.botSlug}" could not be read.`
+    })
+  }
+
+  const wsSnapshot = input.workspaceSources[request.botSlug] ?? null
+  if (wsSnapshot === null) {
+    conflicts.push({
+      path: blueprintPath,
+      message: `Project repository snapshot is required to plan bot blueprint publication for "${request.botSlug}".`
+    })
+  } else if (wsSnapshot.baseRef !== request.baseRef) {
+    conflicts.push({
+      path: blueprintPath,
+      message: `Project repository snapshot branch "${wsSnapshot.baseRef}" does not match requested base branch "${request.baseRef}".`
+    })
+  }
+
+  let reusedBase = false
+  if (conflicts.length === 0 && orcaBot !== null && localFilesRaw !== null && wsSnapshot !== null) {
+    const localFiles = normalizeLocalBotFiles(localFilesRaw)
+    const remoteBp =
+      wsSnapshot.blueprint === null ? null : normalizeBlueprint(wsSnapshot.blueprint)
+
+    if (remoteBp !== null) {
+      if (remoteBp.manifest.name.toLowerCase() !== orcaBot.name.toLowerCase()) {
+        conflicts.push({
+          path: blueprintPath,
+          message: `Project blueprint "${request.botSlug}" already belongs to another bot ("${remoteBp.manifest.name}"). Pick a different short name for "${orcaBot.name}".`
+        })
+      } else {
+        warnings.push(
+          `A bot blueprint already exists at ${blueprintPath} on branch "${request.baseRef}". Publishing will open a pull request to update it. ${
+            request.bot.replaceSettings && request.bot.manifest !== null
+              ? 'Its saved settings and tools will be replaced.'
+              : 'Its saved settings and tools stay the same.'
+          }`
+        )
+      }
+    }
+
+    warnings.push(
+      'Bot memory (MEMORY.md and memory/) is never included in a shared bot blueprint and stays local on this computer.'
+    )
+
+    if (conflicts.length === 0) {
+      const draft = request.bot.manifest
+      let manifest: BotManifest | null = null
+      if (draft !== null) {
+        const resolvedPurpose = resolveBotPurpose({
+          draftPurpose: draft.purpose,
+          existingPurpose: remoteBp?.manifest.purpose ?? null,
+          soulMarkdown: localFiles.soul,
+          botName: draft.name || orcaBot.name
+        })
+        // The panel cannot always know what the remote branch holds, so never reset its settings unasked.
+        const settings = remoteBp === null || request.bot.replaceSettings ? draft : remoteBp.manifest
+        manifest = { ...settings, purpose: resolvedPurpose }
+      } else {
+        manifest = remoteBp?.manifest ?? null
+      }
+
+      if (manifest === null) {
+        conflicts.push({
+          path: blueprintPath,
+          message: `Bot manifest is required when publishing "${request.botSlug}" for the first time.`
+        })
+      } else {
+        reusedBase =
+          remoteBp !== null &&
+          canReuseBaseForImport(
+            input,
+            request.botSlug,
+            orcaBot,
+            remoteBp.manifest.name,
+            request.projectRepoUrl,
+            request.baseRef
+          )
+        const blueprintBase = reusedBase
+          ? resolveEffectiveBaseBotFiles(input, request.botSlug, orcaBot.id)
+          : null
+
+        const soulMerge = mergeTextFile({
+          path: 'SOUL.md',
+          base: blueprintBase?.soul ?? null,
+          local: localFiles.soul,
+          remote: remoteBp?.soul ?? null
+        })
+        if (soulMerge.conflict !== null) {
+          conflicts.push({
+            path: `${blueprintPath}/SOUL.md`,
+            message: `Bot blueprint SOUL.md changed on both local and remote (${soulMerge.conflict.reason}).`
+          })
+        }
+
+        const skillsMerge = mergePortableFiles({
+          base: blueprintBase?.skills ?? null,
+          local: localFiles.skills,
+          remote: remoteBp?.skills ?? null
+        })
+        for (const conflict of skillsMerge.conflicts) {
+          conflicts.push({
+            path: `${blueprintPath}/${conflict.path}`,
+            message: `Bot blueprint skill "${conflict.path}" conflict (${conflict.reason}).`
+          })
+        }
+
+        if (conflicts.length === 0) {
+          const candidateBlueprint = normalizeBlueprint({
+            manifest,
+            soul: soulMerge.merged ?? localFiles.soul,
+            skills: skillsMerge.files
+          })
+          const validatedBlueprint = parseBlueprint(candidateBlueprint)
+          if (!validatedBlueprint.ok) {
+            for (const issue of validatedBlueprint.issues) {
+              conflicts.push({
+                path: `${blueprintPath} (${issue.path})`,
+                message: issue.message
+              })
+            }
+          } else {
+            const blueprintChanged =
+              remoteBp === null ||
+              canonicalJson(remoteBp) !== canonicalJson(validatedBlueprint.value)
+
+            if (blueprintChanged) {
+              const projectSlug = deriveProjectSlugFromUrl(request.projectRepoUrl)
+              const shortId =
+                wsSnapshot.shortId ??
+                shortIdFromDigest(
+                  await digestFn({
+                    botSlug: request.botSlug,
+                    workspaceBaseRevision: wsSnapshot.workspaceBaseRevision,
+                    blueprint: validatedBlueprint.value
+                  })
+                )
+              const publication: WorkspacePublication = {
+                botSlug: request.botSlug,
+                projectSlug,
+                repoUrl: request.projectRepoUrl,
+                path: blueprintPath,
+                baseRef: wsSnapshot.baseRef,
+                workspaceBaseRevision: wsSnapshot.workspaceBaseRevision,
+                branch: publicationBranch(request.botSlug, shortId)
+              }
+              const validatedPub = parseWorkspacePublication(publication)
+              if (!validatedPub.ok) {
+                for (const issue of validatedPub.issues) {
+                  conflicts.push({
+                    path: `${blueprintPath} (${issue.path})`,
+                    message: issue.message
+                  })
+                }
+              } else {
+                workspacePublications.push(validatedPub.value)
+                effects.workspaceBlueprints.push({
+                  publication: validatedPub.value,
+                  blueprint: validatedBlueprint.value,
+                  pullRequestUrl: githubPullRequestUrl(
+                    request.projectRepoUrl,
+                    validatedPub.value.branch
+                  )
+                })
+                actions.push({
+                  id: `publish-workspace-blueprint:${request.botSlug}`,
+                  kind: 'publish-workspace-blueprint',
+                  projectSlug,
+                  botSlug: request.botSlug,
+                  paths: [blueprintPath],
+                  summary: `Publish bot blueprint for "${request.botSlug}" to branch "${validatedPub.value.branch}" targeting "${validatedPub.value.baseRef}"`,
+                  needsUser: false
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const rawLocalFilesDigest = localFilesRaw === null ? null : await digestFn(localFilesRaw)
+  const effectiveBaseFiles =
+    reusedBase &&
+    input.baseBotFiles[request.botSlug] !== undefined &&
+    input.baseBotFiles[request.botSlug] !== null
+      ? normalizeLocalBotFiles(input.baseBotFiles[request.botSlug]!)
+      : null
+
+  const localDigest = await digestFn({
+    kind: 'publish-blueprint',
+    request,
+    orcaBot,
+    rawLocalFilesDigest,
+    baseFiles: effectiveBaseFiles,
+    workspaceSource: normalizeWorkspaceSourceForDigest(wsSnapshot)
+  })
+
+  const plan: Plan = {
+    schemaVersion: SCHEMA_VERSION,
+    request: {
+      kind: 'publish-blueprint',
+      projectRepoUrl: request.projectRepoUrl,
+      baseRef: request.baseRef,
+      botSlug: request.botSlug,
+      bot: request.bot
+    },
+    baseCommit: null,
+    localDigest,
+    workspacePublications,
     actions,
     conflicts,
     warnings
@@ -1858,6 +2318,14 @@ async function buildRestorePlan(
 
     // --- Restore Bots ---
     const remoteBotsBySlug = new Map(remoteConfig.bots.map((b) => [b.binding.slug, b]))
+    type ResolvedRestoreBot = {
+      botSlug: string
+      privateBot: PrivateBot
+      blueprint: BotBlueprint
+      projectSlugForAction: string | null
+      targetBot: OrcaBot | null
+    }
+    const resolvedBots: ResolvedRestoreBot[] = []
 
     for (const botSlug of sortedBotSlugs) {
       const privateBot = remoteBotsBySlug.get(botSlug) ?? null
@@ -1892,12 +2360,102 @@ async function buildRestorePlan(
           ? privateBot.binding.source.projectSlug
           : null
 
+      const localBotState = input.localState?.bots.find((b) => b.slug === botSlug) ?? null
+      const matchedById =
+        localBotState !== null
+          ? (input.orcaBots.find((b) => b.id === localBotState.orcaBotId) ?? null)
+          : null
+      let targetBot: OrcaBot | null = matchedById
+      if (targetBot === null) {
+        const nameMatches = input.orcaBots.filter(
+          (b) => b.name.toLowerCase() === blueprint.manifest.name.toLowerCase()
+        )
+        if (nameMatches.length > 1) {
+          conflicts.push({
+            path: repoPaths.botBinding(botSlug),
+            message: `Multiple local Orca bots are named "${blueprint.manifest.name}"; cannot match "${botSlug}" unambiguously.`
+          })
+          continue
+        }
+        const single = nameMatches[0] ?? null
+        if (single !== null) {
+          const otherOwner =
+            input.localState?.bots.find(
+              (row) =>
+                row.orcaBotId === single.id &&
+                row.slug !== botSlug &&
+                remoteBotsBySlug.has(row.slug)
+            ) ?? null
+          if (otherOwner !== null) {
+            conflicts.push({
+              path: repoPaths.botBinding(botSlug),
+              message: `Local Orca bot "${single.name}" is already linked to saved bot "${otherOwner.slug}"; cannot also restore "${botSlug}" onto it.`
+            })
+            continue
+          }
+        }
+        targetBot = single
+      }
+
+      resolvedBots.push({
+        botSlug,
+        privateBot,
+        blueprint,
+        projectSlugForAction,
+        targetBot
+      })
+    }
+
+    // Guard against multiple saved bots colliding on the same local Orca bot or duplicate display name.
+    const byTargetBotId = new Map<string, ResolvedRestoreBot[]>()
+    const offeredByName = new Map<string, ResolvedRestoreBot[]>()
+    for (const entry of resolvedBots) {
+      if (entry.targetBot !== null) {
+        const group = byTargetBotId.get(entry.targetBot.id) ?? []
+        group.push(entry)
+        byTargetBotId.set(entry.targetBot.id, group)
+      } else {
+        const key = entry.blueprint.manifest.name.toLowerCase()
+        const group = offeredByName.get(key) ?? []
+        group.push(entry)
+        offeredByName.set(key, group)
+      }
+    }
+
+    const collidedBotSlugs = new Set<string>()
+    for (const group of byTargetBotId.values()) {
+      if (group.length <= 1) continue
+      const slugList = group.map((entry) => `"${entry.botSlug}"`).join(', ')
+      const targetName = group[0]!.targetBot!.name
+      for (const entry of group) {
+        collidedBotSlugs.add(entry.botSlug)
+        conflicts.push({
+          path: repoPaths.botBinding(entry.botSlug),
+          message: `Saved bots ${slugList} all match the same local Orca bot "${targetName}". Rename one of them before restoring.`
+        })
+      }
+    }
+    for (const group of offeredByName.values()) {
+      if (group.length <= 1) continue
+      const slugList = group.map((entry) => `"${entry.botSlug}"`).join(', ')
+      const displayName = group[0]!.blueprint.manifest.name
+      for (const entry of group) {
+        collidedBotSlugs.add(entry.botSlug)
+        conflicts.push({
+          path: repoPaths.botBinding(entry.botSlug),
+          message: `Saved bots ${slugList} share the same display name "${displayName}". Rename one of them before restoring.`
+        })
+      }
+    }
+
+    for (const entry of resolvedBots) {
+      if (collidedBotSlugs.has(entry.botSlug)) continue
       await planBotApply({
         input,
-        botSlug,
-        blueprint,
-        remoteMemory: privateBot.memory,
-        projectSlugForAction,
+        botSlug: entry.botSlug,
+        blueprint: entry.blueprint,
+        remoteMemory: entry.privateBot.memory,
+        projectSlugForAction: entry.projectSlugForAction,
         offerMode: 'restore',
         digestFn,
         actions,
@@ -1918,6 +2476,11 @@ async function buildRestorePlan(
     effects
   })
 
+  const availableAgentsForDigest = relevantAvailableAgentsForDigest(
+    input.availableAgents,
+    effects,
+    input.orcaBots
+  )
   const localDigest = await digestFn({
     kind: 'restore',
     platform: input.platform,
@@ -1950,6 +2513,7 @@ async function buildRestorePlan(
         manifest: raw === null ? null : normalizeManifest(raw)
       }
     }),
+    ...(availableAgentsForDigest !== null ? { availableAgents: availableAgentsForDigest } : {}),
     ...(backupFolderDigest !== null ? { backupFolder: backupFolderDigest } : {})
   })
 
@@ -1972,7 +2536,7 @@ async function buildRestorePlan(
 
 /**
  * Builds a deterministic dry-run `Plan` (with canonical SHA-256 digest and structured execution
- * effects) for `connect`, `save`, `restore`, or `import-blueprint`. Never mutates local files or repositories.
+ * effects) for `connect`, `save`, `restore`, `import-blueprint`, or `publish-blueprint`. Never mutates local files or repositories.
  */
 export async function createPlan(input: PlanInput): Promise<PlanBuildResult> {
   const digestFn = input.digestFn ?? digestOf
@@ -2004,6 +2568,8 @@ export async function createPlan(input: PlanInput): Promise<PlanBuildResult> {
       return buildSavePlan(input, request, digestFn)
     case 'import-blueprint':
       return buildImportBlueprintPlan(input, request, digestFn)
+    case 'publish-blueprint':
+      return buildPublishBlueprintPlan(input, request, digestFn)
     case 'restore':
       return buildRestorePlan(input, request, digestFn)
   }

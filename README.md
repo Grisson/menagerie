@@ -54,9 +54,20 @@ git push
 
 A **bot blueprint** is a bot's instructions, skills and settings, stored inside a project's own repo. It **never** includes the bot's memory. Memory stays private.
 
-**To share a bot:** connect your private backup repo, open **Save**, choose the bot, and turn on **Publish a bot blueprint**. Menagerie puts the blueprint on a new branch (a separate copy of the project where changes can be reviewed). It does not touch your project folder or current branch. If you use GitHub and its `gh` tool is signed in, Menagerie also opens a **pull request**, which asks your team to accept the change. Otherwise, open one yourself from that branch.
+You do **not** need a private backup repo to share a bot or to use a shared one. You can leave both **Private repository URL** and **Projects folder** blank.
 
-**To use a shared bot:** you can leave both **Private repository URL** and **Projects folder** blank.
+**To share a bot:**
+
+1. Add the project to Orca. It needs an online Git repository you can push to.
+2. Open **Menagerie** → **Sync**, and click **Check Status**. Under **Share a bot in a project**, choose the bot and the project.
+3. Check the **Project branch** and **Short name**. **Purpose** is optional.
+4. Click **Preview publish**, check the preview, then approve and apply.
+
+Menagerie puts the blueprint on a new branch (a separate copy of the project where changes can be reviewed). It does not touch your project folder or current branch. If you use GitHub and its `gh` tool is signed in, Menagerie also opens a **pull request**, which asks your team to accept the change. Otherwise, open one yourself from that branch.
+
+If the project already shares that bot, its saved settings and tools stay the same unless you turn on **Replace saved settings**. If you do have a private backup repo, you can also share a bot while saving it: open **Save** and turn on **Publish a bot blueprint**.
+
+**To use a shared bot:**
 
 1. Add the project to Orca and bring its local branch up to date. Menagerie reads committed files from the project’s base branch, or the current branch when no base branch is set.
 2. Open **Menagerie** → **Sync**, and click **Check Status**. Bots shared by your projects appear under **Shared bot blueprints**.
@@ -70,6 +81,8 @@ The bot's memory on your computer stays on your computer. Importing a blueprint 
 - Menagerie refuses to back up to a repo it can see is public.
 - It scans files and changes it is about to upload for passwords and API keys.
 - It keeps a copy of your bot files before replacing them.
+- **Restore** checks that each bot's AI agent and model are available on this computer before it changes any files, whenever Orca can report them.
+- It stops with a clear message if two different bots would use the same short name.
 - It combines `MEMORY.md` line by line, so notes added on two computers both survive.
 
 ## Install

@@ -1,6 +1,6 @@
 import { set } from 'orca'
 import { preview } from './ui/review.tsx'
-import { choices } from './ui/selection.tsx'
+import { choices, share } from './ui/selection.tsx'
 import { defineCheck } from 'orca/testing'
 import type { JobRecord, Plan } from './core/model.ts'
 import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
@@ -63,6 +63,26 @@ export const importPlan: Plan = {
       summary: 'Add tool calendar, which runs: calendar serve', paths: [], needsUser: false }
   ]
 }
+/** Someone with a bot and a project in Orca, but no private backup repository. */
+export const sharer: StatusSnapshot = {
+  ...contributor, projectBlueprints: [],
+  localBots: [{ orcaBotId: 'b1', name: 'Fern', agent: 'claude', suggestedSlug: 'fern' }],
+  localProjects: [{ orcaRepoId: 'p2', name: blueprint.projectName, path: blueprint.projectPath,
+    repoUrl: blueprint.repoUrl, baseRef: 'main' }]
+}
+export const publishPlan: Plan = {
+  ...plan, baseCommit: null,
+  request: { kind: 'publish-blueprint', projectRepoUrl: blueprint.repoUrl, baseRef: 'main', botSlug: 'fern',
+    bot: { orcaBotId: 'b1', manifest: { schemaVersion: 1, slug: 'fern', name: 'Fern', agent: 'claude',
+      model: null, effort: null, codeWork: null, questions: null, tools: [], purpose: null },
+      replaceSettings: false } },
+  workspacePublications: [{ projectSlug: 'moon-garden', botSlug: 'fern', repoUrl: blueprint.repoUrl,
+    path: '.menagerie/bots/fern', baseRef: 'main', workspaceBaseRevision: 'e'.repeat(40),
+    branch: 'menagerie/fern-abcdef' }],
+  actions: [{ id: 'publish', kind: 'publish-workspace-blueprint', projectSlug: 'moon-garden', botSlug: 'fern',
+    summary: 'Publish bot blueprint for "fern" to branch "menagerie/fern-abcdef" targeting "main"',
+    paths: ['.menagerie/bots/fern'], needsUser: false }]
+}
 export const dirtyFolder: StatusSnapshot = {
   ...ready, backupFolder: { path: '/home/me/Backups/private', state: 'dirty',
     detail: 'MEMORY.md for Fern was edited by hand.' }
@@ -120,6 +140,15 @@ function editing(snapshot: StatusSnapshot) {
   } } }
 }
 
+/** Fills in the sharing form, as if the user had picked a bot and a project. */
+function choosing(snapshot: StatusSnapshot) {
+  const base = scenario(snapshot)
+  return { ...base, requests: { ...base.requests, 'status.get': () => {
+    set(share, { botId: 'b1', projectId: 'p2', slug: null, baseRef: null, purpose: '', replace: false })
+    return ok(snapshot)
+  } } }
+}
+
 export default defineCheck({
   fresh: scenario({ ...ready, repo: null, projects: [], bots: [], lastSyncedAt: null }),
   ready: scenario(ready),
@@ -142,6 +171,13 @@ export default defineCheck({
   'import-review': reviewing(contributor, importPlan),
   'import-running': scenario({ ...contributor, job: { ...running, kind: 'import-blueprint',
     progress: { completed: 1, total: 2, message: 'Adding Otto’s instructions…' } } }),
+  'share-bot': scenario(sharer),
+  'share-bot-chosen': choosing(sharer),
+  'share-bot-connected': scenario({ ...ready, localBots: sharer.localBots, localProjects: sharer.localProjects }),
+  'publish-review': reviewing(sharer, publishPlan),
+  'publish-complete': scenario({ ...sharer, job: { ...running, kind: 'publish-blueprint', status: 'succeeded',
+    finishedAt: now, progress: null, publications: [{ botSlug: 'fern', branch: 'menagerie/fern-abcdef',
+      commit: 'f'.repeat(40), prUrl: 'https://git.example.com/team/moon-garden/pull/7' }] } }),
   'backup-folder-edited': scenario(dirtyFolder),
   'backup-folder-missing': scenario({ ...ready, backupFolder: { path: '/home/me/Backups/private',
     state: 'not_created', detail: 'The folder will be made the next time you update it.' } }),

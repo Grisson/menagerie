@@ -7,7 +7,7 @@ import { parsePlanRequest, parseRepoUrl, type JobRecord, type PlanAction, type P
 import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
 import { confirmed, discard, preview, Review } from './ui/review.tsx'
-import { needsDestination, selection, Selection } from './ui/selection.tsx'
+import { needsDestination, publishRequest, selection, Selection, ShareBot } from './ui/selection.tsx'
 import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, SetupReport } from './ui/status.tsx'
 
 // Orca remembers the open tab by its value, so values stay the same when labels change.
@@ -117,10 +117,10 @@ async function diagnose() {
   set(report, result(await plugin.request('doctor.run')))
 }
 
-/** Importing a bot blueprint reads only the project's repository, so it needs no private one. */
+/** Importing or publishing a standalone bot blueprint reads only the project's repository, so it needs no private one. */
 function allowed(kind: PlanRequest['kind']) {
   if (read(job)?.status === 'running') return false
-  return kind === 'import-blueprint' ||
+  return kind === 'import-blueprint' || kind === 'publish-blueprint' ||
     (read(visibility)?.visibility === 'auth_required' && !read(status)?.settingsIssues.length)
 }
 
@@ -130,7 +130,9 @@ async function prepare(request: PlanRequest) {
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
-    set(error, request.kind === 'import-blueprint'
+    set(error, request.kind === 'publish-blueprint' && path.endsWith('.baseRef')
+      ? 'Enter the name of a branch in the project, such as main.'
+      : request.kind === 'import-blueprint' || path.endsWith('.projectRepoUrl')
       ? 'Menagerie cannot use the address or branch of this project. Check the project in Orca.'
       : path.includes('.tools') ? 'Check tool names and addresses or commands. Leave out passwords and tokens.'
       : path.endsWith('.agent')
@@ -186,6 +188,11 @@ function importBlueprint({ repoUrl, baseRef, botSlug }: ProjectBlueprintSummary)
   return run(() => prepare({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }))
 }
 
+async function publishBlueprint() {
+  const request = publishRequest(read(status)!)
+  if (request) await prepare(request)
+}
+
 function hasItems(request: ReturnType<typeof selection>) {
   return request.kind === 'save' ? request.projects.length + request.bots.length > 0
     : request.projectSlugs.length + request.botSlugs.length > 0
@@ -199,7 +206,7 @@ export default function Panel() {
   const diagnostics = read(report)
   const loading = read(busy)
   const disabled = loading || !allowed('save')
-  const importing = value?.plan.request.kind === 'import-blueprint'
+  const standalone = value?.plan.request.kind === 'import-blueprint' || value?.plan.request.kind === 'publish-blueprint'
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
   const choice = snapshot && (current === 'save' || current === 'restore')
     ? selection(snapshot, current) : null
@@ -213,7 +220,7 @@ export default function Panel() {
     {read(error) && <Problem message={read(error)!}/>}
     {!snapshot && !loading && current !== 'sync' && current !== 'doctor' &&
       <Text>Open Sync and check status to load your projects and bots.</Text>}
-    {snapshot && (value ? !importing : current === 'sync') && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
+    {snapshot && (value ? !standalone : current === 'sync') && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
     <Paged id="issues" items={issues} render={page => page.map((issue, i) => <Problem key={i} {...issue}/>)}/>
     {value ? <Review value={value}
       savedBots={snapshot?.bots.flatMap(bot => bot.slug && bot.orcaId ? [bot.orcaId] : []) ?? []} apply={() => run(apply)}
@@ -235,6 +242,8 @@ export default function Panel() {
           </Row>
           <Drift status={snapshot}/>
         </Stack>}
+        {snapshot && <ShareBot status={snapshot} disabled={loading || !allowed('publish-blueprint')}
+          preview={() => run(publishBlueprint)}/>}
         {snapshot && snapshot.projectBlueprints.length > 0 && <Blueprints items={snapshot.projectBlueprints}
           disabled={loading || !allowed('import-blueprint')} preview={importBlueprint}/>}
       </Stack>}

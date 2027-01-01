@@ -513,6 +513,45 @@ test('validates project blueprint imports without private repository settings', 
   rejects(model.parsePlanRequest({ ...request, path: '/tmp' }), '$.path')
 })
 
+test('validates standalone publish-blueprint requests and jobs with optional purpose', () => {
+  const draft = { ...fern(), purpose: null }
+  const request = {
+    kind: 'publish-blueprint',
+    projectRepoUrl: 'https://example.com/team/project.git',
+    baseRef: 'main',
+    botSlug: 'fern',
+    bot: { orcaBotId: 'bot-1', manifest: draft, replaceSettings: false }
+  }
+  assert.deepEqual(value(model.parsePlanRequest(request)), request)
+  assert.deepEqual(
+    value(model.parsePlanRequest({ ...request, bot: { orcaBotId: 'bot-1', manifest: null, replaceSettings: false } })),
+    { ...request, bot: { orcaBotId: 'bot-1', manifest: null, replaceSettings: false } }
+  )
+  const job = { ...runningJob(), kind: 'publish-blueprint' as const }
+  assert.deepEqual(value(model.parseJob(job)), job)
+
+  rejects(
+    model.parsePlanRequest({
+      ...request,
+      bot: { orcaBotId: 'bot-1', manifest: { ...draft, slug: 'other' }, replaceSettings: false }
+    }),
+    '$.bot.manifest.slug'
+  )
+  for (const [key, invalid] of Object.entries({
+    projectRepoUrl: ['https://token@example.com/repo', '/tmp/project', 'ext::cmd'],
+    baseRef: ['HEAD', '-main', '../main'],
+    botSlug: ['../fern', 'CON', '']
+  })) {
+    for (const input of [...invalid, null, undefined]) {
+      rejects(model.parsePlanRequest({ ...request, [key]: input }), '$.' + key)
+    }
+  }
+  for (const replaceSettings of [undefined, null, 'true']) {
+    rejects(model.parsePlanRequest({ ...request, bot: { ...request.bot, replaceSettings } }), '$.bot.replaceSettings')
+  }
+  rejects(model.parsePlanRequest({ ...request, bot: { orcaBotId: '-bad', manifest: null, replaceSettings: false } }), '$.bot.orcaBotId')
+})
+
 test('backup folder updates are included in plan approval', async () => {
   const plan: Plan = {
     schemaVersion: 1, request: { kind: 'connect' }, baseCommit: null, localDigest: DIGEST,

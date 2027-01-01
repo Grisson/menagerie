@@ -119,6 +119,13 @@ export type OrcaRepo = {
   remoteUrl: string | null
 }
 
+/** From `orca agent models --json`. */
+export type AvailableAgentInfo = {
+  agent: string
+  models: string[]
+  modelsKnown: boolean
+}
+
 /** `orca bot set --agent/--model/--effort`: null leaves a choice alone, `default` resets it. */
 export type OrcaBotLaunch = {
   /** Switching agent clears the model and effort, so pass the ones to keep in the same call. */
@@ -163,6 +170,11 @@ export interface OrcaCli {
   addRepo(path: string): Promise<OrcaRepo>
   /** `orca repo set-base-ref` */
   setBaseRef(repoId: string, ref: string): Promise<void>
+  /**
+   * `orca agent models --json`: returns null when the command is unsupported or unavailable so
+   * older Orca versions continue to work.
+   */
+  listAvailableAgents?(): Promise<AvailableAgentInfo[] | null>
 }
 
 /** The files a user writes in a local bot's folder. */

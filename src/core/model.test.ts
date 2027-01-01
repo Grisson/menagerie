@@ -625,3 +625,17 @@ test('validates per-computer state', () => {
   assert.deepEqual(value(model.parseLocalState(state)), state)
   rejects(model.parseLocalState({ ...state, lastSyncedCommit: 'HEAD' }), '$.lastSyncedCommit')
 })
+
+test('overwrite is an optional boolean for private bot saves only', () => {
+  const bot = { orcaBotId: 'bot-1', slug: 'fern', source: { kind: 'private' }, manifest: null }
+  const save = (overwrite: unknown, source = bot.source) => ({
+    kind: 'save', projects: [], bots: [{ ...bot, source, overwrite }]
+  })
+  const workspace = { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/fern' }
+  for (const request of [save(true), save(false), save(false, workspace)]) {
+    assert.deepEqual(value(model.parsePlanRequest(request)), request)
+  }
+  for (const request of [save(true, workspace), save('true'), save(null), save(1)]) {
+    rejects(model.parsePlanRequest(request), '$.bots[0].overwrite')
+  }
+})

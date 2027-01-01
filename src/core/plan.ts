@@ -587,7 +587,7 @@ function planBackupFolderUpdate(params: {
   backupFolder: BackupFolderStatus | null | undefined
   canMutate: boolean
   willPushNewCommit: boolean
-  hasHeadCommit: boolean
+  canClone: boolean
   actions: PlanAction[]
   warnings: string[]
   effects: PlanEffects
@@ -597,7 +597,7 @@ function planBackupFolderUpdate(params: {
     backupFolder,
     canMutate,
     willPushNewCommit,
-    hasHeadCommit,
+    canClone,
     actions,
     warnings,
     effects
@@ -607,7 +607,7 @@ function planBackupFolderUpdate(params: {
   }
   switch (backupFolder.state) {
     case 'not_created': {
-      if (!canMutate || (!hasHeadCommit && !willPushNewCommit)) {
+      if (!canMutate || (!canClone && !willPushNewCommit)) {
         return { path: backupFolder.path, state: backupFolder.state, mode: null }
       }
       effects.backupFolderUpdate = { path: backupFolder.path, mode: 'clone' }
@@ -715,7 +715,7 @@ async function buildConnectPlan(
     backupFolder: input.backupFolder,
     canMutate: conflicts.length === 0,
     willPushNewCommit: effects.connectRepoUrl !== null,
-    hasHeadCommit: input.repoStatus !== null && input.repoStatus.headCommit !== null,
+    canClone: input.repoStatus !== null, // Connect can also clone an unborn mirror.
     actions,
     warnings,
     effects
@@ -880,6 +880,7 @@ async function buildSavePlan(
         })
         continue
       }
+      const overwrite = selection.overwrite === true && selection.source.kind === 'private'
       const localFiles = normalizeLocalBotFiles(localFilesRaw)
       const effectiveBaseFiles = resolveEffectiveBaseBotFiles(input, selection.slug, orcaBot.id)
       const existingBot = botsBySlug.get(selection.slug) ?? null
@@ -896,7 +897,7 @@ async function buildSavePlan(
       const hasLiveOldId = localBotState !== null && orcaBotsById.has(localBotState.orcaBotId)
 
       // Resolve BotManifest. Never treat OrcaBot.choices === null as defaults or overwrite saved choices.
-      const existingSavedManifest =
+      let existingSavedManifest =
         existingBot?.blueprint?.manifest ??
         (existingBot?.binding.source.kind === 'workspace'
           ? (oldOwnerWsSnapshot?.blueprint?.manifest ?? null)
@@ -909,7 +910,17 @@ async function buildSavePlan(
           (!hasLiveOldId &&
             existingSavedManifest !== null &&
             existingSavedManifest.name.toLowerCase() === orcaBot.name.toLowerCase())
-        if (!isSameBot) {
+        if (!isSameBot && overwrite) {
+          warnings.push(`Replacing saved bot "${selection.slug}" with "${orcaBot.name}" from this computer.`)
+          existingSavedManifest = null
+          if (!selection.manifest) {
+            conflicts.push({
+              path: repoPaths.botBinding(selection.slug),
+              message: `Provide fresh settings to replace saved bot "${selection.slug}" with "${orcaBot.name}".`
+            })
+            continue
+          }
+        } else if (!isSameBot) {
           const ownerDetail = existingSavedManifest
             ? ` ("${existingSavedManifest.name}")`
             : ''
@@ -967,16 +978,17 @@ async function buildSavePlan(
 
       // Merge memory (always private repository only, never in shared bot blueprints).
       // When the bot does not yet exist in the private repo, use base = null so deletions are never inferred.
-      const memoryBase = existingBot === null ? null : effectiveBaseFiles
+      const savedMemory = overwrite ? null : existingBot?.memory
+      const memoryBase = savedMemory ? effectiveBaseFiles : null
       const memIndexMerge = mergeMemoryIndex({
         base: memoryBase?.memory.index ?? null,
         local: localFiles.memory.index,
-        remote: existingBot?.memory.index ?? null
+        remote: savedMemory?.index ?? null
       })
       const memFilesMerge = mergePortableFiles({
         base: memoryBase?.memory.files ?? null,
         local: localFiles.memory.files,
-        remote: existingBot?.memory.files ?? null
+        remote: savedMemory?.files ?? null
       })
       let botHasConflict = false
       for (const conflict of memFilesMerge.conflicts) {
@@ -993,11 +1005,11 @@ async function buildSavePlan(
       }
 
       if (selection.source.kind === 'private') {
-        const remoteBp = existingBot?.blueprint ?? null
+        const remoteBp = overwrite ? null : existingBot?.blueprint ?? null
         // Missing destination blueprint or changed source must never infer deletions from stale base.
         const blueprintBase = remoteBp === null || sourceChanged ? null : effectiveBaseFiles
 
-        const soulMerge = mergeTextFile({
+        const soulMerge = overwrite ? { merged: localFiles.soul, conflict: null } : mergeTextFile({
           path: 'SOUL.md',
           base: blueprintBase?.soul ?? null,
           local: localFiles.soul,
@@ -1049,6 +1061,9 @@ async function buildSavePlan(
           },
           blueprint: validatedBlueprint.value,
           memory: mergedMemory
+        }
+        if (overwrite) {
+          warnings.push(`Overwriting the backup of "${selection.slug}" with this computer’s files and memory.`)
         }
         botsBySlug.set(selection.slug, nextBot)
       } else {
@@ -1184,6 +1199,12 @@ async function buildSavePlan(
       bots: Array.from(botsBySlug.values())
     })
 
+    // An overwrite must not normalize unrelated bots' line endings or reorder their tools.
+    if (input.remoteConfig && sortedBots.some(bot => bot.overwrite)) {
+      const untouched = new Map(input.remoteConfig.bots.map(bot => [bot.binding.slug, bot]))
+      for (const bot of sortedBots) untouched.delete(bot.slug)
+      nextPrivateConfig.bots = nextPrivateConfig.bots.map(bot => untouched.get(bot.binding.slug) ?? bot)
+    }
     const configValidation = parsePrivateConfig(nextPrivateConfig)
     if (!configValidation.ok) {
       for (const issue of configValidation.issues) {
@@ -1222,7 +1243,7 @@ async function buildSavePlan(
     backupFolder: input.backupFolder,
     canMutate: repoReady && conflicts.length === 0,
     willPushNewCommit: effects.privateConfigChangedPaths.length > 0,
-    hasHeadCommit: input.repoStatus?.headCommit !== null && input.repoStatus !== null,
+    canClone: input.repoStatus?.headCommit !== null && input.repoStatus !== null,
     actions,
     warnings,
     effects
@@ -2466,7 +2487,7 @@ async function buildRestorePlan(
     backupFolder: input.backupFolder,
     canMutate: remoteConfig !== null,
     willPushNewCommit: false,
-    hasHeadCommit: input.repoStatus === null || input.repoStatus.headCommit !== null,
+    canClone: input.repoStatus === null || input.repoStatus.headCommit !== null,
     actions,
     warnings,
     effects

@@ -329,7 +329,9 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         }
         throw new MenagerieError('conflict', conflictHeadline(prepared.plan.conflicts))
       }
-      if (prepared.plan.actions.length === 0) {
+      // Even identical copies can have a stale merge base or a different local owner.
+      const overwrite = request.kind === 'save' && request.bots.some(bot => bot.overwrite)
+      if (prepared.plan.actions.length === 0 && !overwrite) {
         clearInterval(timer)
         await writes
         if (persistenceError) throw persistenceError

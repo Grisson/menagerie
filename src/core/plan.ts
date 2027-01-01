@@ -142,6 +142,12 @@ export type PlanInput = {
   importBaseProvenance?: Pick<ProjectBlueprintInput, 'repoUrl' | 'baseRef' | 'botSlug'> | null
   /** Optional list of agents and models available in Orca on this computer (`orca agent models --json`). */
   availableAgents?: readonly AvailableAgentInfo[] | null
+  /**
+   * Optional cross-scope bot ownership map (`orcaBotId -> owning slugs`) across all saved import
+   * scopes and private sync, used to block importing a different slug onto an already-owned local
+   * bot while keeping merge bases strictly isolated per `(repoUrl, baseRef)`.
+   */
+  knownBotOwners?: Readonly<Record<string, readonly string[]>> | null
   /** Optional digest helper; defaults to `model.digestOf` (Web Crypto SHA-256). */
   digestFn?: (value: unknown) => Promise<string>
 }
@@ -472,11 +478,25 @@ function deriveProjectSlugFromUrl(repoUrl: string): string {
   return parseSlug(candidate).ok ? candidate : 'project'
 }
 
-function normalizeAvailableAgentsForDigest(
-  availableAgents: readonly AvailableAgentInfo[] | null | undefined
+function relevantAvailableAgentsForDigest(
+  availableAgents: readonly AvailableAgentInfo[] | null | undefined,
+  effects: PlanEffects,
+  orcaBots: readonly OrcaBot[]
 ): { agent: string; models: string[]; modelsKnown: boolean }[] | null {
   if (availableAgents === undefined || availableAgents === null) return null
+  const orcaBotsById = new Map(orcaBots.map((bot) => [bot.id, bot]))
+  const neededAgents = new Set<string>()
+  for (const offer of effects.botOffers) {
+    neededAgents.add(offer.agent.toLowerCase())
+  }
+  for (const update of effects.botUpdates) {
+    if (update.launch === null) continue
+    const agent = update.launch.agent ?? orcaBotsById.get(update.orcaBotId)?.agent ?? null
+    if (agent !== null) neededAgents.add(agent.toLowerCase())
+  }
+  if (neededAgents.size === 0) return null
   return [...availableAgents]
+    .filter((entry) => neededAgents.has(entry.agent.toLowerCase()))
     .map((entry) => ({
       agent: entry.agent.toLowerCase(),
       models: sortStrings(entry.models),
@@ -1366,16 +1386,19 @@ async function planBotApply(params: {
     existingBot = nameMatches[0] ?? null
   }
 
-  // Guard sequential same-name imports: refuse to overwrite a local bot already linked to a different imported slug.
+  // Guard sequential same-name imports across all saved scopes: refuse to overwrite a local bot
+  // already linked to a different slug while keeping merge bases isolated per (repoUrl, baseRef).
   if (offerMode === 'import' && existingBot !== null) {
-    const otherImportedOwner =
-      input.localState?.bots.find(
-        (row) => row.orcaBotId === existingBot.id && row.slug !== botSlug
-      ) ?? null
-    if (otherImportedOwner !== null) {
+    const localOwners = (input.localState?.bots ?? [])
+      .filter((row) => row.orcaBotId === existingBot.id)
+      .map((row) => row.slug)
+    const crossScopeOwners = input.knownBotOwners?.[existingBot.id] ?? []
+    const otherOwnerSlug =
+      [...localOwners, ...crossScopeOwners].find((slug) => slug !== botSlug) ?? null
+    if (otherOwnerSlug !== null) {
       conflicts.push({
         path: repoPaths.botBinding(botSlug),
-        message: `Local Orca bot "${existingBot.name}" is already linked to imported bot "${otherImportedOwner.slug}"; cannot also import bot "${botSlug}" onto it.`
+        message: `Local Orca bot "${existingBot.name}" is already linked to bot "${otherOwnerSlug}"; cannot also import bot "${botSlug}" onto it.`
       })
       return { matchedBotId: null, reusedBase: false }
     }
@@ -1799,7 +1822,11 @@ async function buildImportBlueprintPlan(
       ? normalizeManifest(input.baseBotManifests[request.botSlug]!)
       : null
 
-  const availableAgentsForDigest = normalizeAvailableAgentsForDigest(input.availableAgents)
+  const availableAgentsForDigest = relevantAvailableAgentsForDigest(
+    input.availableAgents,
+    effects,
+    input.orcaBots
+  )
   const localDigest = await digestFn({
     kind: 'import-blueprint',
     platform: input.platform,
@@ -2443,7 +2470,11 @@ async function buildRestorePlan(
     effects
   })
 
-  const availableAgentsForDigest = normalizeAvailableAgentsForDigest(input.availableAgents)
+  const availableAgentsForDigest = relevantAvailableAgentsForDigest(
+    input.availableAgents,
+    effects,
+    input.orcaBots
+  )
   const localDigest = await digestFn({
     kind: 'restore',
     platform: input.platform,

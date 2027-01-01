@@ -3344,4 +3344,99 @@ test('v0.2.1 review: switching workspace bot from project A (Otto) to project B 
   assert.equal(sequentialImportBlocked.plan.actions.length, 0)
   assert.equal(sequentialImportBlocked.plan.conflicts.length, 1)
   assert.match(sequentialImportBlocked.plan.conflicts[0]!.message, /fern-a.*fern-b/)
+
+  // Cross-scope knownBotOwners: importing a different slug from another branch onto a bot
+  // already owned by "otto" blocks even when the current branch's localState is empty.
+  const crossBranchBlocked = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'other',
+        botSlug: 'otto-other'
+      },
+      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      repoStatus: null,
+      remoteConfig: null,
+      localState: null,
+      knownBotOwners: { 'bot-otto-1': ['otto'] },
+      orcaBots: [{ id: 'bot-otto-1', name: 'Otto', agent: 'codex', paused: false, choices: null }],
+      localBotFiles: {
+        'bot-otto-1': { soul: 'Otto main.\n', skills: [], memory: { index: null, files: [] } }
+      },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'other',
+        botSlug: 'otto-other',
+        revision: COMMIT_WS,
+        blueprint: {
+          ...ottoBlueprint('Otto other.\n'),
+          manifest: ottoManifest({ slug: 'otto-other', name: 'Otto' })
+        }
+      }
+    })
+  )
+  assert.equal(crossBranchBlocked.plan.actions.length, 0)
+  assert.equal(crossBranchBlocked.plan.conflicts.length, 1)
+  assert.match(crossBranchBlocked.plan.conflicts[0]!.message, /otto.*otto-other/)
+
+  // File-only restore and import digests must stay identical regardless of availableAgents changes.
+  const fileOnlyRestoreConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint('Updated soul.\n'),
+          manifest: fernManifest({ agent: 'claude', model: null, effort: null, tools: [] })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const restoreBase = {
+    request: { kind: 'restore' as const, projectSlugs: [], botSlugs: ['fern'] },
+    remoteConfig: fileOnlyRestoreConfig,
+    orcaBots: [{ id: 'bot-fern-1', name: 'Fern', agent: 'claude', paused: false, choices: null }],
+    localBotFiles: {
+      'bot-fern-1': { soul: '', skills: [], memory: { index: null, files: [] } }
+    }
+  }
+  const restoreEmptyAgents = await createPlan(baseInput({ ...restoreBase, availableAgents: [] }))
+  const restoreNullAgents = await createPlan(baseInput({ ...restoreBase, availableAgents: null }))
+  const restoreUnrelatedAgents = await createPlan(
+    baseInput({
+      ...restoreBase,
+      availableAgents: [{ agent: 'codex', models: ['gpt-5'], modelsKnown: true }]
+    })
+  )
+  assert.equal(restoreEmptyAgents.effects.botUpdates[0]!.launch, null)
+  assert.equal(restoreEmptyAgents.digest, restoreNullAgents.digest)
+  assert.equal(restoreEmptyAgents.digest, restoreUnrelatedAgents.digest)
+
+  const importBase = {
+    request: {
+      kind: 'import-blueprint' as const,
+      repoUrl: 'https://github.com/acme/teapot.git',
+      baseRef: 'main',
+      botSlug: 'otto'
+    },
+    settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+    repoStatus: null,
+    remoteConfig: null,
+    orcaBots: [{ id: 'bot-otto-1', name: 'Otto', agent: 'codex', paused: false, choices: null }],
+    localBotFiles: {
+      'bot-otto-1': { soul: '', skills: [], memory: { index: null, files: [] } }
+    },
+    projectBlueprint: {
+      repoUrl: 'https://github.com/acme/teapot.git',
+      baseRef: 'main',
+      botSlug: 'otto',
+      revision: COMMIT_WS,
+      blueprint: ottoBlueprint()
+    }
+  }
+  const importEmptyAgents = await createPlan(baseInput({ ...importBase, availableAgents: [] }))
+  const importNullAgents = await createPlan(baseInput({ ...importBase, availableAgents: null }))
+  assert.equal(importEmptyAgents.effects.botUpdates[0]!.launch, null)
+  assert.equal(importEmptyAgents.digest, importNullAgents.digest)
 })

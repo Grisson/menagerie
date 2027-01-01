@@ -128,6 +128,50 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
       delete stored.baseBotFiles
     }
     await orca.storage.set(stateKey, host)
+    if (host.localState.bots.length > 0) {
+      const rawScopes = await orca.storage.get('hostScopes')
+      const scopes = Array.isArray(rawScopes)
+        ? rawScopes.filter((item): item is string => typeof item === 'string')
+        : []
+      if (!scopes.includes(stateKey)) {
+        await orca.storage.set('hostScopes', [...scopes, stateKey])
+      }
+    }
+  }
+  async function knownBotOwners(): Promise<Record<string, string[]>> {
+    const owners = new Map<string, Set<string>>()
+    const add = (bots: readonly { slug: string; orcaBotId: string }[]) => {
+      for (const row of bots) {
+        let slugs = owners.get(row.orcaBotId)
+        if (!slugs) {
+          slugs = new Set()
+          owners.set(row.orcaBotId, slugs)
+        }
+        slugs.add(row.slug)
+      }
+    }
+    add(host.localState.bots)
+    const rawScopes = await orca.storage.get('hostScopes')
+    const scopeKeys = new Set<string>(
+      Array.isArray(rawScopes)
+        ? rawScopes.filter((item): item is string => typeof item === 'string')
+        : []
+    )
+    if (url) {
+      scopeKeys.add('host-' + createHash('sha256').update(url).digest('hex'))
+    }
+    for (const otherKey of scopeKeys) {
+      if (otherKey === stateKey) continue
+      const other = await orca.storage.get(otherKey) as LocalHostState | null
+      if (!other) continue
+      const parsedState = parseLocalState(other.localState)
+      if (parsedState.ok) add(parsedState.value.bots)
+    }
+    const result: Record<string, string[]> = {}
+    for (const id of [...owners.keys()].sort()) {
+      result[id] = [...owners.get(id)!].sort()
+    }
+    return result
   }
   const confirmed = async () => {
     const urls = await orca.storage.get('confirmedPrivate')
@@ -150,7 +194,7 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
   })
   return {
     git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
-    importSource, host, baseBotFiles, readBase, writeBase, save, store, visibility, privacy, confirm,
+    importSource, host, baseBotFiles, readBase, writeBase, save, knownBotOwners, store, visibility, privacy, confirm,
     cli: createOrcaCli({ ...options, orcaCliPath: settings.orcaCliPath, runner: deps.cliRunner }),
     files: createBotFileStore(deps.userData, deps.botsRoot)
   }

@@ -1333,4 +1333,37 @@ test('v0.2.1 review E2E: cross-project workspace slug switch (Otto -> Sage) is b
   const seqBlocked = await c.refused({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'fern-b' })
   assert.ok(seqBlocked.conflicts.some(item => /fern-a.*fern-b/.test(item.message)), JSON.stringify(seqBlocked.conflicts))
   assert.deepEqual(fingerprint(fernFolder), beforeSecondImport)
+
+  // Branch-switch case: "main" imported "otto" onto local Otto, then importing a different slug
+  // "otto-alt" targeting local Otto from branch "other" must still emit a blocking conflict!
+  const ottoFolder = c.addBot({ 'SOUL.md': PURPOSE + '\n' }, { id: 'otto-c', name: 'Otto', agent: 'codex' })
+  write(teapotC, {
+    '.menagerie/bots/otto/bot.json': JSON.stringify({ ...manifest, slug: 'otto', name: 'Otto', agent: 'codex', model: null, effort: null, tools: [] }),
+    '.menagerie/bots/otto/SOUL.md': 'Otto on main.\n'
+  })
+  world.commit(teapotC, 'Add Otto on main')
+  world.git(teapotC, 'checkout', '-b', 'other')
+  write(teapotC, {
+    '.menagerie/bots/otto-alt/bot.json': JSON.stringify({ ...manifest, slug: 'otto-alt', name: 'Otto', agent: 'codex', model: null, effort: null, tools: [] }),
+    '.menagerie/bots/otto-alt/SOUL.md': 'Otto alt on other.\n'
+  })
+  world.git(teapotC, 'add', '--all')
+  world.git(teapotC, 'commit', '--quiet', '-m', 'Add otto-alt on other')
+  world.git(teapotC, 'checkout', 'main')
+
+  // Also prove file-only import succeeds cleanly when availableAgents changes [] -> null between preview and start.
+  c.state.availableAgents = []
+  const ottoImport: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'otto' }
+  const ottoPreview = await c.preview(ottoImport)
+  assert.deepEqual(ottoPreview.plan.conflicts, [])
+  c.state.availableAgents = null
+  const ottoJob = await c.finish(value(await c.start(ottoPreview.digest)))
+  assert.equal(ottoJob.status, 'succeeded', JSON.stringify(ottoJob))
+  assert.equal(readFileSync(join(ottoFolder, 'SOUL.md'), 'utf8'), 'Otto on main.\n')
+
+  const beforeBranchSwitch = fingerprint(ottoFolder)
+  const crossBranchBlocked = await c.refused({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'other', botSlug: 'otto-alt' })
+  assert.equal(crossBranchBlocked.actions.length, 0)
+  assert.ok(crossBranchBlocked.conflicts.some(item => /otto.*otto-alt/.test(item.message)), JSON.stringify(crossBranchBlocked.conflicts))
+  assert.deepEqual(fingerprint(ottoFolder), beforeBranchSwitch)
 })

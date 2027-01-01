@@ -90,6 +90,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   }
 
   let projectBlueprint: ProjectBlueprintInput | null = null
+  let knownBotOwners: Record<string, string[]> | null = null
   if (request.kind === 'import-blueprint') {
     const { repoUrl, botSlug } = request
     const baseRef = request.baseRef
@@ -104,8 +105,9 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
       throw error
     })
     projectBlueprint = { repoUrl, baseRef, botSlug, blueprint: { manifest, soul, skills } }
+    knownBotOwners = await r.knownBotOwners()
     const bots = orcaBots.filter(bot => bot.name.toLowerCase() === manifest.name.toLowerCase())
-    if (bots.length === 1 && !host.localState.bots.some(row => row.orcaBotId === bots[0].id && row.slug !== botSlug)) {
+    if (bots.length === 1 && !(knownBotOwners[bots[0].id] ?? []).some(slug => slug !== botSlug)) {
       botIds.set(botSlug, bots[0].id)
       localBotTools[bots[0].id] = await cli.listBotToolNames(bots[0].name)
     }
@@ -181,6 +183,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     (!approvedFolder.update || unsafe(folder))
   const importBaseProvenance = r.importSource && r.baseBotFiles[r.importSource.botSlug] ? r.importSource : null
   const input = { projectBlueprint, importBaseProvenance, availableAgents,
+    ...(knownBotOwners !== null ? { knownBotOwners } : {}),
     backupFolder: skip ? approvedFolder.snapshot : folder,
     request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
     localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,

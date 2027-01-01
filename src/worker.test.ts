@@ -603,3 +603,34 @@ test('blocked preview after a merged workspace PR does not prematurely persist a
     beforePending
   )
 })
+
+test('file-only restore keeps the same approval digest when availableAgents changes between preview and start', async t => {
+  const { apply, preview, start, finish, git, root, state, soul } = await setup(t)
+  await apply(connect)
+  await apply({
+    ...save,
+    bots: [{
+      slug: 'fern',
+      orcaBotId: 'bot1',
+      source: { kind: 'private' },
+      manifest: { ...manifest, model: null, effort: null }
+    }]
+  })
+  const other = join(root, 'other')
+  git(root, 'clone', repoUrl, other)
+  writeFileSync(join(other, 'bots/fern/blueprint/SOUL.md'), 'Updated file-only soul.\n')
+  git(other, 'commit', '-am', 'File-only update')
+  git(other, 'push')
+
+  state.availableAgents = []
+  const approved = await preview(restore)
+  assert.deepEqual(approved.plan.conflicts, [])
+  assert.ok(approved.plan.actions.some(action => action.kind === 'write-bot-files'))
+  assert.equal(approved.plan.actions.some(action => action.id === 'configure-bot:fern'), false)
+
+  // Change availableAgents between plan.create and job.start (e.g. [] -> null).
+  state.availableAgents = null
+  const job = await finish(await start(approved.digest))
+  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  assert.equal(readFileSync(soul, 'utf8'), 'Updated file-only soul.\n')
+})

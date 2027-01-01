@@ -65,7 +65,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
   const calls: string[][] = []
   const state = { busy: false, visibility: 'auth_required', hold: false, agent: 'codex', failSet: false,
     otto: false, forgetError: 'No line in MEMORY.md states that fact. Pass its words as the line has them.',
-    savedProject: null as string | null, failHeartbeat: false, largestWrite: 0,
+    savedProject: null as string | null, projectUrl: workspace, failHeartbeat: false, largestWrite: 0,
     availableAgents: null as null | { agent: string; models: { id: string; resolvedModel?: string }[]; error?: string }[] }
   const real = createProcessRunner()
   const exec: ProcessRunner['exec'] = async (request, options) => {
@@ -85,7 +85,16 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
     return { ...result, stdout: result.stdout.toString() }
   } }
   if (previous) await createJournal(userData, 'old').saveJob(previous)
-  const host = mockHost({ settings: { privateRepoUrl: repoUrl,
+  const focus = { workspaceId: 'folder:fern' as string | null, hostId: null as string | null }
+  const host = mockHost({ results: {
+    'workspace.readContext': () => focus.workspaceId &&
+      { workspaceId: focus.workspaceId, branch: '', displayName: 'Fern', terminals: [] },
+    'workspace.list': () => ({ truncated: false, workspaces: [
+      { id: 'folder:fern', kind: 'folder', name: 'Fern', path: folder, branch: null, hostId: focus.hostId },
+      { id: 'folder:otto', kind: 'folder', name: 'Otto', path: join(botsRoot, 'otto'), branch: null, hostId: null },
+      { id: 'identity:tree', kind: 'worktree', name: 'Fern', path: checkout, branch: 'main', hostId: 'local' }
+    ] })
+  }, settings: { privateRepoUrl: repoUrl,
     backupParentDir: legacyBackup ? root : '', orcaCliPath: process.execPath, ...legacy },
     storage: previous ? { job: previous } : {} })
   const overrides: Record<string, string | null> = {}
@@ -121,7 +130,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
       if (args[0] === 'status') return reply({ app: { running: true }, target: { kind: 'local' } })
       switch (args.slice(0, 2).join(' ')) {
         case 'repo list': return reply({ repos: [{ id: 'repo1', displayName: 'Project', kind: 'git',
-          path: checkout, gitRemoteIdentity: { remoteUrl: workspace } }] })
+          path: checkout, gitRemoteIdentity: { remoteUrl: state.projectUrl } }] })
         case 'bot list': return reply({ bots: [{ id: 'bot1', name: 'Fern', agent: state.agent, paused: false },
           ...(state.otto ? [{ id: 'bot2', name: 'Otto', agent: 'codex', paused: false }] : [])] })
         case 'bot tools': return reply({ own: [] })
@@ -170,7 +179,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
     const dir = readdirSync(userData).find(name => name.startsWith('bases-'))!
     return readFileSync(join(userData, dir, slug + '.json'), 'utf8')
   }
-  return { overrides, worker, host, state, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
+  return { overrides, worker, host, state, focus, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
     base, folder, botsRoot }
 }
 
@@ -817,4 +826,106 @@ test('committed empty backup preview lists every new file before approval', asyn
   assert.equal(git(bare, 'rev-parse', 'main'), empty)
   assert.equal((await finish(await start(digest))).status, 'succeeded')
   assert.deepEqual([...paths].sort(), git(bare, 'diff', '--name-only', empty, 'main').split('\n'))
+})
+
+const scoped = (request: PlanRequest, orcaBotId = 'bot1', workspaceId = 'folder:fern') => ({ workspaceId, orcaBotId, request })
+const publish: PlanRequest = { kind: 'publish-blueprint', projectRepoUrl: workspace, baseRef: 'main', botSlug: 'fern',
+  bot: { orcaBotId: 'bot1', manifest, replaceSettings: false } }
+
+test('bot.current names the focused bot without touching Git', async t => {
+  const { worker, focus, userData } = await setup(t)
+  const current = async (workspaceId?: string | null) => value(await worker.request('bot.current', { workspaceId: workspaceId ?? null }))
+  const expected = { kind: 'bot', workspaceId: 'folder:fern',
+    bot: { orcaBotId: 'bot1', name: 'Fern', agent: 'codex', suggestedSlug: 'fern' } }
+  assert.deepEqual(await current(), expected)
+  focus.hostId = 'local'
+  assert.deepEqual(await current('folder:fern'), expected)
+  assert.deepEqual(await current('folder:otto'), { kind: 'unavailable', workspaceId: 'folder:fern', reason: 'mismatch' })
+  focus.workspaceId = 'identity:tree'
+  assert.deepEqual(await current(), { kind: 'not_bot', workspaceId: 'identity:tree', reason: 'not_bot_workspace' })
+  focus.workspaceId = null
+  assert.deepEqual(await current(), { kind: 'not_bot', workspaceId: null, reason: 'no_workspace' })
+  assert.deepEqual(readdirSync(userData), [])
+})
+
+test('a single-bot preview refuses any other bot, project, request or workspace', async t => {
+  const { worker, focus, apply, state, botsRoot } = await setup(t)
+  state.otto = true
+  mkdirSync(join(botsRoot, 'otto'))
+  writeFileSync(join(botsRoot, 'otto', 'bot.json'), '{"id":"bot2"}')
+  await apply(connect)
+  const otto = { slug: 'otto', orcaBotId: 'bot2', manifest: { ...manifest, slug: 'otto', name: 'Otto' }, source: { kind: 'private' } } as const
+  await apply({ ...save, bots: [...save.bots, otto] })
+  const refused = async (input: ReturnType<typeof scoped>, code: string) => {
+    const result = await worker.request('plan.createForBot', input)
+    assert.ok(!result.ok && result.error.code === code, JSON.stringify([input, result]))
+  }
+  for (const request of [
+    { ...save, bots: [otto] }, { ...save, bots: [...save.bots, otto] }, { ...save, bots: [] },
+    { ...save, projects: [{ orcaRepoId: 'repo1', slug: 'project' }] },
+    { ...restore, botSlugs: ['fern', 'otto'] }, { ...restore, botSlugs: [] }, { ...restore, projectSlugs: ['project'] },
+    { ...publish, bot: { ...publish.bot, orcaBotId: 'bot2' } },
+    connect, { kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' }
+  ] as PlanRequest[]) await refused(scoped(request), 'invalid_input')
+  await refused(scoped({ ...restore, botSlugs: ['otto'] }), 'conflict')
+  await refused(scoped({ ...restore, botSlugs: ['missing'] }), 'conflict')
+  await refused(scoped(save, 'bot1', 'folder:otto'), 'conflict')
+  await refused(scoped({ ...save, bots: [otto] }, 'bot2'), 'conflict')
+  for (const workspaceId of ['folder:otto', 'identity:tree', null]) {
+    focus.workspaceId = workspaceId
+    await refused(scoped(save), 'conflict')
+  }
+  focus.workspaceId = 'folder:fern'
+  assert.deepEqual(value(await worker.request('plan.createForBot', scoped(restore))).plan.conflicts, [])
+})
+
+test('changing bots after a preview blocks the start and writes nothing', async t => {
+  const { worker, focus, apply, git, bare, host, finish } = await setup(t)
+  await apply(connect)
+  for (const workspaceId of ['folder:otto', 'identity:tree', null]) {
+    focus.workspaceId = 'folder:fern'
+    const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
+    const before = JSON.stringify(host.data())
+    focus.workspaceId = workspaceId
+    for (const message of [/^Selected bot changed since preview\. Preview again\.$/, /^Review a new plan/]) {
+      const result = await worker.request('job.start', { planDigest: digest })
+      assert.ok(!result.ok && result.error.code === 'plan_stale')
+      assert.match(result.error.message, message)
+      focus.workspaceId = 'folder:fern'
+    }
+    assert.equal(JSON.stringify(host.data()), before)
+    assert.equal(git(bare, 'for-each-ref'), '')
+  }
+  const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
+  const job = await finish(value(await worker.request('job.start', { planDigest: digest })))
+  assert.equal(job.status, 'succeeded')
+})
+
+test('changing bots after the start does not redirect or stop the job', async t => {
+  const { worker, focus, apply, state, git, bare, finish } = await setup(t)
+  await apply(connect)
+  const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
+  const started = value(await worker.request('job.start', { planDigest: digest }))
+  focus.workspaceId = 'folder:otto'
+  state.otto = true
+  assert.equal((await finish(started)).status, 'succeeded')
+  assert.deepEqual(git(bare, 'ls-tree', '--name-only', 'main:bots').split('\n'), ['fern'])
+})
+
+test('the private repository is never offered as a project, under any address', async t => {
+  const { worker, state, overrides } = await setup(t)
+  for (const url of [repoUrl, repoUrl.replace('.git', ''), 'git@git.example.com:me/private.git']) {
+    state.projectUrl = url
+    const snapshot = value(await worker.request('status.get'))
+    assert.deepEqual([snapshot.localProjects, snapshot.projects, snapshot.projectBlueprints], [[], [], []])
+    for (const request of [
+      { ...publish, projectRepoUrl: url }, { kind: 'import-blueprint', repoUrl: url, baseRef: 'main', botSlug: 'fern' }
+    ] as PlanRequest[]) {
+      const result = await worker.request('plan.create', request)
+      assert.ok(!result.ok && result.error.code === 'conflict')
+      assert.match(result.error.message, /separate from your private backup/)
+    }
+  }
+  Object.assign(overrides, { privateRepoUrl: null })
+  assert.equal(value(await worker.request('status.get')).localProjects?.length, 1)
 })

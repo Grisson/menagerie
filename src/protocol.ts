@@ -1,6 +1,7 @@
 // The panel <-> worker contract, declared once for both sides. Every field is present in every
 // message: absent values are null, because Orca rejects replies that contain undefined.
 import type {
+  BotSource,
   ErrorInfo,
   JobRecord,
   MenagerieSettings,
@@ -32,6 +33,8 @@ export type ItemStatus = {
   name: string
   state: SyncState
   detail: string | null
+  /** Where a saved bot's blueprint lives. Only saved bots have it. */
+  source?: BotSource
 }
 
 export type BackupFolderState = 'not_created' | 'up_to_date' | 'behind' | 'dirty' | 'diverged' | 'conflict'
@@ -54,6 +57,21 @@ export type LocalBotSummary = {
   agent: string
   suggestedSlug: string
 }
+
+/**
+ * The bot whose home is the focused workspace. Anything Menagerie cannot prove is `not_bot` or
+ * `unavailable`, never a guess. `workspaceId` is the one the worker saw.
+ */
+export type CurrentBotResult =
+  | { kind: 'bot'; workspaceId: string; bot: LocalBotSummary }
+  | { kind: 'not_bot'; workspaceId: string | null; reason: 'no_workspace' | 'not_bot_workspace' }
+  | {
+      kind: 'unavailable'
+      workspaceId: string | null
+      reason: 'host_unavailable' | 'ambiguous' | 'truncated' | 'remote_host' | 'mismatch'
+    }
+
+export type PlanPreview = { plan: Plan; digest: string }
 
 export type LocalProjectSummary = {
   orcaRepoId: string
@@ -106,11 +124,21 @@ declare module 'orca' {
     'status.get': { output: Reply<StatusSnapshot> }
     'doctor.run': { output: Reply<DoctorReport> }
     'repo.checkVisibility': { input: { repoUrl: string }; output: Reply<RepoVisibilityResult> }
+    /** Quick: reads no Git repository. `workspaceId` is the one the panel saw; a different one is a `mismatch`. */
+    'bot.current': { input: { workspaceId?: string | null }; output: Reply<CurrentBotResult> }
     /**
      * Changes nothing. The panel shows the plan, including the repository, base revision and branch
      * of each `workspacePublications` entry, and approves it all by its digest.
      */
-    'plan.create': { input: PlanRequest; output: Reply<{ plan: Plan; digest: string }> }
+    'plan.create': { input: PlanRequest; output: Reply<PlanPreview> }
+    /**
+     * Like `plan.create`, for a save, restore or publish of only the focused bot. `job.start` checks
+     * the focused bot again and answers `plan_stale` if it changed.
+     */
+    'plan.createForBot': {
+      input: { workspaceId: string; orcaBotId: string; request: PlanRequest }
+      output: Reply<PlanPreview>
+    }
     /**
      * Answers once the job has started. `plan_stale` when the digest is not the latest plan's. If a
      * workspace base revision moves later, the job itself fails with `plan_stale`. Published

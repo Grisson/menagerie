@@ -266,3 +266,16 @@ test('listAvailableAgents parses orca agent models --json including error entrie
     { code: 'cancelled' }
   )
 })
+
+test('workspaces keep their exact id and only an explicit mark makes a bot home', async () => {
+  const tree = { worktreeId: 'folder:1', path: '/bots/fern', hostId: 'local', botHome: true }
+  const { calls, cli } = fake({ truncated: false, worktrees: [tree, { worktreeId: 'r::/p', path: '/p', bot: 'Fern' }] },
+    { worktrees: [] }, { truncated: false, worktrees: [{ path: '/p' }] })
+  assert.deepEqual(await cli.listWorktrees(), { truncated: false, worktrees: [
+    { id: 'folder:1', path: '/bots/fern', hostId: 'local', botHome: true },
+    { id: 'r::/p', path: '/p', hostId: null, botHome: false }
+  ] })
+  assert.equal((await cli.listWorktrees()).truncated, true)
+  await assert.rejects(cli.listWorktrees(), { code: 'orca_cli_failed' })
+  assert.deepEqual(calls[1], ['worktree', 'ps', '--environment', 'local', '--json'])
+})

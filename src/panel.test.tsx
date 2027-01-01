@@ -1225,3 +1225,115 @@ test('Advanced save per-bot Overwrite backup copy sends overwrite for private bo
     requests[1].bots[0].overwrite === undefined, 'overwrite not omitted on subsequent save')
   clean(p)
 })
+
+test('saving settings vetoes auto-connect for dirty, diverged, or conflict backup folders even when repo is not connected', async () => {
+  for (const state of ['dirty', 'diverged', 'conflict'] as const) {
+    let calls = 0
+    let current = ready.settings
+    const p = await open('settings', {
+      'status.get': () => ok({
+        ...ready,
+        settings: current,
+        repo: null,
+        backupFolder: { ...dirtyFolder.backupFolder!, state }
+      }),
+      'settings.save': input => {
+        current = input
+        return ok(input)
+      },
+      'job.run': request => {
+        calls++
+        return ok({ ...running, kind: request.kind })
+      }
+    })
+    await p.press(button('Save settings'))
+    expect(calls === 0, 'unexpected auto-connect for !repo + ' + state)
+    expect(p.find({ text: 'Settings saved.' }), 'missing saved notice for !repo + ' + state)
+    clean(p)
+  }
+})
+
+test('saving settings skips auto-connect if a live status.changed event supersedes privateRepoUrl or backupParentDir', async () => {
+  for (const patch of [
+    { privateRepoUrl: 'https://git.example.com/me/other.git' },
+    { backupParentDir: '/home/me/OtherBackups' }
+  ] as const) {
+    let calls = 0
+    let checks = 0
+    let current: MenagerieSettings = {
+      privateRepoUrl: ready.repo!.url,
+      backupParentDir: '/home/me/Backups',
+      orcaCliPath: null
+    }
+    let p!: TestPanel
+    let pushed = Promise.resolve()
+    p = await open('settings', {
+      'status.get': () => ok({ ...ready, settings: current, repo: null }),
+      'settings.save': input => {
+        current = input
+        return ok(input)
+      },
+      'repo.checkVisibility': async () => {
+        if (++checks === 2) {
+          pushed = p.post('status.changed', { ...ready, settings: { ...current, ...patch }, repo: null })
+          await new Promise<void>(resolve => setImmediate(resolve))
+        }
+        return ok({ visibility: 'auth_required' as const, detail: null, checkedAt: 1 })
+      },
+      'job.run': request => {
+        calls++
+        return ok({ ...running, kind: request.kind })
+      }
+    })
+    await p.press(button('Save settings'))
+    await pushed
+    expect(calls === 0, 'auto-connected after superseded settings: ' + JSON.stringify(patch))
+    clean(p)
+  }
+})
+
+test('overwrite consent clears on Save settings, bot deselection, slug edits, and workspace switch', async () => {
+  const overwriteSwitch = { label: 'Overwrite backup copy' }
+  let current = ready.settings
+  const p = await open('ready', {
+    'status.get': () => ok({ ...ready, settings: current }),
+    'settings.save': input => {
+      current = input
+      return ok(input)
+    }
+  })
+  await p.toggle(options)
+  await p.toggle(overwriteSwitch)
+  expect(p.find(button('Overwrite Fern in backup')), 'Sync overwrite not enabled')
+  await p.select(tabs, 'settings')
+  await p.type(repoField, 'https://git.example.com/me/private-b.git', { replace: true })
+  await p.press(button('Save settings'))
+  await p.select(tabs, 'sync')
+  expect(p.find(save) && !p.find(button('Overwrite Fern in backup')), 'Sync overwrite survived Save settings')
+  clean(p)
+
+  // Advanced save: deselecting bot, editing target slug, and workspace switch all clear overwrite.
+  const q = await open('settings', {
+    'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
+    'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] })
+  })
+  await q.toggle(advanced)
+  const botCheckbox = { label: /Bot · Fern/ }
+  await q.toggle(botCheckbox)
+  await q.toggle(overwriteSwitch)
+  expect(q.valueOf(overwriteSwitch), 'Advanced save overwrite not enabled')
+  await q.toggle(botCheckbox)
+  await q.toggle(botCheckbox)
+  expect(!q.valueOf(overwriteSwitch), 'Advanced save overwrite survived deselecting bot')
+
+  await q.toggle(overwriteSwitch)
+  expect(q.valueOf(overwriteSwitch), 'Advanced save overwrite not re-enabled before slug edit')
+  await q.type({ label: 'Short name' }, 'fern-two', { replace: true })
+  expect(!q.valueOf(overwriteSwitch), 'Advanced save overwrite survived slug edit')
+
+  await q.toggle(overwriteSwitch)
+  expect(q.valueOf(overwriteSwitch), 'Advanced save overwrite not re-enabled before workspace switch')
+  await workspace(q, 'B')
+  expect(!q.valueOf(overwriteSwitch), 'Advanced save overwrite survived workspace switch')
+  clean(q)
+})

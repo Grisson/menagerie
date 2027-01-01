@@ -35,6 +35,7 @@ async function checkBot() {
   if (workspaceId === undefined && next?.kind === 'bot') workspaceId = next.workspaceId
   if (next?.kind !== 'bot' || (previous?.kind === 'bot' && previous.bot.orcaBotId !== next.bot.orcaBotId)) {
     resetShare()
+    clearOverwrite()
   }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
 }
@@ -136,22 +137,35 @@ async function saveSettings(fields: MenagerieSettings) {
     orcaCliPath: fields.orcaCliPath?.trim() || null
   }))
   if (!value) return
+  resetShare()
+  clearOverwrite()
   set(edits, {})
   set(saved, true)
   set(report, null)
   set(status, { ...read(status)!, settings: value })
   const fresh = await refresh()
-  const needsConnect = !fresh?.repo ||
-    fresh.backupFolder?.state === 'not_created' ||
-    fresh.backupFolder?.state === 'behind'
+  const live = read(status)
+  const freshFolder = fresh?.backupFolder?.state
+  const liveFolder = live?.backupFolder?.state
+  const unsafeFolder =
+    freshFolder === 'dirty' || freshFolder === 'diverged' || freshFolder === 'conflict' ||
+    liveFolder === 'dirty' || liveFolder === 'diverged' || liveFolder === 'conflict'
+  const needsConnect = !unsafeFolder &&
+    (!fresh?.repo || freshFolder === 'not_created' || freshFolder === 'behind') &&
+    (!live?.repo || liveFolder === 'not_created' || liveFolder === 'behind')
   if (
     fresh &&
+    live &&
     value.privateRepoUrl &&
     fresh.settings.privateRepoUrl === value.privateRepoUrl &&
     fresh.settings.backupParentDir === value.backupParentDir &&
+    live.settings.privateRepoUrl === value.privateRepoUrl &&
+    live.settings.backupParentDir === value.backupParentDir &&
     fresh.settingsIssues.length === 0 &&
+    live.settingsIssues.length === 0 &&
     read(visibility)?.visibility === 'auth_required' &&
     fresh.job?.status !== 'running' &&
+    live.job?.status !== 'running' &&
     read(job)?.status !== 'running' &&
     needsConnect
   ) {
@@ -225,6 +239,7 @@ export function setup(ctx: PanelContext) {
       if (id === workspaceId) return
       workspaceId = id
       resetShare()
+      clearOverwrite()
       if (read(view) === 'sync') {
         // job.runForBot can report the focus change before Orca delivers this event.
         const problem = read(error)

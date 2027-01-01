@@ -162,11 +162,11 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
       const label = bot ? 'Bot' : !save && !item.orcaId ? 'Clone project' : 'Project'
       return <Card key={key}>
         <Checkbox label={label + ' · ' + short(item.name, 200)} description={stateLabel[item.state]}
-          checked={draft.selected} onChange={selected => change({ selected })}/>
+          checked={draft.selected} onChange={selected => change({ selected, ...(selected ? {} : { overwrite: false }) })}/>
         {item.slug && <Text muted>{item.slug}</Text>}
         {save && draft.selected && <Stack>
           {!item.slug && <Input label="Short name" maxLength={64} value={draft.slug}
-            onChange={slug => change({ slug })}/>}
+            onChange={slug => change({ slug, overwrite: false })}/>}
           {bot && <Stack>
             {item.slug && <Switch label="Replace saved settings" checked={draft.edit}
               onChange={edit => change({ edit })}/>}

@@ -1,4 +1,4 @@
-import { atom, Button, Card, Checkbox, Heading, Input, read, Select, Stack, Switch, Text, update } from 'orca'
+import { atom, Button, Card, Checkbox, Heading, Input, read, Select, set, Stack, Switch, Text, update } from 'orca'
 import { hasCredential, parseBinding, parseSlug, repoPaths, type BotTool, type BotManifest, type PlanRequest } from '../core/model.ts'
 import type { ItemStatus, StatusSnapshot } from '../protocol.ts'
 import { Paged, short, stateLabel } from './common.tsx'
@@ -50,16 +50,25 @@ export function needsDestination(status: StatusSnapshot) {
   return choices(status, 'save').some(({ draft }) => draft.selected && draft.publish === null)
 }
 
-export function selection(status: StatusSnapshot, mode: Mode): Extract<PlanRequest, { kind: Mode }> {
+export const cloneRoot = atom('')
+
+export function selection(status: StatusSnapshot, mode: Mode): {
+  request: Extract<PlanRequest, { kind: Mode }>
+  cloning: boolean
+} {
   const selected = choices(status, mode).filter(row => row.draft.selected)
   const bots = selected.filter(row => row.bot)
   const projects = selected.filter(row => !row.bot)
-  if (mode === 'restore') return {
-    kind: mode,
-    projectSlugs: projects.map(row => row.draft.slug),
-    botSlugs: bots.map(row => row.draft.slug)
+  if (mode === 'restore') {
+    const cloning = projects.some(row => !row.item.orcaId)
+    return { cloning, request: {
+      kind: mode,
+      projectSlugs: projects.map(row => row.draft.slug),
+      botSlugs: bots.map(row => row.draft.slug),
+      cloneRoot: cloning ? read(cloneRoot).trim() || null : null
+    } }
   }
-  return {
+  const request: Extract<PlanRequest, { kind: 'save' }> = {
     kind: mode,
     projects: projects.map(({ item, draft }) => ({ orcaRepoId: item.orcaId!, slug: draft.slug })),
     bots: bots.map(({ item, draft }) => ({
@@ -76,6 +85,7 @@ export function selection(status: StatusSnapshot, mode: Mode): Extract<PlanReque
       } : null
     }))
   }
+  return { request, cloning: false }
 }
 
 function BotFields({ draft, change, item }: ReturnType<typeof choices>[number]) {
@@ -117,13 +127,13 @@ function BotFields({ draft, change, item }: ReturnType<typeof choices>[number]) 
   </Stack>
 }
 
-export function Selection({ status, mode }: { status: StatusSnapshot; mode: Mode }) {
+export function Selection({ status, mode, cloning }: { status: StatusSnapshot; mode: Mode; cloning: boolean }) {
   const rows = choices(status, mode)
   const save = mode === 'save'
   return <Stack>
     <Heading>{save ? 'Save to your private repository' : 'Restore on this computer'}</Heading>
     <Text>{save ? 'Choose projects and bots. Give each new item a short name with lowercase letters, numbers and hyphens.'
-      : 'Choose what to restore. Missing projects will be copied into your Projects folder. Review each path before applying.'}</Text>
+      : 'Choose what to restore. Review each path before applying.'}</Text>
     <Text>{rows.filter(row => row.draft.selected).length} of {rows.length} selected</Text>
     <Paged id={mode} items={rows} size={4} render={page => page.map(row => {
       const { item, key, draft, bot, change } = row
@@ -153,6 +163,11 @@ export function Selection({ status, mode }: { status: StatusSnapshot; mode: Mode
         </Stack>}
       </Card>
     })}/>
+    {cloning && <Stack gap="xs">
+      <Input label="Folder for cloned projects" placeholder="~/Code" value={read(cloneRoot)}
+        onChange={value => set(cloneRoot, value)}/>
+      <Text muted>Where to create local copies of missing projects on this computer.</Text>
+    </Stack>}
   </Stack>
 }
 

@@ -1,10 +1,37 @@
 import {
-  atom, Button, Badge, Callout, Card, Checkbox, Code, Heading, Link, Progress, read,
+  atom, Button, Badge, Callout, Card, Checkbox, Code, Heading, Input, Link, Progress, read,
   RelativeTime, Row, Stack, Text, update
 } from 'orca'
-import type { JobRecord, PlanAction, RepoVisibilityResult } from '../core/model.ts'
+import { hasCredential, type MenagerieSettings, type JobRecord, type PlanAction, type RepoVisibilityResult } from '../core/model.ts'
 import type { BackupFolderStatus, DoctorReport, ProjectBlueprintSummary, StatusSnapshot } from '../protocol.ts'
 import { folderLabel, Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
+
+export function SettingsForm({ fields, advanced, disabled, change, save }: {
+  fields: MenagerieSettings; advanced: boolean; disabled: boolean
+  change: (patch: Partial<MenagerieSettings>) => void; save: () => void
+}) {
+  const url = fields.privateRepoUrl ?? ''
+  return <Card>
+    <Row wrap justify="between">
+      <Heading level={3}>Private backups</Heading>
+      {!advanced && <Badge>Not connected</Badge>}
+    </Row>
+    <Text>Optional. You can share and import bots without a private backup repo.</Text>
+    <Input label="Private backup repo URL" value={url} disabled={disabled}
+      type={hasCredential(url) || /^\s*https?:\/\/[^/]*@/i.test(url) ? 'password' : 'text'} onChange={privateRepoUrl => change({ privateRepoUrl })}/>
+    <Text muted>Leave passwords and tokens out of the URL.</Text>
+    <Input label="Backup folder location" value={fields.backupParentDir ?? ''} disabled={disabled}
+      onChange={backupParentDir => change({ backupParentDir })}/>
+    <Text muted>Where to keep a visible copy of your backup repo. Leave blank to use Menagerie's default folder.</Text>
+    {advanced && <Stack gap="xs">
+      <Heading level={3}>Advanced (optional)</Heading>
+      <Input label="Orca CLI path" value={fields.orcaCliPath ?? ''} disabled={disabled}
+        onChange={orcaCliPath => change({ orcaCliPath })}/>
+      <Text muted>Leave blank for automatic detection.</Text>
+    </Stack>}
+    <Button disabled={disabled} onPress={save}>Save settings</Button>
+  </Card>
+}
 
 export function Connection({ status, visibility, target }: {
   status: StatusSnapshot; visibility: RepoVisibilityResult | null; target: string | null
@@ -25,8 +52,8 @@ export function Connection({ status, visibility, target }: {
       {lastSyncedAt === null ? <Text muted>Never synced</Text>
         : <Text muted>Last synced <RelativeTime at={lastSyncedAt}/></Text>}
     </Stack> : target ? <Text>{target}</Text> :
-      <Text>You only need this to back up your own setup. Sharing and importing bots works without it. In Menagerie settings, enter your Private repository URL and Projects folder. Leave passwords and tokens out of the URL. Then check status.</Text>}
-    {access === 'public' && <Problem message="Choose a private repository in Menagerie settings before syncing."/>}
+      <Text>Check the private backup repo URL on the Settings tab.</Text>}
+    {access === 'public' && <Problem message="Choose a private repository on the Settings tab before syncing."/>}
     {access === 'unknown' && <Text tone="warning">Check your connection and try Check Status again.</Text>}
     {visibility?.detail && <Text muted>{safeMessage(visibility.detail)}</Text>}
   </Card>
@@ -62,7 +89,7 @@ export function Blueprints({ items, disabled, preview }: {
   preview: (item: ProjectBlueprintSummary) => void
 }) {
   return <Stack>
-    <Heading level={3}>Shared bot blueprints</Heading>
+    <Heading level={3}>Project bot blueprints</Heading>
     <Text>Your projects share these bots. Preview one to see what it adds before you import it.</Text>
     <Paged id="blueprints" items={items} size={4} render={page => page.map(item =>
       <Card key={JSON.stringify([item.projectPath, item.repoUrl, item.baseRef, item.botSlug])}>

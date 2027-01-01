@@ -26,7 +26,7 @@ export const restore: StatusSnapshot = {
 }
 export const plan: Plan = {
   schemaVersion: 1, localDigest: 'sha256:' + 'b'.repeat(64), baseCommit: ready.repo!.headCommit,
-  request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: ['fern'] },
+  request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: ['fern'], cloneRoot: '~/Projects' },
   workspacePublications: [], warnings: [], conflicts: [],
   actions: [
     { id: 'copy', kind: 'clone-project', projectSlug: 'teapot', botSlug: null,
@@ -41,7 +41,7 @@ export const digest = 'sha256:' + 'c'.repeat(64)
 export const running: JobRecord = {
   schemaVersion: 1, id: 'job1', kind: 'restore', status: 'running', workerInstanceId: 'worker1',
   startedAt: now - 10000, heartbeatAt: now, finishedAt: null, childPid: null,
-  progress: { completed: 1, total: 3, message: 'Copying Teapot into your Projects folder…' },
+  progress: { completed: 1, total: 3, message: 'Creating a local copy of Teapot…' },
   error: null, planDigest: digest, publications: []
 }
 
@@ -52,7 +52,7 @@ export const blueprint: ProjectBlueprintSummary = {
 }
 /** Someone who has the project in Orca but never set up a private backup repository. */
 export const contributor: StatusSnapshot = {
-  ...ready, repo: null, projects: [], bots: [], lastSyncedAt: null, projectBlueprints: [blueprint]
+  ...ready, settings: { ...ready.settings, privateRepoUrl: null }, repo: null, projects: [], bots: [], lastSyncedAt: null, projectBlueprints: [blueprint]
 }
 export const importPlan: Plan = {
   ...plan, baseCommit: null,
@@ -100,24 +100,24 @@ const doctor: DoctorReport = {
   checkedAt: now,
   checks: [
     { id: 'orca', label: 'Orca command-line tool', result: 'error', detail: 'Could not find Orca.',
-      fix: 'Enter the full Orca CLI path in Menagerie settings.' },
+      fix: 'Enter the full Orca CLI path on the Settings tab.' },
     { id: 'git', label: 'Git', result: 'ok', detail: 'Installed', fix: null },
     { id: 'agents', label: 'Installed agents', result: 'ok', detail: 'Claude and Codex', fix: null },
-    { id: 'folder', label: 'Projects folder', result: 'ok', detail: '/home/me/Projects', fix: null }
+    { id: 'folder', label: 'Backup folder', result: 'ok', detail: 'Optional', fix: null }
   ]
 }
 
-function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan = plan) {
+function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan | null = null) {
   return {
     persisted: { plugin: { view } },
     requests: {
       'status.get': ok(snapshot),
       'repo.checkVisibility': () => {
         // Visual checks cannot click Preview. Seed only the check renderer after status loads.
-        if (view === 'restore') set(preview, { plan: changes, digest })
+        if (changes) set(preview, { plan: changes, digest })
         return ok({ visibility: 'auth_required' as const, checkedAt: now, detail: null })
       },
-      'plan.create': ok({ plan: changes, digest }),
+      'plan.create': ok({ plan: changes ?? plan, digest }),
       'doctor.run': ok(doctor)
     }
   }
@@ -125,7 +125,7 @@ function scenario(snapshot: StatusSnapshot, view = 'sync', changes: Plan = plan)
 
 // Seeds the preview as if Preview had been pressed. For screens that never check repository privacy.
 function reviewing(snapshot: StatusSnapshot, changes: Plan) {
-  const base = scenario(snapshot, 'sync', changes)
+  const base = scenario(snapshot)
   return { ...base, requests: { ...base.requests, 'status.get': () => {
     set(preview, { plan: changes, digest })
     return ok(snapshot)
@@ -151,9 +151,11 @@ function choosing(snapshot: StatusSnapshot) {
 }
 
 export default defineCheck({
-  fresh: scenario({ ...ready, repo: null, projects: [], bots: [], lastSyncedAt: null }),
+  fresh: scenario({ ...sharer, projectBlueprints: [blueprint] }),
+  settings: scenario(ready, 'settings'),
+  'restore-missing': scenario(restore, 'restore'),
   ready: scenario(ready),
-  'plan-review': scenario(restore, 'restore'),
+  'plan-review': scenario(restore, 'restore', plan),
   'secret-blocked': scenario(restore, 'restore', {
     ...plan, conflicts: [{ path: 'bots/fern/MEMORY.md', message: 'Line 8 · Possible secret (API key)' }]
   }),

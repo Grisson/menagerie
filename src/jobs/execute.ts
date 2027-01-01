@@ -1,10 +1,15 @@
 import { backupFolder, unsafe } from './backup.ts'
 import { cloneProject } from '../adapters/git/projects.ts'
-import { digestOf, MenagerieError, type JobRecord } from '../core/model.ts'
+import { digestOf, hasCredential, MenagerieError, type JobRecord } from '../core/model.ts'
 import { botFilesDigest } from '../core/plan.ts'
 import { pathsEqual } from '../core/paths.ts'
+import { scanText } from '../security/scanner.ts'
 import { checkCancelled, type Runtime } from './runtime.ts'
 import type { Prepared } from './plan.ts'
+
+function safeDiagnosticValue(value: string): string {
+  return hasCredential(value) || scanText('diagnostic', value).length > 0 ? '[redacted]' : value
+}
 
 export async function execute(r: Runtime, prepared: Prepared,
   published: (result: JobRecord['publications'][number]) => Promise<void>) {
@@ -100,15 +105,18 @@ export async function execute(r: Runtime, prepared: Prepared,
         } catch (error) {
           if (error instanceof MenagerieError && error.code === 'orca_cli_failed') {
             const targetAgent = launch.agent ?? input.orcaBots.find(item => item.id === orcaBotId)?.agent ?? null
+            const safeBot = safeDiagnosticValue(botName)
+            const safeAgent = targetAgent ? safeDiagnosticValue(targetAgent) : null
+            const safeModel = launch.model ? safeDiagnosticValue(launch.model) : null
             const detail = [
-              targetAgent ? `agent "${targetAgent}"` : null,
-              launch.model ? `model "${launch.model}"` : null
+              safeAgent ? `agent "${safeAgent}"` : null,
+              safeModel ? `model "${safeModel}"` : null
             ].filter(Boolean).join(' and ')
             throw new MenagerieError(
               'orca_cli_failed',
               detail
-                ? `Could not configure bot "${botName}" with ${detail}. Check that it is available in Orca, then ${retry}.`
-                : `Could not configure launch settings for bot "${botName}". Check that the agent and model are available in Orca, then ${retry}.`
+                ? `Could not configure bot "${safeBot}" with ${detail}. Check that it is available in Orca, then ${retry}.`
+                : `Could not configure launch settings for bot "${safeBot}". Check that the agent and model are available in Orca, then ${retry}.`
             )
           }
           throw error

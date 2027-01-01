@@ -117,10 +117,10 @@ async function diagnose() {
   set(report, result(await plugin.request('doctor.run')))
 }
 
-/** Importing a bot blueprint reads only the project's repository, so it needs no private one. */
+/** Importing or publishing a standalone bot blueprint reads only the project's repository, so it needs no private one. */
 function allowed(kind: PlanRequest['kind']) {
   if (read(job)?.status === 'running') return false
-  return kind === 'import-blueprint' ||
+  return kind === 'import-blueprint' || kind === 'publish-blueprint' ||
     (read(visibility)?.visibility === 'auth_required' && !read(status)?.settingsIssues.length)
 }
 

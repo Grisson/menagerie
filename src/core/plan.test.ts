@@ -3111,4 +3111,237 @@ test('v0.2.1: restore and import-blueprint block missing agents and unavailable 
   assert.equal(importMissingAgent.plan.actions.length, 0)
   assert.equal(importMissingAgent.plan.conflicts.length, 1)
   assert.match(importMissingAgent.plan.conflicts[0]!.message, /Agent "codex".*"Otto"/)
+
+  // 5) model: "default" (case-insensitive) is accepted as valid reset semantics for offer-bot and setBotLaunch!
+  for (const resetModel of ['default', 'DEFAULT']) {
+    const defaultModelConfig = samplePrivateConfig({
+      bots: [
+        {
+          binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+          blueprint: {
+            ...fernBlueprint(),
+            manifest: fernManifest({ agent: 'claude', model: resetModel, effort: null })
+          },
+          memory: { index: null, files: [] }
+        }
+      ]
+    })
+    const offerDefault = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+        remoteConfig: defaultModelConfig,
+        orcaBots: [],
+        availableAgents: available
+      })
+    )
+    assert.deepEqual(offerDefault.plan.conflicts, [])
+    assert.equal(offerDefault.plan.actions[0]!.kind, 'offer-bot')
+
+    const existingFern: OrcaBot = {
+      id: 'bot-fern-1',
+      name: 'Fern',
+      agent: 'claude',
+      paused: false,
+      choices: null
+    }
+    const updateDefault = await createPlan(
+      baseInput({
+        request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+        remoteConfig: defaultModelConfig,
+        orcaBots: [existingFern],
+        localBotFiles: {
+          'bot-fern-1': { soul: 'Waters the imaginary plants.\n', skills: [], memory: { index: null, files: [] } }
+        },
+        availableAgents: available
+      })
+    )
+    assert.deepEqual(updateDefault.plan.conflicts, [])
+    assert.ok(updateDefault.plan.actions.some((a) => a.kind === 'configure-bot'))
+  }
+
+  // 6) File-only restore/import onto an existing local bot with matching agent and no launch update
+  //    must NOT be blocked even when availableAgents omits that agent!
+  const fileOnlyConfig = samplePrivateConfig({
+    bots: [
+      {
+        binding: { schemaVersion: SCHEMA_VERSION, slug: 'fern', source: { kind: 'private' } },
+        blueprint: {
+          ...fernBlueprint('Updated soul.\n'),
+          manifest: fernManifest({ agent: 'claude', model: null, effort: null, tools: [] })
+        },
+        memory: { index: null, files: [] }
+      }
+    ]
+  })
+  const existingClaudeFern: OrcaBot = {
+    id: 'bot-fern-1',
+    name: 'Fern',
+    agent: 'claude',
+    paused: false,
+    choices: null
+  }
+  const fileOnlyRestore = await createPlan(
+    baseInput({
+      request: { kind: 'restore', projectSlugs: [], botSlugs: ['fern'] },
+      remoteConfig: fileOnlyConfig,
+      orcaBots: [existingClaudeFern],
+      localBotFiles: {
+        'bot-fern-1': { soul: '', skills: [], memory: { index: null, files: [] } }
+      },
+      availableAgents: []
+    })
+  )
+  assert.deepEqual(fileOnlyRestore.plan.conflicts, [])
+  assert.ok(fileOnlyRestore.plan.actions.some((a) => a.kind === 'write-bot-files'))
+  assert.equal(fileOnlyRestore.effects.botUpdates[0]!.launch, null)
+
+  const fileOnlyImport = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto'
+      },
+      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      repoStatus: null,
+      remoteConfig: null,
+      orcaBots: [{ id: 'bot-otto-1', name: 'Otto', agent: 'codex', paused: false, choices: null }],
+      localBotFiles: {
+        'bot-otto-1': { soul: '', skills: [], memory: { index: null, files: [] } }
+      },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'otto',
+        revision: COMMIT_WS,
+        blueprint: ottoBlueprint()
+      },
+      availableAgents: []
+    })
+  )
+  assert.deepEqual(fileOnlyImport.plan.conflicts, [])
+  assert.ok(fileOnlyImport.plan.actions.some((a) => a.kind === 'write-bot-files'))
+})
+
+test('v0.2.1 review: switching workspace bot from project A (Otto) to project B (Sage) with no live ID is blocked with zero memory mix, and sequential same-name imports are blocked', async () => {
+  const moonGarden: ProjectSpec = {
+    schemaVersion: SCHEMA_VERSION,
+    slug: 'moon-garden',
+    name: 'Moon Garden',
+    repoUrl: 'https://github.com/acme/moon-garden.git',
+    baseRef: 'main',
+    directory: 'moon-garden'
+  }
+  const configWithTwoProjects = samplePrivateConfig({
+    projects: [teapotProject(), moonGarden],
+    bots: [
+      {
+        binding: {
+          schemaVersion: SCHEMA_VERSION,
+          slug: 'otto',
+          source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/otto' }
+        },
+        blueprint: null,
+        memory: { index: '- Old bot memory\n', files: [] }
+      }
+    ]
+  })
+  const sageBp: BotBlueprint = {
+    manifest: ottoManifest({ slug: 'otto', name: 'Sage' }),
+    soul: 'Sage instructions.\n',
+    skills: []
+  }
+  const localSage: OrcaBot = {
+    id: 'bot-sage-new',
+    name: 'Sage',
+    agent: 'codex',
+    paused: false,
+    choices: null
+  }
+  const crossProjectHijack = await createPlan(
+    baseInput({
+      request: {
+        kind: 'save',
+        projects: [],
+        bots: [
+          {
+            orcaBotId: 'bot-sage-new',
+            slug: 'otto',
+            source: { kind: 'workspace', projectSlug: 'moon-garden', path: '.menagerie/bots/otto' },
+            manifest: { ...ottoManifest({ slug: 'otto', name: 'Sage' }), purpose: null }
+          }
+        ]
+      },
+      remoteConfig: configWithTwoProjects,
+      localState: null,
+      orcaBots: [localSage],
+      localBotFiles: {
+        'bot-sage-new': {
+          soul: 'Sage instructions.\n',
+          skills: [],
+          memory: { index: '- Sage memory\n', files: [] }
+        }
+      },
+      workspaceSources: {
+        otto: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_WS,
+          blueprint: sageBp,
+          shortId: 'dest1234'
+        }
+      },
+      existingWorkspaceSources: {
+        otto: {
+          baseRef: 'main',
+          workspaceBaseRevision: COMMIT_B,
+          blueprint: ottoBlueprint(),
+          shortId: 'old12345'
+        }
+      }
+    })
+  )
+  assert.equal(crossProjectHijack.plan.actions.length, 0)
+  assert.equal(crossProjectHijack.effects.nextPrivateConfig, null)
+  assert.equal(crossProjectHijack.plan.conflicts.length, 1)
+  assert.match(crossProjectHijack.plan.conflicts[0]!.message, /Slug "otto".*"Otto".*"Sage"/)
+
+  // Sequential same-name import: local bot "Fern" already linked to "fern-a" blocks importing "fern-b".
+  const sequentialImportBlocked = await createPlan(
+    baseInput({
+      request: {
+        kind: 'import-blueprint',
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'fern-b'
+      },
+      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      repoStatus: null,
+      remoteConfig: null,
+      localState: {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncedCommit: null,
+        lastSyncedAt: null,
+        projects: [],
+        bots: [{ slug: 'fern-a', orcaBotId: 'bot-fern-1', syncedDigest: null }]
+      },
+      orcaBots: [{ id: 'bot-fern-1', name: 'Fern', agent: 'claude', paused: false, choices: null }],
+      localBotFiles: {
+        'bot-fern-1': { soul: 'Fern A.\n', skills: [], memory: { index: null, files: [] } }
+      },
+      projectBlueprint: {
+        repoUrl: 'https://github.com/acme/teapot.git',
+        baseRef: 'main',
+        botSlug: 'fern-b',
+        revision: COMMIT_WS,
+        blueprint: {
+          ...fernBlueprint('Fern B.\n'),
+          manifest: fernManifest({ slug: 'fern-b', name: 'Fern' })
+        }
+      }
+    })
+  )
+  assert.equal(sequentialImportBlocked.plan.actions.length, 0)
+  assert.equal(sequentialImportBlocked.plan.conflicts.length, 1)
+  assert.match(sequentialImportBlocked.plan.conflicts[0]!.message, /fern-a.*fern-b/)
 })

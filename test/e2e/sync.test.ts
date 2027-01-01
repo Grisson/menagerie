@@ -1259,3 +1259,78 @@ test('v0.2.1: restore blocks duplicate/ambiguous bots, missing agents/models, an
   const dupRestore = await b.refused({ kind: 'restore', projectSlugs: [], botSlugs: ['fern', 'fern-two'] })
   assert.ok(dupRestore.conflicts.length > 0)
 })
+
+test('v0.2.1 review E2E: cross-project workspace slug switch (Otto -> Sage) is blocked with zero memory mix, and sequential same-name imports are blocked', async t => {
+  const world = createWorld(t)
+  const a = await createMachine(t, world, 'a')
+  const b = await createMachine(t, world, 'b')
+
+  // Machine A saves workspace bot "otto" on teapot with private memory "- Old bot memory".
+  const teapotA = world.clone(TEAPOT, join(a.projectsRoot, 'teapot'))
+  a.addRepo(teapotA)
+  a.addBot({ 'SOUL.md': 'Otto instructions.\n', 'MEMORY.md': '- Old bot memory\n' }, { id: 'otto-a', name: 'Otto', agent: 'codex' })
+  await a.apply(CONNECT)
+  const firstPub = (await a.apply({
+    kind: 'save',
+    projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }],
+    bots: [{
+      slug: 'otto',
+      orcaBotId: 'otto-a',
+      source: { kind: 'workspace', projectSlug: 'teapot', path: '.menagerie/bots/otto' },
+      manifest: { ...manifest, slug: 'otto', name: 'Otto', agent: 'codex', model: null, effort: null, tools: [] }
+    }]
+  })).publications[0]!
+  // Merge Otto's blueprint into teapot main.
+  const merger = world.clone(TEAPOT, join(world.root, 'merger'))
+  world.git(merger, 'merge', '--quiet', '--no-ff', '-m', 'Merge Otto', 'origin/' + firstPub.branch)
+  world.git(merger, 'push', '--quiet', 'origin', 'HEAD:main')
+
+  // Put an unrelated bot "Sage" at .menagerie/bots/otto in moon-garden!
+  const gardenSeed = world.clone(GARDEN, join(world.root, 'garden-seed'))
+  write(gardenSeed, {
+    '.menagerie/bots/otto/bot.json': JSON.stringify({
+      ...manifest, slug: 'otto', name: 'Sage', agent: 'codex', model: null, effort: null, tools: []
+    }),
+    '.menagerie/bots/otto/SOUL.md': 'Sage instructions.\n'
+  })
+  world.commit(gardenSeed, 'Add Sage under otto slug')
+
+  // Machine B (fresh, no live ID for Otto) tries to save local bot "Sage" under slug "otto" targeting moon-garden.
+  const gardenB = world.clone(GARDEN, join(b.projectsRoot, 'moon-garden'))
+  b.addRepo(gardenB)
+  b.addBot({ 'SOUL.md': 'Sage instructions.\n', 'MEMORY.md': '- Sage memory\n' }, { id: 'sage-b', name: 'Sage', agent: 'codex' })
+  await b.apply(CONNECT)
+  const beforePrivateMemory = world.show(PRIVATE, 'bots/otto/MEMORY.md')
+  const blocked = await b.refused({
+    kind: 'save',
+    projects: [{ slug: 'moon-garden', orcaRepoId: 'moon-garden' }],
+    bots: [{
+      slug: 'otto',
+      orcaBotId: 'sage-b',
+      source: { kind: 'workspace', projectSlug: 'moon-garden', path: '.menagerie/bots/otto' },
+      manifest: { ...manifest, slug: 'otto', name: 'Sage', agent: 'codex', model: null, effort: null, tools: [] }
+    }]
+  })
+  assert.ok(blocked.conflicts.some(c => /Slug "otto".*"Otto".*"Sage"/.test(c.message)), JSON.stringify(blocked.conflicts))
+  assert.equal(world.show(PRIVATE, 'bots/otto/MEMORY.md'), beforePrivateMemory)
+
+  // Sequential same-name imports: project has both fern-a ("Fern") and fern-b ("Fern").
+  const c = await createMachine(t, world, 'c')
+  Object.assign(c.overrides, { privateRepoUrl: null, projectsRoot: null })
+  const teapotC = world.clone(TEAPOT, join(c.home, 'teapot'))
+  c.addRepo(teapotC)
+  write(teapotC, {
+    '.menagerie/bots/fern-a/bot.json': JSON.stringify({ ...manifest, slug: 'fern-a', name: 'Fern', model: null, effort: null, tools: [] }),
+    '.menagerie/bots/fern-a/SOUL.md': 'Fern A instructions.\n',
+    '.menagerie/bots/fern-b/bot.json': JSON.stringify({ ...manifest, slug: 'fern-b', name: 'Fern', model: null, effort: null, tools: [] }),
+    '.menagerie/bots/fern-b/SOUL.md': 'Fern A instructions.\n'
+  })
+  world.commit(teapotC, 'Add two same-name blueprints')
+  const fernFolder = c.addBot({ 'SOUL.md': PURPOSE + '\n' }, { id: 'fern-c', name: 'Fern', agent: 'claude' })
+  await c.apply({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'fern-a' })
+  assert.equal(readFileSync(join(fernFolder, 'SOUL.md'), 'utf8'), 'Fern A instructions.\n')
+  const beforeSecondImport = fingerprint(fernFolder)
+  const seqBlocked = await c.refused({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'fern-b' })
+  assert.ok(seqBlocked.conflicts.some(item => /fern-a.*fern-b/.test(item.message)), JSON.stringify(seqBlocked.conflicts))
+  assert.deepEqual(fingerprint(fernFolder), beforeSecondImport)
+})

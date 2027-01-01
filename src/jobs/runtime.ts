@@ -85,7 +85,13 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     atomic(basePath(slug), canonicalJson(files))
     baseBotFiles[slug] = files
   })
-  async function readBase(slug: string, id: string, local: LocalBotFiles | null, target?: BotBlueprint | null) {
+  async function readBase(
+    slug: string,
+    id: string,
+    local: LocalBotFiles | null,
+    target?: BotBlueprint | null,
+    persist = true
+  ) {
     const row = host.localState.bots.find(item => item.slug === slug && item.orcaBotId === id)
     if (!row) return
     const files = stored?.baseBotFiles?.[slug] ?? io(() => {
@@ -102,10 +108,15 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     const digest = await botFilesDigest(adopted)
     const merged = host.pendingBlueprints[slug] === await digestOf(target)
     if (merged || (row.syncedDigest !== digest && await botFilesDigest({ ...local, memory }) === digest)) {
-      writeBase(slug, adopted)
-      row.syncedDigest = digest
-      if (merged) delete host.pendingBlueprints[slug]
-      await save()
+      if (persist) {
+        writeBase(slug, adopted)
+        row.syncedDigest = digest
+        if (merged) delete host.pendingBlueprints[slug]
+        await save()
+      } else {
+        // Preview/prepare must never persist merge bases before collision and availability checks pass.
+        baseBotFiles[slug] = adopted
+      }
     }
   }
   async function save() {

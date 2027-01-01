@@ -547,3 +547,59 @@ test('status exposes localBots and localProjects without privateRepoUrl and publ
   })
   assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
 })
+
+test('setBotLaunch failure redacts secret-shaped model values in JobRecord and logs', async t => {
+  const { apply, git, root, state, worker, host } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  const secretModel = ['sk', 'ant', 'api03-1234567890abcdefghij'].join('-')
+  const other = join(root, 'other')
+  git(root, 'clone', repoUrl, other)
+  writeFileSync(
+    join(other, 'bots/fern/blueprint/bot.json'),
+    JSON.stringify({ ...manifest, model: secretModel })
+  )
+  git(other, 'commit', '-am', 'Secret-like model')
+  git(other, 'push')
+
+  state.failSet = true
+  const failed = await apply(restore, 'failed')
+  assert.equal(failed.error?.code, 'orca_cli_failed')
+  assert.match(failed.error!.message, /model "\[redacted\]"/)
+  const serialized = JSON.stringify([failed, worker.posts, worker.logs, host.data().storage])
+  assert.equal(serialized.includes(secretModel), false)
+})
+
+test('blocked preview after a merged workspace PR does not prematurely persist an adopted base', async t => {
+  const { apply, preview, git, root, checkout, base, soul, host } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+  await apply(connect)
+  const publish: PlanRequest = {
+    kind: 'save',
+    projects: [{ slug: 'project', orcaRepoId: 'repo1' }],
+    bots: [{ slug: 'fern', orcaBotId: 'bot1', manifest,
+      source: { kind: 'workspace', projectSlug: 'project', path: '.menagerie/bots/fern' } }]
+  }
+  const job = await apply(publish)
+  const beforeBase = base('fern')
+  const hostKey = Object.keys(host.data().storage).find(key => key.startsWith('host-'))!
+  const beforePending = JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints)
+
+  // Merge PR on remote, then put a secret in local SOUL.md so preview is blocked!
+  git(join(root, 'project.git'), 'update-ref', 'refs/heads/main', 'refs/heads/' + job.publications[0].branch)
+  const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  writeFileSync(soul, secret + '\n')
+  const blocked = await preview(publish)
+  assert.ok(blocked.plan.conflicts.some(c => c.message.includes('secret_detected')))
+  // Base on disk and pendingBlueprints in storage MUST remain unchanged by the blocked preview!
+  assert.equal(base('fern'), beforeBase)
+  assert.equal(
+    JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints),
+    beforePending
+  )
+})

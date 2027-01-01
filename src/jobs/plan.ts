@@ -68,19 +68,25 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   const localBotFiles: Record<string, LocalBotFiles | null> = Object.create(null)
   const localBotTools: Record<string, string[]> = Object.create(null)
   const workspaceSources: Record<string, WorkspaceSourceSnapshot> = Object.create(null)
+  const existingWorkspaceSources: Record<string, WorkspaceSourceSnapshot | null> = Object.create(null)
   const existingFolders: Record<string, ExistingFolderInfo> = Object.create(null)
   const targets = new Map<string, string>()
   const botIds = new Map<string, string>()
 
-  async function workspace(slug: string, source: BotSource) {
-    if (source.kind !== 'workspace') return
+  async function readWorkspace(source: BotSource): Promise<WorkspaceSourceSnapshot | null> {
+    if (source.kind !== 'workspace') return null
     const project = remoteConfig?.projects.find(item => item.slug === source.projectSlug)
     const selected = request.kind === 'save' && request.projects.find(item => item.slug === source.projectSlug)
     const repoUrl = project?.repoUrl ?? (selected && orcaRepos.find(item => item.id === selected.orcaRepoId)?.remoteUrl)
-    if (!repoUrl) return
+    if (!repoUrl) return null
     const snapshot = await store.readWorkspaceBlueprint({ repoUrl, baseRef: project?.baseRef ?? null,
       path: source.path }, options)
-    workspaceSources[slug] = { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
+    return { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
+  }
+
+  async function workspace(slug: string, source: BotSource) {
+    const snapshot = await readWorkspace(source)
+    if (snapshot) workspaceSources[slug] = snapshot
   }
 
   let projectBlueprint: ProjectBlueprintInput | null = null
@@ -99,7 +105,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     })
     projectBlueprint = { repoUrl, baseRef, botSlug, blueprint: { manifest, soul, skills } }
     const bots = orcaBots.filter(bot => bot.name.toLowerCase() === manifest.name.toLowerCase())
-    if (bots.length === 1) {
+    if (bots.length === 1 && !host.localState.bots.some(row => row.orcaBotId === bots[0].id && row.slug !== botSlug)) {
       botIds.set(botSlug, bots[0].id)
       localBotTools[bots[0].id] = await cli.listBotToolNames(bots[0].name)
     }
@@ -120,10 +126,17 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     for (const bot of request.bots) {
       if (bot.source.kind === 'workspace') {
         await workspace(bot.slug, bot.source)
-      } else {
-        const existing = remoteConfig?.bots.find(item => item.binding.slug === bot.slug)
-        if (existing?.binding.source.kind === 'workspace') {
-          await workspace(bot.slug, existing.binding.source)
+      }
+      const existing = remoteConfig?.bots.find(item => item.binding.slug === bot.slug)
+      if (existing?.binding.source.kind === 'workspace') {
+        const sameSource =
+          bot.source.kind === 'workspace' &&
+          existing.binding.source.projectSlug === bot.source.projectSlug &&
+          existing.binding.source.path === bot.source.path
+        if (sameSource) {
+          if (workspaceSources[bot.slug]) existingWorkspaceSources[bot.slug] = workspaceSources[bot.slug]
+        } else {
+          existingWorkspaceSources[bot.slug] = await readWorkspace(existing.binding.source)
         }
       }
       botIds.set(bot.slug, bot.orcaBotId)
@@ -154,7 +167,8 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   }
   for (const [slug, id] of botIds) {
     localBotFiles[id] = await r.files.read(id)
-    await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint)
+    // Never persist adopted bases during prepare/preview before collision and availability checks pass.
+    await r.readBase(slug, id, localBotFiles[id], workspaceSources[slug]?.blueprint, false)
   }
   const availableAgents =
     request.kind === 'restore' || request.kind === 'import-blueprint'
@@ -169,7 +183,8 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   const input = { projectBlueprint, importBaseProvenance, availableAgents,
     backupFolder: skip ? approvedFolder.snapshot : folder,
     request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
-    localBotFiles, localBotTools, workspaceSources, existingFolders, ...host, baseBotFiles: r.baseBotFiles }
+    localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,
+    ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)
   if (skip) effects.backupFolderUpdate = null
   if (confirm) plan.warnings.unshift(`By applying this plan you confirm that ${url} is private. Verify its access settings first.`)

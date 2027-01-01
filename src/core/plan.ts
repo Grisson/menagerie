@@ -6,6 +6,7 @@ import {
   SCHEMA_VERSION,
   canonicalJson,
   digestOf,
+  hasCredential,
   parseBlueprint,
   parsePlanRequest,
   parsePrivateConfig,
@@ -112,8 +113,14 @@ export type PlanInput = {
   localBotTools: Readonly<Record<string, readonly string[]>>
   /** Inspected local folder state keyed by resolved path (or project slug fallback). */
   existingFolders: Readonly<Record<string, ExistingFolderInfo>>
-  /** Project repository bot blueprint snapshots keyed by bot slug. */
+  /** Project repository bot blueprint snapshots keyed by bot slug (destination on save, source on restore). */
   workspaceSources: Readonly<Record<string, WorkspaceSourceSnapshot>>
+  /**
+   * Optional existing saved owner's workspace blueprint snapshots keyed by bot slug.
+   * Kept separate from `workspaceSources` when switching a workspace bot to a different project
+   * so slug ownership is verified against the current owner rather than the destination project.
+   */
+  existingWorkspaceSources?: Readonly<Record<string, WorkspaceSourceSnapshot | null>>
   /**
    * Last-synced bot files per bot slug for 3-way merge.
    * Absent or `null` means first sync / after reinstall (never infers MEMORY.md deletions).
@@ -478,32 +485,41 @@ function normalizeAvailableAgentsForDigest(
     .sort((a, b) => compareStrings(a.agent, b.agent))
 }
 
+function safeConflictValue(value: string): string {
+  return hasCredential(value) ? '[redacted]' : value
+}
+
 function checkAgentAndModelAvailability(params: {
   availableAgents: readonly AvailableAgentInfo[] | null | undefined
   botSlug: string
-  manifest: BotManifest
+  botName: string
+  requiredAgent: string
+  requiredModel: string | null
   conflicts: { path: string; message: string }[]
 }): boolean {
-  const { availableAgents, botSlug, manifest, conflicts } = params
+  const { availableAgents, botSlug, botName, requiredAgent, requiredModel, conflicts } = params
   if (availableAgents === undefined || availableAgents === null) return true
-  const requiredAgent = manifest.agent
   const agentEntry =
     availableAgents.find((a) => a.agent.toLowerCase() === requiredAgent.toLowerCase()) ?? null
   if (agentEntry === null) {
     conflicts.push({
       path: repoPaths.botBinding(botSlug),
-      message: `Agent "${requiredAgent}" is not installed or available on this computer for bot "${manifest.name}". Install it in Orca first.`
+      message: `Agent "${safeConflictValue(requiredAgent)}" is not installed or available on this computer for bot "${safeConflictValue(botName)}". Install it in Orca first.`
     })
     return false
   }
-  if (manifest.model !== null && agentEntry.modelsKnown) {
+  if (
+    requiredModel !== null &&
+    requiredModel.toLowerCase() !== 'default' &&
+    agentEntry.modelsKnown
+  ) {
     const modelAvailable = agentEntry.models.some(
-      (model) => model.toLowerCase() === manifest.model!.toLowerCase()
+      (model) => model.toLowerCase() === requiredModel.toLowerCase()
     )
     if (!modelAvailable) {
       conflicts.push({
         path: repoPaths.botBinding(botSlug),
-        message: `Model "${manifest.model}" is not available for agent "${requiredAgent}" on this computer for bot "${manifest.name}".`
+        message: `Model "${safeConflictValue(requiredModel)}" is not available for agent "${safeConflictValue(requiredAgent)}" on this computer for bot "${safeConflictValue(botName)}".`
       })
       return false
     }
@@ -854,6 +870,14 @@ async function buildSavePlan(
       const effectiveBaseFiles = resolveEffectiveBaseBotFiles(input, selection.slug, orcaBot.id)
       const existingBot = botsBySlug.get(selection.slug) ?? null
       const wsSnapshot = input.workspaceSources[selection.slug] ?? null
+      const sourceChanged =
+        existingBot !== null && !sameBotSource(existingBot.binding.source, selection.source)
+      const oldOwnerWsSnapshot =
+        existingBot?.binding.source.kind === 'workspace'
+          ? selection.source.kind === 'workspace' && sourceChanged
+            ? (input.existingWorkspaceSources?.[selection.slug] ?? null)
+            : (input.existingWorkspaceSources?.[selection.slug] ?? wsSnapshot)
+          : null
       const localBotState = input.localState?.bots.find((b) => b.slug === selection.slug) ?? null
       const hasLiveOldId = localBotState !== null && orcaBotsById.has(localBotState.orcaBotId)
 
@@ -861,7 +885,7 @@ async function buildSavePlan(
       const existingSavedManifest =
         existingBot?.blueprint?.manifest ??
         (existingBot?.binding.source.kind === 'workspace'
-          ? (wsSnapshot?.blueprint?.manifest ?? null)
+          ? (oldOwnerWsSnapshot?.blueprint?.manifest ?? null)
           : null)
 
       // Save slug collision guard: refuse to let an unrelated local bot take over an existing saved slug.
@@ -953,9 +977,6 @@ async function buildSavePlan(
         index: memIndexMerge.merged,
         files: memFilesMerge.files
       }
-
-      const sourceChanged =
-        existingBot !== null && !sameBotSource(existingBot.binding.source, selection.source)
 
       if (selection.source.kind === 'private') {
         const remoteBp = existingBot?.blueprint ?? null
@@ -1216,7 +1237,14 @@ async function buildSavePlan(
         input.baseBotFiles[b.slug] === undefined || input.baseBotFiles[b.slug] === null
           ? null
           : normalizeLocalBotFiles(input.baseBotFiles[b.slug]!),
-      workspaceSource: normalizeWorkspaceSourceForDigest(input.workspaceSources[b.slug] ?? null)
+      workspaceSource: normalizeWorkspaceSourceForDigest(input.workspaceSources[b.slug] ?? null),
+      ...(input.existingWorkspaceSources && Object.hasOwn(input.existingWorkspaceSources, b.slug)
+        ? {
+            existingWorkspaceSource: normalizeWorkspaceSourceForDigest(
+              input.existingWorkspaceSources[b.slug] ?? null
+            )
+          }
+        : {})
     })),
     ...(backupFolderDigest !== null ? { backupFolder: backupFolderDigest } : {})
   })
@@ -1312,17 +1340,6 @@ async function planBotApply(params: {
   } = params
   const manifest = blueprint.manifest
 
-  if (
-    !checkAgentAndModelAvailability({
-      availableAgents: input.availableAgents,
-      botSlug,
-      manifest,
-      conflicts
-    })
-  ) {
-    return { matchedBotId: null, reusedBase: false }
-  }
-
   // For restore, locate existing Orca bot by LocalState id first, then unambiguous name.
   // For direct blueprint import, NEVER match via an unrelated private-repo LocalState slug;
   // match only by bot name so an unrelated private bot with the same slug is never hijacked.
@@ -1349,7 +1366,34 @@ async function planBotApply(params: {
     existingBot = nameMatches[0] ?? null
   }
 
+  // Guard sequential same-name imports: refuse to overwrite a local bot already linked to a different imported slug.
+  if (offerMode === 'import' && existingBot !== null) {
+    const otherImportedOwner =
+      input.localState?.bots.find(
+        (row) => row.orcaBotId === existingBot.id && row.slug !== botSlug
+      ) ?? null
+    if (otherImportedOwner !== null) {
+      conflicts.push({
+        path: repoPaths.botBinding(botSlug),
+        message: `Local Orca bot "${existingBot.name}" is already linked to imported bot "${otherImportedOwner.slug}"; cannot also import bot "${botSlug}" onto it.`
+      })
+      return { matchedBotId: null, reusedBase: false }
+    }
+  }
+
   if (existingBot === null) {
+    if (
+      !checkAgentAndModelAvailability({
+        availableAgents: input.availableAgents,
+        botSlug,
+        botName: manifest.name,
+        requiredAgent: manifest.agent,
+        requiredModel: manifest.model,
+        conflicts
+      })
+    ) {
+      return { matchedBotId: null, reusedBase: false }
+    }
     // Missing bot: cannot be created silently; emit needsUser checklist via offer-bot.
     effects.botOffers.push({
       botSlug,
@@ -1501,6 +1545,23 @@ async function planBotApply(params: {
         // Switching model can clear effort in Orca, so re-send desired effort alongside a new model.
         effort: needsEffort || needsModel ? manifest.effort : null
       }
+    }
+  }
+
+  // Only enforce availableAgents on an existing bot when we actually need a setBotLaunch change.
+  // File-only restores/imports onto a matching local agent must not be falsely blocked.
+  if (launchUpdate !== null) {
+    if (
+      !checkAgentAndModelAvailability({
+        availableAgents: input.availableAgents,
+        botSlug,
+        botName: manifest.name,
+        requiredAgent: launchUpdate.agent ?? existingBot.agent,
+        requiredModel: launchUpdate.model,
+        conflicts
+      })
+    ) {
+      return { matchedBotId: existingBot.id, reusedBase: allowBaseReuse }
     }
   }
 

@@ -42,6 +42,19 @@ test('resolves projectsRoot + cloneDir with native OS separators on Linux, macOS
   assert.equal(winUnc.value, '\\\\fileserver\\work\\repos\\games\\moon-garden')
 })
 
+test('restore without a clone folder uses a unique registered remote and rejects ambiguity', () => {
+  const project = { slug: 'teapot', directory: 'teapot', repoUrl: 'https://github.com/acme/teapot.git' }
+  const repo = { id: 'r1', name: 'Teapot', kind: 'git' as const, path: '/work/tea',
+    remoteUrl: 'git@github.com:acme/teapot.git' }
+  const input = { project, projectsRoot: null, platform: 'linux' as const, localState: null }
+  const result = resolveProjectPath({ ...input, orcaRepos: [repo] })
+  assert.ok(result.ok)
+  assert.equal(result.value.path, repo.path)
+  const ambiguous = resolveProjectPath({ ...input, orcaRepos: [repo, { ...repo, id: 'r2', path: '/other' }] })
+  assert.ok(!ambiguous.ok)
+  assert.match(ambiguous.issues[0].message, /multiple/i)
+})
+
 test('prefers LocalState override over projectsRoot + cloneDir', () => {
   const localState: LocalState = {
     schemaVersion: 1,

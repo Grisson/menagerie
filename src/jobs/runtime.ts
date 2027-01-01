@@ -9,8 +9,9 @@ import { createConfigStore } from '../adapters/git/store.ts'
 import { createGitRunner, createProcessRunner, type ProcessRunner } from '../adapters/git/runner.ts'
 import { createOrcaCli } from '../adapters/orca/cli.ts'
 import type { Runner } from '../adapters/orca/discovery.ts'
-import { canonicalJson, digestOf, MenagerieError, parseLocalState, parseSettings,
+import { canonicalJson, digestOf, hasCredential, MenagerieError, parseLocalState, parseMenagerieSettings, parseSettings,
   type PlanRequest, type BotBlueprint, type BotManifest, type LocalState, type ValidationResult } from '../core/model.ts'
+import { normalizeAbsolutePath, type Platform } from '../core/paths.ts'
 import { canonicalRemoteKey } from '../core/remotes.ts'
 import type { LocalBotFiles, RunOptions } from '../core/ports.ts'
 import { evaluatePrivatePushPolicy, inspectRepoVisibility } from '../security/visibility.ts'
@@ -53,9 +54,53 @@ type LocalHostState = {
 export const idle = { signal: null, onSpawn: null }
 const clock = { now: Date.now }
 
+const settingKeys = ['privateRepoUrl', 'backupParentDir', 'orcaCliPath'] as const
+
+function legacyIssues(invalid: unknown) {
+  return settingKeys.filter(key => Array.isArray(invalid) && invalid.includes(key)).map(key => ({
+    path: '$.' + key,
+    message: key === 'privateRepoUrl'
+      ? 'Enter a private repo URL without passwords or tokens on the Settings tab, or leave it blank and save.'
+      : 'Enter a full path on the Settings tab, or leave it blank and save.'
+  }))
+}
+
+export async function readSettings(orca: OrcaWorkerApi, migrate = false) {
+  const saved = await orca.storage.get('settings')
+  const settings = valid(parseSettings({}))
+  if (saved != null) {
+    const parsed = parseMenagerieSettings(saved)
+    if (!parsed.ok) return { settings, settingsIssues: parsed.issues }
+    return { settings: parsed.value, settingsIssues: legacyIssues(await orca.storage.get('invalidLegacyFields')) }
+  }
+
+  let legacy
+  try {
+    legacy = await orca.settings.get()
+  } catch {
+    return { settings, settingsIssues: [] }
+  }
+  // Keep only rejected field names until the user saves. Never store or display rejected values.
+  const invalid = []
+  for (const key of settingKeys) {
+    const field = parseSettings({ [key]: legacy[key] })
+    const value = field.ok ? field.value[key] : null
+    if (!field.ok || (value && key !== 'privateRepoUrl' &&
+      (hasCredential(value) || !normalizeAbsolutePath(value, process.platform as Platform, homedir()).ok))) {
+      invalid.push(key)
+    } else {
+      settings[key] = value
+    }
+  }
+  if (migrate && (invalid.length || Object.values(settings).some(Boolean))) {
+    if (invalid.length) await orca.storage.set('invalidLegacyFields', invalid)
+    await orca.storage.set('settings', settings)
+  }
+  return { settings, settingsIssues: legacyIssues(invalid) }
+}
+
 export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: RunOptions = idle, request?: PlanRequest) {
-  const parsed = parseSettings(await orca.settings.get())
-  const settings = parsed.ok ? parsed.value : valid(parseSettings({}))
+  const { settings, settingsIssues } = await readSettings(orca)
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.
   // A contributor import or standalone publish never owns a private bot's merge base, even for identical slugs.
@@ -177,7 +222,7 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
     isConfirmedPrivate: async address => address === url && (await confirmed()).includes(address)
   })
   return {
-    git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues: parsed.ok ? [] : parsed.issues, options, runner: deps.runner,
+    git: createGitRunner({ runner: deps.runner, clock }), appDataDir: deps.userData, url, settings, settingsIssues, options, runner: deps.runner,
     importSource, host, baseBotFiles, readBase, writeBase, save, knownBotOwners, store, visibility, privacy, confirm,
     cli: createOrcaCli({ ...options, orcaCliPath: settings.orcaCliPath, runner: deps.cliRunner }),
     files: createBotFileStore(deps.userData, deps.botsRoot)

@@ -141,7 +141,6 @@ function samplePrivateConfig(overrides: Partial<PrivateConfig> = {}): PrivateCon
 function baseInput(overrides: Partial<PlanInput> = {}): PlanInput {
   const settings: MenagerieSettings = {
     privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
-    projectsRoot: '/home/alice/src',
     backupParentDir: null,
     orcaCliPath: null
   }
@@ -201,7 +200,7 @@ test('restore refuses mismatched-remote existing folder, adopts remote-verified 
   // 1) Mismatched remote in existing folder -> conflict, NO clone or register!
   const mismatched = await createPlan(
     baseInput({
-      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [] },
+      request: { kind: 'restore', cloneRoot: '/home/alice/src', projectSlugs: ['teapot'], botSlugs: [] },
       remoteConfig,
       existingFolders: {
         '/home/alice/src/teapot': {
@@ -221,12 +220,11 @@ test('restore refuses mismatched-remote existing folder, adopts remote-verified 
   //    AND missing folder for moon-garden -> clones + registers!
   const mixed = await createPlan(
     baseInput({
-      request: { kind: 'restore', projectSlugs: ['moon-garden', 'teapot'], botSlugs: [] },
+      request: { kind: 'restore', cloneRoot: 'C:\\dev', projectSlugs: ['moon-garden', 'teapot'], botSlugs: [] },
       remoteConfig,
       platform: 'win32',
       settings: {
         privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
-        projectsRoot: 'C:\\dev',
         backupParentDir: null,
         orcaCliPath: null
       },
@@ -720,7 +718,7 @@ test('save captures projects and private bots, preserves canonical URLs across S
   assert.ok(saved.effects.privateConfigChangedPaths.includes('bots/fern/MEMORY.md'))
 
   const capturedMg = saved.effects.nextPrivateConfig!.projects.find((p) => p.slug === 'moon-garden')!
-  assert.equal(capturedMg.directory, 'games/moon-garden')
+  assert.equal(capturedMg.directory, 'moon-garden')
 
   // Injected digestFn is used consistently for localDigest and plan digest.
   let digestCalls = 0
@@ -1417,7 +1415,7 @@ test('B10: save refuses to silently repoint an existing project slug to a differ
 test('N1: restore emits a conflict instead of cloning when target folder was not inspected', async () => {
   const res = await createPlan(
     baseInput({
-      request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [] },
+      request: { kind: 'restore', cloneRoot: '/home/alice/src', projectSlugs: ['teapot'], botSlugs: [] },
       existingFolders: {}
     })
   )
@@ -1425,6 +1423,48 @@ test('N1: restore emits a conflict instead of cloning when target folder was not
   assert.equal(res.effects.projectClones.length, 0)
   assert.equal(res.plan.conflicts.length, 1)
   assert.match(res.plan.conflicts[0]!.message, /not inspected/)
+})
+
+const staleProjectState: LocalState = {
+  schemaVersion: SCHEMA_VERSION, lastSyncedCommit: COMMIT_A, lastSyncedAt: 1000, bots: [],
+  projects: [{ slug: 'teapot', orcaRepoId: 'removed', path: '/old/teapot' }]
+}
+
+test('restore reuses a verified checkout registered under a new ID and refuses ambiguity', async () => {
+  const repo: OrcaRepo = { id: 'new', name: 'Teapot', path: '/moved/tea', kind: 'git',
+    remoteUrl: teapotProject().repoUrl }
+  const input = baseInput({
+    request: { kind: 'restore', projectSlugs: ['teapot'], botSlugs: [], cloneRoot: null },
+    localState: staleProjectState, orcaRepos: [repo],
+    existingFolders: { [repo.path]: { exists: true, isEmpty: false, isGitRepo: true, remoteUrl: repo.remoteUrl } }
+  })
+  const reused = await createPlan(input)
+  assert.deepEqual(reused.plan.conflicts, [])
+  assert.deepEqual(reused.plan.actions, [])
+  assert.deepEqual(reused.effects.projectClones, [])
+  assert.deepEqual(reused.effects.projectRegistrations, [])
+
+  const mismatch = await createPlan({ ...input, existingFolders: {
+    [repo.path]: { exists: true, isEmpty: false, isGitRepo: true, remoteUrl: 'https://github.com/acme/other.git' }
+  } })
+  assert.match(mismatch.plan.conflicts[0]!.message, /different Git remote/)
+  const ambiguous = await createPlan({ ...input, orcaRepos: [repo, { ...repo, id: 'second', path: '/other' }] })
+  assert.match(ambiguous.plan.conflicts[0]!.message, /Multiple Orca projects/)
+})
+
+test('restore previews and clones at the chosen destination after a registration disappears', async () => {
+  const request = { kind: 'restore' as const, projectSlugs: ['teapot'], botSlugs: [], cloneRoot: '/new' }
+  const input = baseInput({ request, localState: staleProjectState,
+    existingFolders: { '/new/teapot': { exists: false, isEmpty: true, isGitRepo: false, remoteUrl: null } }
+  })
+  const { plan, effects } = await createPlan(input)
+  assert.deepEqual(plan.conflicts, [])
+  assert.deepEqual(plan.actions.map(action => action.paths), [['/new/teapot'], ['/new/teapot']])
+  assert.equal(effects.projectClones[0]!.targetPath, '/new/teapot')
+  assert.equal(effects.projectRegistrations[0]!.targetPath, '/new/teapot')
+  const missing = await createPlan({ ...input, request: { ...request, cloneRoot: null } })
+  assert.match(missing.plan.conflicts[0]!.message, /Choose a folder/)
+  assert.deepEqual(missing.effects.projectClones, [])
 })
 
 test('N2: restore emits a conflict when Orca registered repo moved away from LocalState targetPath', async () => {
@@ -1814,7 +1854,6 @@ test('v0.2.0: visible backup folder plans update-backup-folder for not_created/b
   const backupPath = '/home/alice/Backups/menagerie-private'
   const withBackupSettings: MenagerieSettings = {
     privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
-    projectsRoot: '/home/alice/src',
     backupParentDir: '/home/alice/Backups',
     orcaCliPath: null
   }
@@ -2013,7 +2052,6 @@ test('v0.2.0: visible backup folder emits non-blocking warnings for dirty/diverg
   const backupPath = '/home/alice/Backups/menagerie-private'
   const withBackupSettings: MenagerieSettings = {
     privateRepoUrl: 'https://github.com/acme/menagerie-private.git',
-    projectsRoot: '/home/alice/src',
     backupParentDir: '/home/alice/Backups',
     orcaCliPath: null
   }
@@ -2081,7 +2119,6 @@ test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matchi
 
   const noPrivateRepoSettings: MenagerieSettings = {
     privateRepoUrl: null,
-    projectsRoot: '/home/alice/src',
     backupParentDir: null,
     orcaCliPath: null
   }
@@ -2524,10 +2561,9 @@ test('v0.2.0: import-blueprint works with privateRepoUrl: null, validates matchi
   }
 })
 
-test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and projectsRoot: null, resolves optional purpose, excludes memory, guards unrelated bots, and binds revision + files into digest', async () => {
+test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and resolves optional purpose, excludes memory, guards unrelated bots, and binds revision + files into digest', async () => {
   const noPrivateRepoSettings: MenagerieSettings = {
     privateRepoUrl: null,
-    projectsRoot: null,
     backupParentDir: null,
     orcaCliPath: null
   }
@@ -3145,7 +3181,7 @@ test('v0.2.1: restore and import-blueprint block missing agents and unavailable 
         baseRef: 'main',
         botSlug: 'otto'
       },
-      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      settings: { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null },
       repoStatus: null,
       remoteConfig: null,
       projectBlueprint: {
@@ -3253,7 +3289,7 @@ test('v0.2.1: restore and import-blueprint block missing agents and unavailable 
         baseRef: 'main',
         botSlug: 'otto'
       },
-      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      settings: { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null },
       repoStatus: null,
       remoteConfig: null,
       orcaBots: [{ id: 'bot-otto-1', name: 'Otto', agent: 'codex', paused: false, choices: null }],
@@ -3365,7 +3401,7 @@ test('v0.2.1 review: switching workspace bot from project A (Otto) to project B 
         baseRef: 'main',
         botSlug: 'fern-b'
       },
-      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      settings: { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null },
       repoStatus: null,
       remoteConfig: null,
       localState: {
@@ -3405,7 +3441,7 @@ test('v0.2.1 review: switching workspace bot from project A (Otto) to project B 
         baseRef: 'other',
         botSlug: 'otto-other'
       },
-      settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+      settings: { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null },
       repoStatus: null,
       remoteConfig: null,
       localState: null,
@@ -3470,7 +3506,7 @@ test('v0.2.1 review: switching workspace bot from project A (Otto) to project B 
       baseRef: 'main',
       botSlug: 'otto'
     },
-    settings: { privateRepoUrl: null, projectsRoot: null, backupParentDir: null, orcaCliPath: null },
+    settings: { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null },
     repoStatus: null,
     remoteConfig: null,
     orcaBots: [{ id: 'bot-otto-1', name: 'Otto', agent: 'codex', paused: false, choices: null }],

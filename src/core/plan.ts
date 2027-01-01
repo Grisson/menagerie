@@ -45,9 +45,7 @@ import { githubPullRequestUrl, parseRemote, remotesEqual } from './remotes.ts'
 import {
   findPathCollisions,
   pathsEqual,
-  relativePathWithin,
-  resolveProjectPath,
-  validateRelativeDir
+  resolveProjectPath
 } from './paths.ts'
 import type { Platform } from './paths.ts'
 import {
@@ -829,21 +827,7 @@ async function buildSavePlan(
         continue
       }
 
-      let directory: string
-      if (existing !== null) {
-        directory = existing.directory
-      } else {
-        const derived =
-          input.settings.projectsRoot !== null
-            ? relativePathWithin(
-                input.settings.projectsRoot,
-                orcaRepo.path,
-                input.platform,
-                input.homeDir
-              )
-            : null
-        directory = derived !== null && validateRelativeDir(derived).ok ? derived : selection.slug
-      }
+      const directory = existing?.directory ?? selection.slug
 
       // Preserve existing repoUrl when remotes are canonically equivalent (avoids SSH <-> HTTPS churn).
       const repoUrl = existing !== null ? existing.repoUrl : orcaRepo.remoteUrl
@@ -2161,7 +2145,8 @@ async function buildRestorePlan(
 
       const resolved = resolveProjectPath({
         project,
-        projectsRoot: input.settings.projectsRoot,
+        projectsRoot: request.cloneRoot ?? null,
+        orcaRepos: input.orcaRepos,
         localState: input.localState,
         platform: input.platform,
         homeDir: input.homeDir
@@ -2521,6 +2506,7 @@ async function buildRestorePlan(
     schemaVersion: SCHEMA_VERSION,
     request: {
       kind: 'restore',
+      cloneRoot: request.cloneRoot ?? null,
       projectSlugs: sortedProjectSlugs,
       botSlugs: sortedBotSlugs
     },

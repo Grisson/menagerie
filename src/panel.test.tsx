@@ -3,7 +3,7 @@ import { mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/t
 import * as panel from './panel.tsx'
 import scenarios, { blueprint, contributor, digest, dirtyFolder, folderPlan, importPlan, ok, plan,
   publishPlan, ready, restore, running, sharer } from './panel.check.ts'
-import type { PlanRequest } from './core/model.ts'
+import type { MenagerieSettings, PlanRequest } from './core/model.ts'
 import type { BackupFolderState } from './protocol.ts'
 
 function expect(condition: unknown, detail: string) {
@@ -16,9 +16,9 @@ function clean(p: TestPanel) {
   p.unmount()
 }
 
-function open(name: keyof typeof scenarios = 'ready', overrides: MockRequests = {}, settings = {}) {
+function open(name: keyof typeof scenarios = 'ready', overrides: MockRequests = {}) {
   const { requests, persisted } = scenarios[name]
-  return mount(panel, { host: mockHost({ settings, requests: {
+  return mount(panel, { host: mockHost({ requests: {
     ...requests, 'repo.checkVisibility': scenarios.ready.requests['repo.checkVisibility'], ...overrides
   } }), persisted })
 }
@@ -29,21 +29,80 @@ const approve = { label: 'I approve these changes' }
 const trust = { label: /I trust these bot/ }
 const apply = button('Apply changes')
 
-test('setup guides users to settings and previews a connection before starting', async () => {
+const repoField = { label: 'Private backup repo URL' }
+const cloneField = { label: 'Folder for cloned projects' }
+
+test('fresh setup saves in Sync, refreshes status and previews before connecting', async () => {
   let kind = ''
-  const fresh = await open('fresh')
-  expect(fresh.find({ text: 'Not connected' }), 'missing neutral badge')
-  expect(fresh.find({ text: /Private repository URL and Projects folder/ }), 'missing setup help')
-  expect(fresh.find(button('Preview connection'))?.disabled, 'missing URL should block setup')
-  clean(fresh)
+  let reads = 0
+  const saves: MenagerieSettings[] = []
   const p = await open('fresh', {
+    'status.get': () => {
+      reads++
+      return saves.length ? ok({ ...contributor, settings: saves[0] }) : scenarios.fresh.requests['status.get']
+    },
+    'settings.save': input => {
+      saves.push(input)
+      return ok(input)
+    },
     'plan.create': request => {
       kind = request.kind
       return ok({ plan: { ...plan, request }, digest })
     }
-  }, { privateRepoUrl: ready.repo!.url, projectsRoot: '~/Projects' })
+  })
+  expect(p.find({ text: 'Not connected' }) && p.find(repoField), 'missing setup help')
+  expect(p.find({ text: 'Share a bot in a project' }) && p.find(button('Preview import')), 'sharing hidden')
+  expect(p.find(button('Preview connection'))?.disabled, 'missing URL should block setup')
+  await p.type(repoField, ' ' + ready.repo!.url + ' ')
+  await p.type({ label: 'Backup folder location' }, '  ')
+  await p.press(button('Save settings'))
+  expect(reads === 2 && saves.length === 1 && saves[0].privateRepoUrl === ready.repo!.url &&
+    saves[0].backupParentDir === null && saves[0].orcaCliPath === null, 'wrong settings or refresh')
+  expect(p.find({ text: 'Settings saved.' }), 'missing confirmation')
   await p.press(button('Preview connection'))
   expect(kind === 'connect' && p.find(apply)?.disabled, 'connection should require review')
+  clean(p)
+})
+
+test('Settings keeps invalid input masked for correction and blocks saving during jobs', async () => {
+  const message = 'Enter an HTTPS or SSH repository URL without passwords or tokens.'
+  const p = await open('settings', {
+    'settings.save': { ok: false, error: { code: 'invalid_input', message, retryable: false } }
+  })
+  expect(p.valueOf(repoField) === ready.repo!.url, 'missing current URL')
+  const url = 'https://me:example@git.example.com/me/private.git'
+  await p.type(repoField, url, { replace: true })
+  await p.type({ label: 'Orca CLI path' }, '/bin/orca')
+  await p.press(button('Save settings'))
+  expect(p.find({ text: message }) && !p.find({ text: /me:example/ }), 'unsafe or missing error')
+  expect(p.valueOf(repoField) === url && p.find(repoField)?.props.type === 'password' &&
+    p.valueOf({ label: 'Orca CLI path' }) === '/bin/orca', 'draft cleared or exposed')
+  await p.post('job.changed', running)
+  expect(p.find(button('Save settings'))?.disabled, 'save available during job')
+  clean(p)
+})
+
+test('Restore asks for a folder only for selected missing projects', async () => {
+  const requests: PlanRequest[] = []
+  const p = await open('restore-missing', {
+    'plan.create': request => {
+      requests.push(request)
+      return ok({ plan, digest })
+    }
+  })
+  expect(p.find(cloneField) && p.find(button('Preview Restore'))?.disabled, 'folder required')
+  await p.type(cloneField, '  ')
+  expect(p.find(button('Preview Restore'))?.disabled, 'blank folder accepted')
+  await p.type(cloneField, '~/Code ')
+  await p.press(button('Preview Restore'))
+  const request = requests[0]
+  expect(request.kind === 'restore' && request.cloneRoot === '~/Code' &&
+    request.projectSlugs[0] === 'teapot', 'wrong clone destination')
+  await p.press(button('Back'))
+  await p.post('status.changed', ready)
+  expect(!p.find(cloneField) && p.find(button('Preview Restore'))?.disabled === false, 'existing project blocked')
+  await p.press(button('Preview Restore'))
+  expect(requests[1].kind === 'restore' && requests[1].cloneRoot === null, 'stale clone path')
   clean(p)
 })
 
@@ -76,9 +135,10 @@ test('restore honors clone selection and requires two fresh approvals for each d
   })
   await p.press(button('Go to Restore'))
   await p.toggle({ label: /Clone project/ })
+  expect(!p.find(cloneField), 'folder shown for bot only')
   await p.press(button('Preview Restore'))
   const req = requests[0]
-  expect(req.kind === 'restore' && !req.projectSlugs.length && req.botSlugs[0] === 'fern', 'wrong selection')
+  expect(req.kind === 'restore' && req.cloneRoot === null && !req.projectSlugs.length && req.botSlugs[0] === 'fern', 'wrong selection')
   expect(p.rowsOf({ type: 'Table' }).length === 5, 'missing changes')
   await p.toggle(approve)
   expect(p.find(apply)?.disabled, 'trust required')
@@ -103,6 +163,7 @@ test('secret conflicts display only location and rule, never matching contents',
       { path: 'bots/fern/MEMORY.md', message: 'Line 8 · Possible secret (API key) = keep-this-hidden' }
     ] } })
   })
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   const tree = JSON.stringify(p.tree())
   expect(tree.includes('MEMORY.md') && tree.includes('Line 8') && tree.includes('API key'), tree)
@@ -113,6 +174,7 @@ test('secret conflicts display only location and rule, never matching contents',
 
 test('a conflict explains both problems and prevents approval', async () => {
   const p = await open('conflict')
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   expect(p.find({ text: 'SOUL.md' }) && p.find({ text: /different repository/ }), 'missing conflict')
   expect(!p.find(approve) && !p.find(apply), 'approval available')
@@ -182,6 +244,7 @@ test('large previews stay paged and live job messages stay bounded', async () =>
   const p = await open('plan-review', {
     'plan.create': ok({ digest, plan: { ...plan, actions: [{ ...plan.actions[2], paths }] } })
   })
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   expect(p.rowsOf({ type: 'Table' }).length === 10, 'page too large')
   await p.press(button('Next'))
@@ -193,6 +256,7 @@ test('large previews stay paged and live job messages stay bounded', async () =>
 
 test('a changed repository invalidates approval before starting a job', async () => {
   const p = await open('plan-review')
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   await p.toggle(approve)
   await p.toggle(trust)
@@ -205,11 +269,13 @@ test('a stale plan reply asks for a new preview and clears approvals', async () 
   const p = await open('plan-review', {
     'job.start': { ok: false, error: { code: 'plan_stale', message: 'plan_stale', retryable: true } }
   })
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   await p.toggle(trust)
   await p.toggle(approve)
   await p.press(apply)
   expect(p.find({ text: /Preview again/ }) && !p.find(apply), 'stale plan still visible')
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   expect(!p.valueOf(trust) && !p.valueOf(approve), 'approval reused after stale reply')
   clean(p)
@@ -252,6 +318,7 @@ test('restore waits for a click when reopened', async () => {
     }
   })
   expect(!calls && !p.find(apply), 'automatic preview')
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   expect(calls === 1 && p.find(apply), 'missing requested preview')
   clean(p)
@@ -269,7 +336,7 @@ test('plain URL and sign-in errors remain readable while credential values stay 
     })
   })
   const tree = JSON.stringify(p.tree())
-  expect(tree.includes(url) && tree.includes(git) && tree.includes('Private repository URL'), tree)
+  expect(tree.includes(url) && tree.includes(git) && tree.includes('Private backup repo URL'), tree)
   expect(!tree.includes('Remove the secret') && !tree.includes('keep-this-hidden') && !tree.includes('$.'), tree)
   clean(p)
 })
@@ -280,6 +347,7 @@ test('explicit scanner findings show only the location and rule', async () => {
       { path: 'SOUL.md', message: 'secret_detected line 12 password = keep-this-hidden' }
     ] } })
   })
+  await p.type(cloneField, '~/Projects', { replace: true })
   await p.press(button('Preview Restore'))
   const tree = JSON.stringify(p.tree())
   expect(tree.includes('Remove the secret') && tree.includes('Line 12') && tree.includes('password'), tree)
@@ -305,11 +373,12 @@ test('cancel targets the running job and waits for its completion event', async 
 test('connection reuses verification and switches to a new URL safely', async () => {
   const urls: string[] = []
   const p = await open('fresh', {
+    'status.get': ok({ ...ready, repo: null }),
     'repo.checkVisibility': input => {
       urls.push(input.repoUrl)
       return ok({ visibility: 'auth_required' as const, checkedAt: 1, detail: null })
     }
-  }, { privateRepoUrl: ready.repo!.url })
+  })
   await p.post('status.changed', ready)
   expect(urls.length === 1 && p.find(button('Go to Save'))?.disabled === false, 'connection lost verification')
   const url = 'https://git.example.com/me/other.git'
@@ -321,13 +390,13 @@ test('connection reuses verification and switches to a new URL safely', async ()
 test('invalid folder settings do not hide a valid private repository', async () => {
   const p = await open('fresh', {
     'status.get': ok({ ...ready, repo: null, settingsIssues: [
-      { path: '$.projectsRoot', message: 'Choose a full path.' },
+      { path: '$.backupParentDir', message: 'Choose a full path.' },
       { path: '$.orcaCliPath', message: 'Choose the Orca program.' }
     ] })
-  }, { privateRepoUrl: ready.repo!.url, projectsRoot: 'relative', orcaCliPath: 'relative' })
+  })
   const tree = JSON.stringify(p.tree())
   expect(tree.includes(ready.repo!.url) && tree.includes('Private or missing'), tree)
-  expect(tree.includes('Projects folder') && tree.includes('Orca command-line tool path') && !tree.includes('$.'), tree)
+  expect(tree.includes('Backup folder location') && tree.includes('Orca CLI path') && !tree.includes('$.'), tree)
   clean(p)
 })
 
@@ -397,7 +466,7 @@ test('new bots can save URL and command tools without a replacement warning', as
 
 test('settings changes ask for a fresh check without a danger alert', async () => {
   const p = await open()
-  await settings.set('projectsRoot', '/tmp/projects')
+  await settings.set('backupParentDir', '/tmp/projects')
   await p.settled()
   expect(p.find({ text: /Settings changed/ }) && !p.find({ type: 'Callout' }), 'wrong settings notice')
   await p.press(button('Check Status'))
@@ -415,7 +484,7 @@ test('a remembered doctor tab opens Check setup and runs the check', async () =>
   })
   expect(p.valueOf(tabs) === 'doctor' && p.find({ type: 'Tab', label: 'Check setup' }), 'tab lost')
   expect(runs === 1 && p.find({ type: 'Heading', text: 'Check setup' }) && p.find({ text: 'Git' }), 'check did not run')
-  expect(!/Doctor|workspace blueprint/.test(JSON.stringify(p.tree())), 'old name visible')
+  expect(!/Doctor|workspace blueprint|Projects\s+folder/.test(JSON.stringify(p.tree())), 'old name visible')
   clean(p)
 })
 
@@ -432,8 +501,8 @@ test('a contributor without a private repository can preview and approve a bot b
       starts.push(input.planDigest)
       return ok({ ...running, kind: 'import-blueprint' as const })
     }
-  }, { privateRepoUrl: '' })
-  expect(p.find({ text: /Private repository URL and Projects folder/ }), 'setup help hidden')
+  })
+  expect(p.find(repoField), 'setup help hidden')
   await p.press(button('Preview import'))
   expect(JSON.stringify(requests) === JSON.stringify([{ kind: 'import-blueprint', repoUrl: blueprint.repoUrl,
     baseRef: blueprint.baseRef, botSlug: blueprint.botSlug }]), 'wrong import request')
@@ -516,7 +585,7 @@ test('a bot can be published to a project without a private repository', async (
   const requests: PlanRequest[] = []
   const starts: string[] = []
   const p = await open('share-bot', {
-    'status.get': ok({ ...sharer, settingsIssues: [{ path: '$.projectsRoot', message: 'Choose a full path.' }] }),
+    'status.get': ok({ ...sharer, settingsIssues: [{ path: '$.backupParentDir', message: 'Choose a full path.' }] }),
     'repo.checkVisibility': () => { throw new Error('nothing to check') },
     'plan.create': request => {
       requests.push(request)
@@ -526,7 +595,7 @@ test('a bot can be published to a project without a private repository', async (
       starts.push(input.planDigest)
       return ok({ ...running, kind: 'publish-blueprint' as const })
     }
-  }, { privateRepoUrl: '' })
+  })
   const publish = button('Preview publish')
   expect(p.find(publish)?.disabled, 'nothing chosen yet')
   await choose(p)

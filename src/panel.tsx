@@ -2,19 +2,19 @@ import {
   atom, Button, Heading, plugin, read, Row, set, settings, Spinner, Stack, Tab, Tabs, Text,
   type PanelContext
 } from 'orca'
-import { parsePlanRequest, parseRepoUrl, type JobRecord, type PlanAction, type PlanRequest,
+import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings, type PlanAction, type PlanRequest,
   type RepoVisibilityResult } from './core/model.ts'
 import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
 import { confirmed, discard, preview, Review } from './ui/review.tsx'
-import { needsDestination, publishRequest, selection, Selection, ShareBot } from './ui/selection.tsx'
-import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, SetupReport } from './ui/status.tsx'
+import { cloneRoot, needsDestination, publishRequest, selection, Selection, ShareBot } from './ui/selection.tsx'
+import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, SettingsForm, SetupReport } from './ui/status.tsx'
 
 // Orca remembers the open tab by its value, so values stay the same when labels change.
 const tabs = [
   { value: 'sync', label: 'Sync' }, { value: 'save', label: 'Save' },
   { value: 'restore', label: 'Restore' }, { value: 'checklist', label: 'Checklist' },
-  { value: 'doctor', label: 'Check setup' }
+  { value: 'doctor', label: 'Check setup' }, { value: 'settings', label: 'Settings' }
 ]
 const view = atom('view', 'sync', { persist: 'plugin' })
 const status = atom<StatusSnapshot | null>(null)
@@ -23,6 +23,8 @@ const target = atom<string | null>(null)
 const job = atom<JobRecord | null>(null)
 const report = atom<DoctorReport | null>(null)
 const steps = atom<PlanAction[]>([])
+const edits = atom<Partial<MenagerieSettings>>({})
+const saved = atom(false)
 const notice = atom(false)
 const cancelling = atom<string | null>(null)
 const busy = atom(false)
@@ -32,6 +34,8 @@ function navigate(next: string) {
   discard()
   resetPages()
   set(error, null)
+  set(saved, false)
+  if (next !== 'restore') set(cloneRoot, '')
   set(view, next)
 }
 
@@ -106,10 +110,24 @@ async function refresh() {
   set(notice, false)
   await receive(next)
   if (!next.repo) {
-    const raw = await settings.get('privateRepoUrl')
-    const url = parseRepoUrl(typeof raw === 'string' ? raw.trim() : raw)
+    const url = parseRepoUrl(next.settings.privateRepoUrl)
     if (url.ok && !read(status)?.repo) await verify(url.value)
   }
+}
+
+async function saveSettings(fields: MenagerieSettings) {
+  if (read(job)?.status === 'running') return
+  const value = result(await plugin.request('settings.save', {
+    privateRepoUrl: fields.privateRepoUrl?.trim() || null,
+    backupParentDir: fields.backupParentDir?.trim() || null,
+    orcaCliPath: fields.orcaCliPath?.trim() || null
+  }))
+  if (!value) return
+  set(edits, {})
+  set(saved, true)
+  set(report, null)
+  set(status, { ...read(status)!, settings: value })
+  await refresh()
 }
 
 async function diagnose() {
@@ -130,7 +148,9 @@ async function prepare(request: PlanRequest) {
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
-    set(error, request.kind === 'publish-blueprint' && path.endsWith('.baseRef')
+    set(error, path.endsWith('.cloneRoot')
+      ? 'Enter a full path for cloned projects, such as ~/Code.'
+      : request.kind === 'publish-blueprint' && path.endsWith('.baseRef')
       ? 'Enter the name of a branch in the project, such as main.'
       : request.kind === 'import-blueprint' || path.endsWith('.projectRepoUrl')
       ? 'Menagerie cannot use the address or branch of this project. Check the project in Orca.'
@@ -193,7 +213,7 @@ async function publishBlueprint() {
   if (request) await prepare(request)
 }
 
-function hasItems(request: ReturnType<typeof selection>) {
+function hasItems(request: ReturnType<typeof selection>['request']) {
   return request.kind === 'save' ? request.projects.length + request.bots.length > 0
     : request.projectSlugs.length + request.botSlugs.length > 0
 }
@@ -208,8 +228,11 @@ export default function Panel() {
   const disabled = loading || !allowed('save')
   const standalone = value?.plan.request.kind === 'import-blueprint' || value?.plan.request.kind === 'publish-blueprint'
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
-  const choice = snapshot && (current === 'save' || current === 'restore')
+  const form = snapshot && (current === 'save' || current === 'restore')
     ? selection(snapshot, current) : null
+  const choice = form?.request
+  const fields = snapshot && { ...snapshot.settings, ...read(edits) }
+  const inlineSetup = current === 'sync' && !snapshot?.settings.privateRepoUrl
   return <Stack gap="md">
     <Tabs label="Menagerie" value={current} onChange={navigate}>
       {tabs.map(tab => <Tab key={tab.value} {...tab} disabled={loading}/>)}
@@ -220,7 +243,15 @@ export default function Panel() {
     {read(error) && <Problem message={read(error)!}/>}
     {!snapshot && !loading && current !== 'sync' && current !== 'doctor' &&
       <Text>Open Sync and check status to load your projects and bots.</Text>}
-    {snapshot && (value ? !standalone : current === 'sync') && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
+    {read(saved) && <Text>Settings saved.</Text>}
+    {!value && fields && (inlineSetup || current === 'settings') &&
+      <SettingsForm fields={fields} advanced={!inlineSetup} disabled={loading || latest?.status === 'running'}
+        change={patch => {
+          set(saved, false)
+          set(edits, { ...read(edits), ...patch })
+        }} save={() => run(() => saveSettings(fields))}/>}
+    {snapshot && (value ? !standalone : current === 'sync' && !inlineSetup) &&
+      <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
     <Paged id="issues" items={issues} render={page => page.map((issue, i) => <Problem key={i} {...issue}/>)}/>
     {value ? <Review value={value}
       savedBots={snapshot?.bots.flatMap(bot => bot.slug && bot.orcaId ? [bot.orcaId] : []) ?? []} apply={() => run(apply)}
@@ -248,8 +279,10 @@ export default function Panel() {
           disabled={loading || !allowed('import-blueprint')} preview={importBlueprint}/>}
       </Stack>}
       {snapshot && choice && (snapshot.repo && allowed(choice.kind) ? <Stack>
-        <Selection status={snapshot} mode={choice.kind}/>
-        <Button disabled={disabled || !hasItems(choice) || (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
+        <Selection status={snapshot} mode={choice.kind} cloning={form.cloning}/>
+        <Button disabled={disabled || !hasItems(choice) ||
+          (choice.kind === 'restore' && form.cloning && !choice.cloneRoot) ||
+          (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
           onPress={() => run(() => prepare(choice))}>
           {choice.kind === 'save' ? 'Preview Save' : 'Preview Restore'}
         </Button>

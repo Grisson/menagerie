@@ -28,7 +28,8 @@ function value<T>(result: Reply<T>) {
   return result.value
 }
 
-async function setup(t: TestContext, previous?: JobRecord, failRecovery = false) {
+async function setup(t: TestContext, previous?: JobRecord, failRecovery = false, legacyBackup = false,
+  legacy: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'menagerie-worker-'))
   const userData = join(root, 'data')
   const botsRoot = join(root, 'bots')
@@ -64,7 +65,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
   const calls: string[][] = []
   const state = { busy: false, visibility: 'auth_required', hold: false, agent: 'codex', failSet: false,
     otto: false, forgetError: 'No line in MEMORY.md states that fact. Pass its words as the line has them.',
-    failHeartbeat: false, largestWrite: 0,
+    savedProject: null as string | null, failHeartbeat: false, largestWrite: 0,
     availableAgents: null as null | { agent: string; models: { id: string; resolvedModel?: string }[]; error?: string }[] }
   const real = createProcessRunner()
   const exec: ProcessRunner['exec'] = async (request, options) => {
@@ -84,11 +85,11 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
     return { ...result, stdout: result.stdout.toString() }
   } }
   if (previous) await createJournal(userData, 'old').saveJob(previous)
-  const host = mockHost({ settings: { privateRepoUrl: repoUrl, projectsRoot: root, orcaCliPath: process.execPath },
+  const host = mockHost({ settings: { privateRepoUrl: repoUrl,
+    backupParentDir: legacyBackup ? root : '', orcaCliPath: process.execPath, ...legacy },
     storage: previous ? { job: previous } : {} })
   const overrides: Record<string, string | null> = {}
   const worker = await mountWorker({ default: orca => register({ ...orca,
-    settings: { ...orca.settings, get: async () => ({ ...await orca.settings.get(), ...overrides }) },
     storage: {
     ...orca.storage,
     async get(key) {
@@ -96,7 +97,12 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
         failRecovery = false
         throw new Error('Transient failure')
       }
-      return orca.storage.get(key)
+      if (key.startsWith('host-') && state.savedProject) {
+        return { localState: { schemaVersion: 1, projects: [{ slug: 'other', orcaRepoId: 'old', path: state.savedProject }],
+          bots: [], lastSyncedAt: null, lastSyncedCommit: null } }
+      }
+      const saved = await orca.storage.get(key)
+      return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
     },
     async set(key, data) {
       state.largestWrite = Math.max(state.largestWrite, Buffer.byteLength(JSON.stringify(data)))
@@ -167,6 +173,67 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false)
   return { overrides, worker, host, state, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
     base, folder, botsRoot }
 }
+
+test('migration preserves valid settings and reports a bad legacy folder until corrected', async t => {
+  const { worker, host, root } = await setup(t, undefined, false, false, { backupParentDir: 'Backups' })
+  const expected = { privateRepoUrl: repoUrl, backupParentDir: null, orcaCliPath: process.execPath }
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, expected)
+  assert.deepEqual(host.data().storage.settings, expected)
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.backupParentDir'])
+  const blocked = await worker.request('plan.create', connect)
+  assert.ok(!blocked.ok && blocked.error.code === 'invalid_input')
+  value(await worker.request('settings.save', { ...expected, backupParentDir: root }))
+  const fixed = value(await worker.request('status.get'))
+  assert.deepEqual(fixed.settingsIssues, [])
+  assert.deepEqual(fixed.settings, { ...expected, backupParentDir: root })
+})
+
+test('migration drops a credential-bearing URL without losing valid paths or echoing the secret', async t => {
+  const { worker, host, root } = await setup(t, undefined, false, true, {
+    privateRepoUrl: 'https://me:neverEchoThis@example.com/repo'
+  })
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, { privateRepoUrl: null, orcaCliPath: process.execPath, backupParentDir: root })
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.privateRepoUrl'])
+  assert.doesNotMatch(JSON.stringify([snapshot, host.data().storage, worker.logs]), /neverEchoThis/)
+})
+
+test('migration rejects unsafe legacy paths without dropping the private repo', async t => {
+  const { worker, host } = await setup(t, undefined, false, false, {
+    backupParentDir: '~/../backup', orcaCliPath: '~/token=neverEchoThis'
+  })
+  const snapshot = value(await worker.request('status.get'))
+  assert.deepEqual(snapshot.settings, { privateRepoUrl: repoUrl, orcaCliPath: null, backupParentDir: null })
+  assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.backupParentDir', '$.orcaCliPath'])
+  assert.doesNotMatch(JSON.stringify([snapshot, host.data().storage, worker.logs]), /neverEchoThis/)
+})
+
+test('panel settings migrate, validate without leaking credentials and invalidate approvals', async t => {
+  const { worker, host, preview, root } = await setup(t, undefined, false, true)
+  const legacy = { privateRepoUrl: repoUrl, orcaCliPath: process.execPath, backupParentDir: root }
+  assert.deepEqual(value(await worker.request('status.get')).settings, legacy)
+  assert.deepEqual(host.data().storage.settings, legacy)
+  const checks = value(await worker.request('doctor.run')).checks
+  assert.ok(!checks.some(check => check.label === 'Projects folder'))
+  for (const invalid of [{ privateRepoUrl: 'https://secret:neverEchoThis@example.com/repo' },
+    { privateRepoUrl: 'invalid' }, { backupParentDir: '~/../backup' }, { backupParentDir: 'relative' }, { orcaCliPath: 'relative' }]) {
+    const reply = await worker.request('settings.save', { ...legacy, ...invalid })
+    assert.ok(!reply.ok && reply.error.code === 'invalid_input')
+    assert.doesNotMatch(JSON.stringify(reply), /neverEchoThis|secret/)
+    assert.deepEqual(host.data().storage.settings, legacy)
+  }
+  const { digest } = await preview(connect)
+  value(await worker.request('repo.confirmPrivate', { repoUrl }))
+  const saved = value(await worker.request('settings.save', {
+    privateRepoUrl: ' ' + workspace + ' ', orcaCliPath: ' ', backupParentDir: ' ~/backup '
+  }))
+  assert.deepEqual(saved, { privateRepoUrl: workspace, orcaCliPath: null, backupParentDir: '~/backup' })
+  assert.deepEqual(host.data().storage.confirmedPrivate, [])
+  const stale = await worker.request('job.start', { planDigest: digest })
+  assert.ok(!stale.ok && stale.error.code === 'plan_stale')
+  assert.deepEqual(value(await worker.request('status.get')).settings, saved)
+})
 
 test('status, doctor, palette, visibility and exact URL confirmation fail closed', async t => {
   const { worker, host, state, preview } = await setup(t)
@@ -342,6 +409,8 @@ test('start returns during revalidation, excludes a second job, journals pid and
   assert.deepEqual(await journal.loadJob(), heartbeat)
   const second = await worker.request('job.start', { planDigest: digest })
   assert.ok(!second.ok && second.error.code === 'job_running')
+  const busy = await worker.request('settings.save', { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null })
+  assert.ok(!busy.ok && busy.error.code === 'job_running')
   value(await worker.request('job.cancel', { jobId: job.id }))
   const done = await finish(job)
   assert.equal(done.status, 'cancelled')
@@ -456,11 +525,11 @@ test('a heartbeat failure aborts work with the original storage error', async t 
 })
 
 test('a backup folder cannot overlap projects, registered checkouts or app data', async t => {
-  const { overrides, worker, preview, root, checkout, userData } = await setup(t)
+  const { overrides, worker, preview, root, checkout, userData, state } = await setup(t)
   for (const parent of [root, checkout, userData]) {
     const path = join(parent, 'private')
     overrides.backupParentDir = parent
-    overrides.projectsRoot = parent === root ? path : root
+    state.savedProject = parent === root ? path : null
     mkdirSync(path, { recursive: true })
     writeFileSync(join(path, 'mine'), 'untouched')
     const status = value(await worker.request('status.get'))
@@ -480,7 +549,7 @@ test('a backup folder cannot overlap projects, registered checkouts or app data'
 test('direct import rejects an invalid CLI path and unregistered sources', async t => {
   const { overrides, worker } = await setup(t)
   const request = { kind: 'import-blueprint' as const, botSlug: 'fern', repoUrl, baseRef: 'main' }
-  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null, orcaCliPath: 'relative' })
+  Object.assign(overrides, { privateRepoUrl: null, orcaCliPath: 'relative' })
   const invalid = await worker.request('plan.create', request)
   assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
   overrides.orcaCliPath = process.execPath
@@ -529,7 +598,7 @@ test('status exposes localBots and localProjects without privateRepoUrl and publ
   git(checkout, 'commit', '-m', 'initial')
   git(checkout, 'push', 'origin', 'main')
 
-  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(overrides, { privateRepoUrl: null })
   const snapshot = value(await worker.request('status.get'))
   assert.equal(snapshot.repo, null)
   assert.deepEqual(snapshot.localBots, [{ orcaBotId: 'bot1', name: 'Fern', agent: 'codex', suggestedSlug: 'fern' }])
@@ -568,7 +637,7 @@ test('publishing from a stale checkout keeps the model, effort and tools already
   git(other, 'commit', '-m', 'Share Fern')
   git(other, 'push', 'origin', 'main')
 
-  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(overrides, { privateRepoUrl: null })
   assert.deepEqual(value(await worker.request('status.get')).projectBlueprints, [])
   const defaults = { ...manifest, purpose: null, model: null, effort: null, questions: null, codeWork: null, tools: [] }
   const publish = (replaceSettings: boolean): PlanRequest => ({ kind: 'publish-blueprint', projectRepoUrl: workspace,

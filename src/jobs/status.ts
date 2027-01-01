@@ -54,7 +54,7 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
   const { localState } = host
   const snapshot: StatusSnapshot = {
     backupFolder: null, projectBlueprints: [], localBots: [], localProjects: [],
-    repo: null, settingsIssues, job, configIssues: [], projects: [], bots: [],
+    repo: null, settings: r.settings, settingsIssues, job, configIssues: [], projects: [], bots: [],
     lastSyncedAt: localState.lastSyncedAt
   }
   let config: PrivateConfig | null = null

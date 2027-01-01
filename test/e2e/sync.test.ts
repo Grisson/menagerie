@@ -260,11 +260,14 @@ async function createMachine(t: TestContext, world: World, name: string, options
     return { ...result, stdout: result.stdout.toString() }
   } }
 
-  const host = mockHost({ settings: { privateRepoUrl: PRIVATE, projectsRoot, orcaCliPath: process.execPath },
+  const host = mockHost({ settings: { privateRepoUrl: PRIVATE, orcaCliPath: process.execPath },
     storage: options.earlier?.storage ?? {} })
   const overrides: Record<string, string | null> = {}
-  const worker = await mountWorker({ default: orca => register({ ...orca, settings: { ...orca.settings,
-    get: async () => ({ ...await orca.settings.get(), ...overrides }) } }, { userData, botsRoot, runner, cliRunner }) }, { host })
+  const worker = await mountWorker({ default: orca => register({ ...orca, storage: { ...orca.storage,
+    async get(key) {
+      const saved = await orca.storage.get(key)
+      return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
+    } } }, { userData, botsRoot, runner, cliRunner }) }, { host })
   t.after(async () => {
     await worker.deactivate()
     assert.deepEqual(worker.refusals, [])
@@ -354,13 +357,15 @@ test('a second computer is set up from the first one, and restoring again does n
     'bots/fern/blueprint/skills/watering/icon.bin', 'bots/fern/blueprint/skills/watering/run.sh',
     'bots/fern/memory/plants/cactus.md', 'menagerie.json', 'projects/moon-garden.json', 'projects/teapot.json'
   ])
-  assert.equal(JSON.parse(world.show(PRIVATE, 'projects/moon-garden.json')).directory, 'games/moon-garden')
+  assert.equal(JSON.parse(world.show(PRIVATE, 'projects/moon-garden.json')).directory, 'moon-garden')
   const shared = world.files(PRIVATE).map(path => world.show(PRIVATE, path)).join('')
   assert.equal(shared.includes(world.root) || shared.includes('Made by Orca'), false)
   const before = world.refs(PRIVATE)
 
-  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'] }
+  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'], cloneRoot: b.projectsRoot }
   await b.apply(CONNECT)
+  const missing = await b.refused({ ...restore, cloneRoot: null })
+  assert.match(missing.conflicts[0].message, /choose a folder.*Restore/i)
   const first = (await b.preview(restore)).plan
   assert.deepEqual(first.actions.map(({ id, needsUser }) => [id, needsUser]), [
     ['clone-project:moon-garden', false], ['register-project:moon-garden', false],
@@ -368,13 +373,16 @@ test('a second computer is set up from the first one, and restoring again does n
   ])
   await b.apply(restore)
   assert.deepEqual(b.orca.offers.map(({ name, agent }) => [name, agent]), [['Fern', 'claude']])
-  assert.equal(readFileSync(join(b.projectsRoot, 'games', 'moon-garden', 'README.md'), 'utf8'), 'moon-garden\n')
+  assert.equal(readFileSync(join(b.projectsRoot, 'moon-garden', 'README.md'), 'utf8'), 'moon-garden\n')
   assert.deepEqual(b.orca.repos.map(repo => repo.path).sort(),
-    [join(b.projectsRoot, 'games', 'moon-garden'), join(b.projectsRoot, 'teapot')])
+    [join(b.projectsRoot, 'moon-garden'), join(b.projectsRoot, 'teapot')])
 
   // The user accepts the bot in Orca, then restores its files.
   b.addBot()
-  const manual = (await b.preview(restore)).plan.actions.filter(action => action.needsUser)
+  const existing = await b.preview({ ...restore, cloneRoot: null })
+  assert.deepEqual(existing.plan.conflicts, [])
+  assert.notEqual(existing.digest, (await b.preview(restore)).digest)
+  const manual = existing.plan.actions.filter(action => action.needsUser)
   assert.deepEqual(manual.map(action => action.summary),
     ['In Bot Settings for "Fern", turn on "Use worker agents" and turn on "Track tasks and questions".'])
   await b.apply(restore)
@@ -406,7 +414,7 @@ test('previewing changes nothing in Orca, bot files, project folders or the shar
   const c = await createMachine(t, world, 'c')
   a.addRepo(world.clone(TEAPOT, join(a.projectsRoot, 'teapot')))
   const previews: [typeof a, PlanRequest][] = [
-    [c, CONNECT], [a, saveBot()], [a, publishBot], [b, { ...RESTORE, projectSlugs: ['teapot'] } as PlanRequest]
+    [c, CONNECT], [a, saveBot()], [a, publishBot], [b, { ...RESTORE, projectSlugs: ['teapot'], cloneRoot: b.projectsRoot } as PlanRequest]
   ]
   await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] })
   a.write({ 'SOUL.md': 'A new soul.\n', 'MEMORY.md': '- Only this\n' })
@@ -633,7 +641,12 @@ test('a folder that holds something else is never taken over', async t => {
   await a.apply(CONNECT)
   await a.apply({ kind: 'save', projects: [{ slug: 'teapot', orcaRepoId: 'teapot' }], bots: [] })
   await b.apply(CONNECT)
-  const restore: PlanRequest = { kind: 'restore', botSlugs: [], projectSlugs: ['teapot'] }
+  const restore: PlanRequest = { kind: 'restore', botSlugs: [], projectSlugs: ['teapot'], cloneRoot: b.projectsRoot }
+  const other = world.clone(GARDEN, join(b.projectsRoot, 'other'))
+  b.addRepo(other)
+  const nested = await b.refused({ ...restore, cloneRoot: other })
+  assert.match(nested.conflicts[0].message, /outside other projects/)
+  assert.equal(existsSync(join(other, 'teapot')), false)
   const folder = join(b.projectsRoot, 'teapot')
   // First a clone of another repository, then a folder without Git.
   for (const fill of [
@@ -667,7 +680,7 @@ test('a restore cut off by a crash is reported, and finishes without duplicates'
   ] } as PlanRequest)
   await b.apply(CONNECT)
   b.addBot()
-  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'] }
+  const restore: PlanRequest = { kind: 'restore', botSlugs: ['fern'], projectSlugs: ['moon-garden', 'teapot'], cloneRoot: b.projectsRoot }
   const { digest } = await b.preview(restore)
 
   // Copy what is on disk at the second clone: the first project is done, the job is still running.
@@ -837,7 +850,7 @@ test('a missing purpose round trips through a v1 manifest and an offered bot', a
 test('a contributor imports committed files without private settings and stale approvals never write', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
-  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(a.overrides, { privateRepoUrl: null })
   a.state.visibility = 'public'
   const project = world.clone(TEAPOT, join(a.home, 'teapot'))
   a.addRepo(project)
@@ -1000,7 +1013,7 @@ test('only imports from the same project and branch reuse a saved bot base', asy
   world.commit(project, 'First blueprint')
   const request: PlanRequest = { kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'main', botSlug: 'fern' }
   a.addBot()
-  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(a.overrides, { privateRepoUrl: null })
   await a.apply(request)
   assert.equal(a.read('SOUL.md'), SOUL)
   assert.deepEqual((await a.preview(request)).plan.actions, [])
@@ -1030,7 +1043,7 @@ test('only imports from the same project and branch reuse a saved bot base', asy
 test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or projectsRoot, protects dirty checkout, excludes memory, blocks secrets, and rejects stale approvals', async t => {
   const world = createWorld(t)
   const a = await createMachine(t, world, 'a')
-  Object.assign(a.overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(a.overrides, { privateRepoUrl: null })
   // Even if private repo visibility would be public, standalone publish does not use a private repo!
   a.state.visibility = 'public'
 
@@ -1316,7 +1329,7 @@ test('v0.2.1 review E2E: cross-project workspace slug switch (Otto -> Sage) is b
 
   // Sequential same-name imports: project has both fern-a ("Fern") and fern-b ("Fern").
   const c = await createMachine(t, world, 'c')
-  Object.assign(c.overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(c.overrides, { privateRepoUrl: null })
   const teapotC = world.clone(TEAPOT, join(c.home, 'teapot'))
   c.addRepo(teapotC)
   write(teapotC, {
@@ -1380,7 +1393,7 @@ test('v0.2.1: an import saved by v0.2.0 still owns its bot when another branch i
   } }
   const c = await createMachine(t, world, 'c', { earlier: { bots: [], repos: [], storage: structuredClone(legacy),
     data: join(world.root, 'c', 'data') } })
-  Object.assign(c.overrides, { privateRepoUrl: null, projectsRoot: null })
+  Object.assign(c.overrides, { privateRepoUrl: null })
   const folder = c.addBot({ 'SOUL.md': 'Otto on main.\n' }, { id: 'otto-id', name: 'Otto', agent: 'codex' })
   const teapot = world.clone(TEAPOT, join(c.home, 'teapot'))
   c.addRepo(teapot)

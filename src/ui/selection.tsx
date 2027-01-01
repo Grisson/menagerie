@@ -21,7 +21,7 @@ type Draft = {
 
 const drafts = atom<Record<string, Draft>>({})
 
-function choices(status: StatusSnapshot, mode: Mode) {
+export function choices(status: StatusSnapshot, mode: Mode) {
   function group(items: ItemStatus[], bot: boolean) {
     return items.filter(item => mode === 'save' ? item.orcaId : item.slug).map(item => {
       // T1 omits the binding. Accept a validated source when available, otherwise ask.
@@ -70,7 +70,7 @@ export function selection(status: StatusSnapshot, mode: Mode): Extract<PlanReque
       } : { kind: 'private' },
       manifest: draft.edit ? {
         schemaVersion: 1, name: item.name, slug: draft.slug,
-        agent: draft.agent.trim(), purpose: draft.purpose.trim(),
+        agent: draft.agent.trim(), purpose: draft.purpose.trim() || null,
         model: draft.model.trim() || null, effort: draft.effort.trim() || null,
         codeWork: draft.codeWork, questions: draft.questions, tools: draft.tools
       } : null
@@ -84,10 +84,11 @@ function BotFields({ draft, change, item }: ReturnType<typeof choices>[number]) 
     change({ tools: tools.map((old, i) => i === index ? tool : old) })
   }
   return <Stack>
-    <Text>Enter the agent and purpose. Blank choices use Orca defaults.</Text>
+    <Text>Only the agent is required. Other blank choices use Orca defaults.</Text>
     {item.slug !== null && <Text tone="warning">This replaces all saved settings and tools. Add each tool you want to keep.</Text>}
     <Input label="Agent" placeholder="codex" maxLength={200} value={draft.agent} onChange={agent => change({ agent })}/>
-    <Input label="Purpose" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
+    <Input label="Purpose (optional)" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
+    <Text muted>What this bot is for. Leave it blank and Menagerie fills it in from SOUL.md, or from the bot’s name.</Text>
     <Input label="Model" maxLength={200} value={draft.model} onChange={model => change({ model })}/>
     <Input label="Effort" maxLength={200} value={draft.effort} onChange={effort => change({ effort })}/>
     <Select label="Who writes code?" value={draft.codeWork ?? 'default'} options={[
@@ -138,7 +139,7 @@ export function Selection({ status, mode }: { status: StatusSnapshot; mode: Mode
             {item.slug && <Switch label="Replace saved settings" checked={draft.edit}
               onChange={edit => change({ edit })}/>}
             {draft.edit && <BotFields {...row}/>}
-            <Switch label="Publish a workspace blueprint" checked={draft.publish === true}
+            <Switch label="Publish a bot blueprint" checked={draft.publish === true}
               onChange={publish => change({ publish })}/>
             {draft.publish === null ? <Stack>
               <Text>Orca did not report where this blueprint lives. Choose its current destination to keep it there.</Text>

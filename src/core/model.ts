@@ -76,7 +76,7 @@ export type ProjectSpec = {
   repoUrl: string
   /** Default base ref for new worktrees; null keeps Orca's default. */
   baseRef: string | null
-  /** Where to clone, relative to the `projectsRoot` setting. Always uses `/`. */
+  /** Where to clone, relative to the folder chosen during restore. Always uses `/`. */
   directory: string
 }
 
@@ -168,7 +168,6 @@ export const repoPaths = {
 export type MenagerieSettings = {
   privateRepoUrl: string | null
   /** Absolute, or starting with `~/`; the worker expands it. */
-  projectsRoot: string | null
   backupParentDir: string | null
   /** Absolute, or starting with `~/`; null means find it automatically. */
   orcaCliPath: string | null
@@ -206,7 +205,7 @@ export type PublishBlueprintBot = {
 export type PlanRequest =
   | { kind: 'connect' }
   | { kind: 'save'; projects: SaveProjectSelection[]; bots: SaveBotSelection[] }
-  | { kind: 'restore'; projectSlugs: string[]; botSlugs: string[] }
+  | { kind: 'restore'; projectSlugs: string[]; botSlugs: string[]; cloneRoot?: string | null }
   | { kind: 'import-blueprint'; repoUrl: string; baseRef: string; botSlug: string }
   | {
       kind: 'publish-blueprint'
@@ -816,6 +815,7 @@ const planRequestCheck = byKind<PlanRequest>({
   }),
   restore: object<Extract<PlanRequest, { kind: 'restore' }>>({
     kind: oneOf('restore'),
+    cloneRoot: nullable(text(localPath)),
     projectSlugs: array(slug, (value) => value),
     botSlugs: array(slug, (value) => value)
   }),
@@ -927,7 +927,6 @@ const localStateCheck = object<LocalState>({
 
 const settingsCheck = object<MenagerieSettings>({
   privateRepoUrl: nullable(text(repoUrlRule)),
-  projectsRoot: nullable(text(localPath)),
   backupParentDir: nullable(text(localPath)),
   orcaCliPath: nullable(text(localPath))
 })
@@ -949,22 +948,37 @@ export const parseBotManifestDraft = parser(botManifestDraftCheck)
 export const parseBlueprint = parser(blueprintCheck)
 export const parseBotMemory = parser(memoryCheck)
 export const parsePrivateConfig = parser(privateConfigCheck)
-export const parsePlanRequest = parser(planRequestCheck)
 export const parseWorkspacePublication = parser(publicationCheck)
 export const parseJob = parser(jobCheck)
 export const parseLocalState = parser(localStateCheck)
 export const parseSlug = parser(slug)
 export const parseRepoUrl = parser(text(repoUrlRule))
 
+function clean(value: unknown) {
+  return typeof value === 'string' ? value.trim() || null : value
+}
+
+export function parsePlanRequest(input: unknown): ValidationResult<PlanRequest> {
+  if (isPlainObject(input) && input.kind === 'restore') {
+    input = { ...input, cloneRoot: clean(input.cloneRoot ?? null) }
+  }
+  return parser(planRequestCheck)(input)
+}
+
+export function parseMenagerieSettings(input: unknown): ValidationResult<MenagerieSettings> {
+  if (isPlainObject(input)) {
+    input = { ...input, privateRepoUrl: clean(input.privateRepoUrl),
+      backupParentDir: clean(input.backupParentDir), orcaCliPath: clean(input.orcaCliPath) }
+  }
+  return parser(settingsCheck)(input)
+}
+
 /** Reads Orca's settings record: a missing or blank setting becomes null. */
 export function parseSettings(raw: Readonly<Record<string, unknown>>): ValidationResult<MenagerieSettings> {
-  const clean = (value: unknown) =>
-    typeof value === 'string' ? value.trim() || null : (value ?? null)
-  return parser(settingsCheck)({
-    privateRepoUrl: clean(raw.privateRepoUrl),
-    projectsRoot: clean(raw.projectsRoot),
-    backupParentDir: clean(raw.backupParentDir),
-    orcaCliPath: clean(raw.orcaCliPath)
+  return parseMenagerieSettings({
+    privateRepoUrl: raw.privateRepoUrl ?? null,
+    backupParentDir: raw.backupParentDir ?? null,
+    orcaCliPath: raw.orcaCliPath ?? null
   })
 }
 

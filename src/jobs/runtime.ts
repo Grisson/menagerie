@@ -9,7 +9,7 @@ import { createConfigStore } from '../adapters/git/store.ts'
 import { createGitRunner, createProcessRunner, type ProcessRunner } from '../adapters/git/runner.ts'
 import { createOrcaCli } from '../adapters/orca/cli.ts'
 import type { Runner } from '../adapters/orca/discovery.ts'
-import { canonicalJson, digestOf, MenagerieError, parseLocalState, parseSettings,
+import { canonicalJson, digestOf, MenagerieError, parseLocalState, parseMenagerieSettings, parseSettings,
   type PlanRequest, type BotBlueprint, type BotManifest, type LocalState, type ValidationResult } from '../core/model.ts'
 import { canonicalRemoteKey } from '../core/remotes.ts'
 import type { LocalBotFiles, RunOptions } from '../core/ports.ts'
@@ -53,8 +53,24 @@ type LocalHostState = {
 export const idle = { signal: null, onSpawn: null }
 const clock = { now: Date.now }
 
+export async function readSettings(orca: OrcaWorkerApi, migrate = false) {
+  const saved = await orca.storage.get('settings')
+  if (saved != null) return parseMenagerieSettings(saved)
+  let legacy
+  try {
+    legacy = await orca.settings.get()
+  } catch {
+    return parseSettings({})
+  }
+  const parsed = parseSettings(legacy)
+  if (migrate && parsed.ok && Object.values(parsed.value).some(Boolean)) {
+    await orca.storage.set('settings', parsed.value)
+  }
+  return parsed
+}
+
 export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: RunOptions = idle, request?: PlanRequest) {
-  const parsed = parseSettings(await orca.settings.get())
+  const parsed = await readSettings(orca)
   const settings = parsed.ok ? parsed.value : valid(parseSettings({}))
   const url = settings.privateRepoUrl
   // A settings change must never pair an existing clone or merge base with another URL.

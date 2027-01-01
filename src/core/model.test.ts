@@ -579,12 +579,16 @@ test('validates and trims the optional backup parent folder', () => {
 test('reads settings, treating blanks as unset', () => {
   assert.deepEqual(value(model.parseSettings({ privateRepoUrl: ' ', projectsRoot: '~/src' })), {
     privateRepoUrl: null,
-    projectsRoot: '~/src',
     backupParentDir: null,
     orcaCliPath: null
   })
   assert.ok(model.parseSettings({ projectsRoot: 'C:\\src', orcaCliPath: '/opt/orca' }).ok)
-  rejects(model.parseSettings({ projectsRoot: 'src' }), '$.projectsRoot')
+  rejects(model.parseMenagerieSettings({ projectsRoot: 'src' }), '$.projectsRoot')
+  const restore = { kind: 'restore', botSlugs: [], projectSlugs: ['teapot'] }
+  for (const input of [restore, { ...restore, cloneRoot: ' ' }]) {
+    assert.deepEqual(value(model.parsePlanRequest(input)), { ...restore, cloneRoot: null })
+  }
+  rejects(model.parsePlanRequest({ ...restore, cloneRoot: 'relative' }), '$.cloneRoot')
   rejects(model.parseSettings({ orcaCliPath: 7 }), '$.orcaCliPath')
   const url = 'https://user:hunter2@git.example.com/x'
   const result = model.parseSettings({ privateRepoUrl: url })

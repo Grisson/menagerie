@@ -3,6 +3,7 @@
 import type {
   ErrorInfo,
   JobRecord,
+  MenagerieSettings,
   Plan,
   PlanRequest,
   RepoVisibilityResult,
@@ -63,6 +64,7 @@ export type LocalProjectSummary = {
 }
 
 export type StatusSnapshot = {
+  settings: MenagerieSettings
   backupFolder: BackupFolderStatus | null
   projectBlueprints: readonly ProjectBlueprintSummary[]
   /** Local Orca bots on this computer, populated even without a private repository. */
@@ -100,6 +102,7 @@ export type DoctorReport = { checks: DoctorCheck[]; checkedAt: number }
 
 declare module 'orca' {
   interface PluginRequests {
+    'settings.save': { input: MenagerieSettings; output: Reply<MenagerieSettings> }
     'status.get': { output: Reply<StatusSnapshot> }
     'doctor.run': { output: Reply<DoctorReport> }
     'repo.checkVisibility': { input: { repoUrl: string }; output: Reply<RepoVisibilityResult> }

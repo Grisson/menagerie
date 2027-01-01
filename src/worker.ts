@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import { mkdir } from 'node:fs/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createJournal } from './adapters/files/journal.ts'
-import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parsePlanRequest, parseRepoUrl,
+import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
   type JobRecord, type PlanRequest } from './core/model.ts'
+import { normalizeAbsolutePath, type Platform } from './core/paths.ts'
 import { execute } from './jobs/execute.ts'
 import { bareBranch, prepare, type FolderApproval } from './jobs/plan.ts'
-import { checkCancelled, defaults, failure, runtime, valid, type Dependencies } from './jobs/runtime.ts'
+import { checkCancelled, defaults, failure, readSettings, runtime, valid, type Dependencies } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
 import type { Reply } from './protocol.ts'
 
@@ -62,7 +64,7 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
 
   let ready: Promise<JobRecord | null> | null = null
   function initialize() {
-    return ready ??= mkdir(deps.userData, { recursive: true, mode: 0o700 }).then(recover).catch(error => {
+    return ready ??= mkdir(deps.userData, { recursive: true, mode: 0o700 }).then(() => readSettings(orca, true)).then(recover).catch(error => {
       ready = null
       throw error
     })
@@ -108,6 +110,36 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
   function running(): never {
     throw new MenagerieError('job_running', 'A job is already running.', true)
   }
+
+  orca.panels.handle('settings.save', input => reply(async () => {
+    if ((await latest())?.status === 'running') running()
+    return journal.withLock(async () => {
+      const parsed = parseMenagerieSettings(input)
+      if (!parsed.ok) {
+        const { path } = parsed.issues[0]
+        throw new MenagerieError('invalid_input', path === '$.privateRepoUrl'
+          ? 'Enter an HTTPS or SSH repository URL without passwords or tokens.'
+          : path === '$.backupParentDir' ? 'Enter a full path to the backup folder.'
+          : path === '$.orcaCliPath' ? 'Enter a full path to the Orca CLI.'
+          : 'Check the settings fields and try again.')
+      }
+      for (const key of ['backupParentDir', 'orcaCliPath'] as const) {
+        const path = parsed.value[key]
+        if (path && !normalizeAbsolutePath(path, process.platform as Platform, homedir()).ok) {
+          throw new MenagerieError('invalid_input', key === 'backupParentDir'
+            ? 'Choose a valid backup folder on this computer.' : 'Choose a valid Orca CLI path on this computer.')
+        }
+      }
+      const previous = await readSettings(orca)
+      if (!previous.ok || previous.value.privateRepoUrl !== parsed.value.privateRepoUrl ||
+          previous.value.backupParentDir !== parsed.value.backupParentDir) {
+        await orca.storage.set('confirmedPrivate', [])
+      }
+      await orca.storage.set('settings', parsed.value)
+      preview = null
+      return parsed.value
+    })
+  }))
 
   orca.panels.handle('plan.create', (input, context) => reply(async () => {
     if ((await latest())?.status === 'running') running()

@@ -2,7 +2,8 @@
 // Runs on both Node and Bun: no `orca` or `node:*` imports here.
 import { MenagerieError } from './model.ts'
 import type { LocalState, ProjectSpec, ValidationIssue, ValidationResult } from './model.ts'
-import { parseRemote } from './remotes.ts'
+import type { OrcaRepo } from './ports.ts'
+import { parseRemote, remotesEqual } from './remotes.ts'
 
 export type Platform = 'linux' | 'darwin' | 'win32'
 
@@ -344,11 +345,12 @@ export function resolveWithinRoot(
 }
 
 /**
- * Resolves a project's local folder from `LocalState` override first, falling back to
+ * Prefers a saved path, then a unique Orca remote match, before falling back to
  * `projectsRoot + project.directory` with native OS separators and containment enforcement.
  */
 export function resolveProjectPath(input: {
-  project: Pick<ProjectSpec, 'slug' | 'directory'>
+  project: Pick<ProjectSpec, 'slug' | 'directory'> & Partial<Pick<ProjectSpec, 'repoUrl'>>
+  orcaRepos?: readonly OrcaRepo[]
   projectsRoot: string | null
   localState: LocalState | null
   platform: Platform
@@ -356,8 +358,14 @@ export function resolveProjectPath(input: {
   requireOverrideContainment?: boolean
 }): ValidationResult<ResolvedProjectPath> {
   const homeDir = input.homeDir ?? null
-  const override = input.localState?.projects.find((entry) => entry.slug === input.project.slug) ?? null
-  if (override !== null) {
+  const saved = input.localState?.projects.find((entry) => entry.slug === input.project.slug)
+  const { repoUrl } = input.project
+  const matches = !saved && repoUrl
+    ? input.orcaRepos?.filter(repo => repo.remoteUrl && remotesEqual(repo.remoteUrl, repoUrl)) ?? []
+    : []
+  if (matches.length > 1) return fail('$.project', 'Multiple Orca projects match this repository.')
+  const override = saved ?? matches[0]
+  if (override) {
     const normalized = normalizeAbsolutePath(override.path, input.platform, homeDir)
     if (!normalized.ok) {
       return {
@@ -383,7 +391,7 @@ export function resolveProjectPath(input: {
   }
 
   if (input.projectsRoot === null || input.projectsRoot === '') {
-    return fail('$.projectsRoot', 'projectsRoot is required to resolve project folder')
+    return fail('$.cloneRoot', 'Choose a folder on the Restore screen to clone missing projects.')
   }
   const resolved = resolveWithinRoot(
     input.projectsRoot,

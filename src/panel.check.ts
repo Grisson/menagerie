@@ -11,6 +11,7 @@ export function ok<T>(value: T): Reply<T> {
 
 const now = Date.now()
 export const ready: StatusSnapshot = {
+  settings: { privateRepoUrl: 'https://git.example.com/me/private.git', backupParentDir: null, orcaCliPath: null },
   backupFolder: null, projectBlueprints: [],
   settingsIssues: [], configIssues: [], job: null, lastSyncedAt: now - 600000,
   repo: { url: 'https://git.example.com/me/private.git', headCommit: 'a'.repeat(40),

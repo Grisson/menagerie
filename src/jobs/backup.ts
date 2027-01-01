@@ -11,7 +11,7 @@ export function unsafe(folder: BackupFolderStatus | null) {
 
 export async function backupFolder(r: Runtime, repo: ConfigRepoStatus | null, repos: OrcaRepo[],
   extraPaths: string[] = [], update = false): Promise<BackupFolderStatus | null> {
-  const { url, settings: { backupParentDir, projectsRoot }, git: runner } = r
+  const { url, settings: { backupParentDir }, git: runner } = r
   if (!url || !backupParentDir) return null
   const platform = process.platform as Platform
   const homeDir = homedir()
@@ -19,7 +19,7 @@ export async function backupFolder(r: Runtime, repo: ConfigRepoStatus | null, re
   try {
     targetPath = resolvePrivateRepoPath(backupParentDir, url, platform, homeDir)
     const projectPaths = [...repos, ...r.host.localState.projects].map(item => item.path).concat(extraPaths)
-    const collision = checkBackupFolderCollision({ targetPath, projectsRoot, projectPaths,
+    const collision = checkBackupFolderCollision({ targetPath, projectsRoot: null, projectPaths,
       appDataDir: r.appDataDir, platform, homeDir })
     if (!collision.ok) return { path: targetPath, state: 'conflict', detail: collision.reason }
     const sourceMirrorPath = repo?.path ?? null

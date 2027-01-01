@@ -6,7 +6,7 @@ import { inspectCheckout } from '../adapters/git/projects.ts'
 import { allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
   scanRepoFiles, type RepoFile } from '../adapters/git/files.ts'
 import { MenagerieError, planDigest, repoPaths, type BotSource, type PlanRequest, type PrivateBot } from '../core/model.ts'
-import { resolveProjectPath, type Platform } from '../core/paths.ts'
+import { findPathCollisions, resolveProjectPath, type Platform } from '../core/paths.ts'
 import { createPlan, type ProjectBlueprintInput, type ExistingFolderInfo, type WorkspaceSourceSnapshot } from '../core/plan.ts'
 import { remotesEqual } from '../core/remotes.ts'
 import type { LocalBotFiles, OrcaBot } from '../core/ports.ts'
@@ -146,7 +146,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   } else if (request.kind === 'restore' && remoteConfig) {
     for (const project of remoteConfig.projects) {
       if (!request.projectSlugs.includes(project.slug)) continue
-      const path = resolveProjectPath({ project, projectsRoot: settings.projectsRoot,
+      const path = resolveProjectPath({ project, projectsRoot: request.cloneRoot ?? null, orcaRepos,
         localState: host.localState, platform, homeDir })
       if (!path.ok) continue
       targets.set(project.slug, path.value.path)
@@ -189,6 +189,17 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,
     ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)
+  for (const { slug, targetPath, repoUrl } of effects.projectClones) {
+    const protectedPaths = [r.appDataDir,
+      ...orcaRepos.filter(repo => !repo.remoteUrl || !remotesEqual(repo.remoteUrl, repoUrl)).map(repo => repo.path),
+      ...host.localState.projects.filter(row => row.slug !== slug).map(row => row.path)]
+    if (folder) protectedPaths.push(folder.path)
+    if (protectedPaths.some(path => findPathCollisions([
+      { key: 'target', path: targetPath }, { key: 'protected', path }
+    ], platform, homeDir).length)) {
+      plan.conflicts.push({ path: targetPath, message: 'Choose a clone folder outside other projects, backups and Menagerie data.' })
+    }
+  }
   if (skip) effects.backupFolderUpdate = null
   if (confirm) plan.warnings.unshift(`By applying this plan you confirm that ${url} is private. Verify its access settings first.`)
 

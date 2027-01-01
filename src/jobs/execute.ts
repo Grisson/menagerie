@@ -13,6 +13,9 @@ function safeDiagnosticValue(value: string): string {
 
 export async function execute(r: Runtime, prepared: Prepared,
   published: (result: JobRecord['publications'][number]) => Promise<void>) {
+  if (prepared.plan.conflicts.length > 0) {
+    throw new MenagerieError('conflict', 'Refused to execute a plan with unresolved conflicts.')
+  }
   const { input, effects, url, confirm, botIds, targets } = prepared
   const { request, remoteConfig, workspaceSources } = input
   const retry = request.kind === 'import-blueprint' ? 'import again' : 'restore again'

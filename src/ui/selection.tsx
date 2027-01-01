@@ -133,7 +133,7 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
   return <Stack>
     <Heading>{save ? 'Save to your private repository' : 'Restore on this computer'}</Heading>
     <Text>{save ? 'Choose projects and bots. Give each new item a short name with lowercase letters, numbers and hyphens.'
-      : 'Choose what to restore. Review each path before applying.'}</Text>
+      : 'Choose what to restore to this computer.'}</Text>
     <Text>{rows.filter(row => row.draft.selected).length} of {rows.length} selected</Text>
     <Paged id={mode} items={rows} size={4} render={page => page.map(row => {
       const { item, key, draft, bot, change } = row
@@ -155,7 +155,7 @@ export function Selection({ status, mode, cloning }: { status: StatusSnapshot; m
               <Text>Orca did not report where this blueprint lives. Choose its current destination to keep it there.</Text>
               <Button onPress={() => change({ publish: false })}>Use private repository</Button>
             </Stack> : draft.publish ? <Stack>
-              <Text>Share instructions, settings and skills with the project. Memory stays private.</Text>
+              <Text>Share instructions, settings and skills with the project. Anyone who can see it can read them. Memory stays private.</Text>
               <Input label="Project short name" maxLength={64} value={draft.project}
                 onChange={project => change({ project })}/>
             </Stack> : <Text muted>The blueprint will live in your private repository.</Text>}
@@ -185,9 +185,9 @@ export function resetShare() {
   set(share, initial)
 }
 
-export function SyncBot({ status, bot, disabled, blocked, preview, settings }: {
+export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   status: StatusSnapshot; bot: LocalBotSummary; disabled: boolean; blocked: boolean
-  preview: (request: PlanRequest) => void; settings: () => void
+  start: (request: PlanRequest) => void; settings: () => void
 }) {
   const draft = read(share)
   const change = (patch: Partial<Share>) => update(share, old => ({ ...old, ...patch }))
@@ -224,12 +224,12 @@ export function SyncBot({ status, bot, disabled, blocked, preview, settings }: {
       : <Stack>
         <Row wrap>
           <Button icon="upload" disabled={disabled || blocked || !!saved && !saved.source}
-            onPress={() => preview({ kind: 'save', projects: [], bots: [{
+            onPress={() => start({ kind: 'save', projects: [], bots: [{
               orcaBotId: bot.orcaBotId, slug, source: saved?.source ?? { kind: 'private' },
               manifest: saved ? null : manifest
             }] })}>Save {name}</Button>
           <Button icon="download" disabled={disabled || blocked || !saved}
-            onPress={() => preview({ kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null })}>
+            onPress={() => start({ kind: 'restore', projectSlugs: [], botSlugs: [slug], cloneRoot: null })}>
             Restore {name}
           </Button>
         </Row>
@@ -237,10 +237,11 @@ export function SyncBot({ status, bot, disabled, blocked, preview, settings }: {
       </Stack>)}
     {project && <Stack>
       <Button icon="upload" disabled={disabled || !validSlug || !baseRef.trim()}
-        onPress={() => preview({ kind: 'publish-blueprint', projectRepoUrl: project.repoUrl,
+        onPress={() => start({ kind: 'publish-blueprint', projectRepoUrl: project.repoUrl,
           baseRef: baseRef.trim(), botSlug: slug,
           bot: { orcaBotId: bot.orcaBotId, replaceSettings: draft.replace, manifest }
         })}>Share {name}</Button>
+      <Text muted>Anyone who can see this project can read the bot's instructions, skills and settings. Memory is never shared.</Text>
       <Collapsible title="Options">
         <Input label="Project branch" maxLength={200} value={baseRef}
           onChange={baseRef => change({ baseRef, replace: false })}/>

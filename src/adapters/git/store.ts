@@ -462,7 +462,7 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         await fetchPrivate(opened, options)
         const { head, remote, behind } = await compare(opened, options)
         if (behind) {
-          throw new MenagerieError('plan_stale', 'The private repository has newer changes. Review a new plan.')
+          throw new MenagerieError('plan_stale', 'The private repository has newer changes. Try again.')
         }
         const tree = await repo.stagedTree(options)
         await assertPrivateTree(repo, tree, options)
@@ -513,12 +513,12 @@ export function createConfigStore(deps: ConfigStoreDeps): GitConfigStore {
         assertNoSecrets(scanBlueprintTools(folder, blueprint))
 
         const stale = () =>
-          new MenagerieError('plan_stale', "The project's repository has newer changes. Review a new plan.")
+          new MenagerieError('plan_stale', "The project's repository has newer changes. Try again.")
         await mkdir(root, { recursive: true, mode: 0o700 })
         const { defaultBranch, heads } = await remoteHeads(runner, root, url, options)
         if (heads.get(baseRef) !== base) throw stale()
         if (heads.has(branch) || branch === defaultBranch) {
-          throw new MenagerieError('conflict', 'The branch for this pull request already exists. Review a new plan.')
+          throw new MenagerieError('conflict', 'The branch for this pull request already exists. Try again.')
         }
         const { repo, commit: fetched } = await fetchWorkspace(url, baseRef, base, options)
         if (fetched !== base) throw stale()

@@ -15,7 +15,7 @@ function setup(t: TestContext) {
 const job: JobRecord = {
   schemaVersion: 1, id: 'job', kind: 'save', status: 'running', workerInstanceId: 'old',
   startedAt: 0, heartbeatAt: 0, childPid: null, finishedAt: null,
-  progress: null, error: null, planDigest: null, publications: []
+  progress: null, error: null, planDigest: null, publications: [], outcome: null
 }
 
 test('new worker recovers only stale running jobs, preserving progress and clearing child pid', async t => {

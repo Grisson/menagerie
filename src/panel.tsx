@@ -2,11 +2,10 @@ import {
   atom, Button, Collapsible, Heading, on, plugin, read, set, settings, Spinner, Stack, Tab, Tabs, Text,
   type PanelContext
 } from 'orca'
-import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings, type PlanAction, type PlanRequest,
+import { parsePlanRequest, parseRepoUrl, type JobRecord, type MenagerieSettings, type PlanRequest,
   type RepoVisibilityResult } from './core/model.ts'
 import type { CurrentBotResult, DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } from './protocol.ts'
 import { Paged, Problem, resetPages } from './ui/common.tsx'
-import { confirmed, discard, preview, Review } from './ui/review.tsx'
 import { cloneRoot, needsDestination, resetShare, selection, Selection, SyncBot } from './ui/selection.tsx'
 import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, PrivateBackupNotice, SettingsForm, SetupReport } from './ui/status.tsx'
 
@@ -36,7 +35,6 @@ async function checkBot() {
   if (workspaceId === undefined && next?.kind === 'bot') workspaceId = next.workspaceId
   if (next?.kind !== 'bot' || (previous?.kind === 'bot' && previous.bot.orcaBotId !== next.bot.orcaBotId)) {
     resetShare()
-    if (read(view) === 'sync') discard()
   }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
 }
@@ -47,7 +45,6 @@ const visibility = atom<RepoVisibilityResult | null>(null)
 const target = atom<string | null>(null)
 const job = atom<JobRecord | null>(null)
 const report = atom<DoctorReport | null>(null)
-const steps = atom<PlanAction[]>([])
 const edits = atom<Partial<MenagerieSettings>>({})
 const saved = atom(false)
 const notice = atom(false)
@@ -56,7 +53,6 @@ const busy = atom(false)
 const error = atom<string | { stale: string } | null>(null)
 
 function navigate(next: string) {
-  discard()
   resetPages()
   set(error, null)
   set(saved, false)
@@ -79,9 +75,7 @@ async function run(action: () => Promise<void>) {
 
 function result<T>(reply: Reply<T>) {
   if (reply.ok) return reply.value
-  const { code, message } = reply.error
-  set(error, code === 'plan_stale'
-    ? { stale: message || 'Things changed since your preview. Preview again before applying.' } : message)
+  set(error, reply.error.message)
   return null
 }
 
@@ -111,17 +105,9 @@ async function verify(repoUrl: string) {
 }
 
 function receive(next: StatusSnapshot) {
-  const previous = read(status)?.repo
-  if (previous?.url !== next.repo?.url) {
-    discard()
-    if (next.repo?.url !== read(target)) {
-      set(visibility, null)
-      set(target, null)
-    }
-    set(steps, [])
-  } else if (read(preview) && previous?.headCommit !== next.repo?.headCommit) {
-    discard()
-    set(error, 'The repository changed. Please preview again.')
+  if (read(status)?.repo?.url !== next.repo?.url && next.repo?.url !== read(target)) {
+    set(visibility, null)
+    set(target, null)
   }
   set(status, next)
   set(job, next.job)
@@ -170,10 +156,10 @@ function allowed(kind: PlanRequest['kind']) {
       (kind === 'connect' || !read(status)?.configIssues.length))
 }
 
-async function prepare(request: PlanRequest, focus?: Focus) {
+async function start(request: PlanRequest, focus?: Focus) {
   if (!allowed(request.kind) || (focus && read(currentBot) !== focus) ||
       (!focus && request.kind === 'save' && needsDestination(read(status)!))) return
-  discard()
+  set(saved, false)
   const parsed = parsePlanRequest(request)
   if (!parsed.ok) {
     const path = parsed.issues[0].path
@@ -193,35 +179,18 @@ async function prepare(request: PlanRequest, focus?: Focus) {
         : 'Check each short name and the project you chose for sharing. Use unique names with lowercase letters, numbers and single hyphens.')
     return
   }
-  const ticket = sequence
-  const reply = focus ? await plugin.request('plan.createForBot', {
+  const reply = focus ? await plugin.request('job.runForBot', {
     workspaceId: focus.workspaceId, orcaBotId: focus.bot.orcaBotId, request: parsed.value
-  }).catch(reason => {
-    if (ticket === sequence) throw reason
-    return null
-  }) : await plugin.request('plan.create', parsed.value)
-  if (!reply || (focus && ticket !== sequence)) return
-  const value = result(reply)
-  if (!value || !allowed(request.kind)) return
-  resetPages()
-  set(preview, value)
-  if (request.kind === 'restore' || request.kind === 'import-blueprint') {
-    set(steps, value.plan.actions.filter(action => action.needsUser))
-  }
-}
-
-async function apply() {
-  const value = read(preview)
-  if (read(view) === 'sync' && read(currentBot)?.kind !== 'bot') return
-  if (!value || !confirmed(value) || !allowed(value.plan.request.kind)) return
-  discard()
-  const started = result(await plugin.request('job.start', { planDigest: value.digest }))
+  }) : await plugin.request('job.run', parsed.value)
+  const started = result(reply)
   if (started) {
-    navigate('sync')
+    // The job belongs to the bot it was started for, so show it even if the user has since switched.
     const latest = read(job)
     if (latest?.id !== started.id || (latest.status === 'running' && latest.heartbeatAt < started.heartbeatAt)) {
       set(job, started)
     }
+  } else if (!reply.ok && reply.error.code === 'conflict' && focus && focus.workspaceId === workspaceId) {
+    set(error, { stale: reply.error.message })
   }
 }
 
@@ -240,15 +209,13 @@ export function setup(ctx: PanelContext) {
       workspaceId = id
       resetShare()
       if (read(view) === 'sync') {
-        discard()
-        // job.start can report the focus change before Orca delivers this event.
+        // job.runForBot can report the focus change before Orca delivers this event.
         const problem = read(error)
         set(error, problem && typeof problem === 'object' ? problem.stale : null)
       }
       void checkBot()
     }),
     settings.onDidChange(() => {
-      discard()
       set(visibility, null)
       set(target, null)
       set(notice, true)
@@ -261,7 +228,7 @@ export function setup(ctx: PanelContext) {
 }
 
 function importBlueprint({ repoUrl, baseRef, botSlug }: ProjectBlueprintSummary) {
-  return run(() => prepare({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }))
+  return run(() => start({ kind: 'import-blueprint', repoUrl, baseRef, botSlug }))
 }
 
 function hasItems(request: ReturnType<typeof selection>['request']) {
@@ -278,13 +245,11 @@ export default function Panel() {
   const snapshot = read(status)
   const current = read(view)
   const latest = read(job)
-  const value = read(preview)
   const diagnostics = read(report)
   const loading = read(busy)
   const problem = read(error)
   const disabled = loading || !allowed('save')
   const connectDisabled = loading || !allowed('connect')
-  const privateReview = value && value.plan.request.kind !== 'import-blueprint' && value.plan.request.kind !== 'publish-blueprint'
   const issues = snapshot ? [...snapshot.settingsIssues, ...snapshot.configIssues] : []
   const form = snapshot && current !== 'sync' ? selection(snapshot, current === 'restore' ? 'restore' : 'save') : null
   const choice = form?.request
@@ -300,8 +265,8 @@ export default function Panel() {
     <Button disabled={disabled || !hasItems(choice) ||
       (choice.kind === 'restore' && form.cloning && !choice.cloneRoot) ||
       (choice.kind === 'save' && needsDestination(snapshot))} tone="accent"
-      onPress={() => run(() => prepare(choice))}>
-      {choice.kind === 'save' ? 'Preview Save' : 'Preview Restore'}
+      onPress={() => run(() => start(choice))}>
+      {choice.kind === 'save' ? 'Save selected' : 'Restore selected'}
     </Button>
   </Stack>
   return <Stack gap="md">
@@ -311,11 +276,7 @@ export default function Panel() {
     {latest && <Job job={latest} cancel={() => cancel(latest.id)} cancelling={read(cancelling) === latest.id}/>}
     {loading && <Spinner label="Checking…"/>}
     {problem && <Problem message={typeof problem === 'string' ? problem : problem.stale}/>}
-    {privateReview && snapshot && <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
-    {value ? <Review value={value}
-      savedBots={snapshot?.bots.flatMap(bot => bot.slug && bot.orcaId ? [bot.orcaId] : []) ?? []} apply={() => run(apply)}
-      busy={loading || !allowed(value.plan.request.kind) || (current === 'sync' && focus?.kind !== 'bot')}
-      back={() => navigate(current)}/> : <Stack>
+    <Stack>
       {current === 'sync' && <Stack>
         {!focus ? <Text>Checking bot…</Text> : focus.kind === 'not_bot' ? <Stack>
           <Text>Open a bot in Orca to sync it.</Text>
@@ -324,7 +285,7 @@ export default function Panel() {
           <Text>Menagerie could not tell which bot is open.</Text>
           <Button onPress={checkBot}>Try again</Button>
         </Stack> : snapshot && <SyncBot status={snapshot} bot={focus.bot} disabled={loading || !allowed('publish-blueprint')}
-          blocked={disabled} settings={openSettings} preview={request => run(() => prepare(request, focus))}/>}
+          blocked={disabled} settings={openSettings} start={request => run(() => start(request, focus))}/>}
         {snapshot && hint && <Button size="sm" variant="ghost" disabled={loading} onPress={openSettings}>
           {hint} · Open Settings
         </Button>}
@@ -338,8 +299,8 @@ export default function Panel() {
           ? <Text>Wait for the current job to finish before restoring.</Text>
           : <Button disabled={loading} onPress={openSettings}>Check private backup · Open Settings</Button>)}
         {snapshot.projectBlueprints.length > 0 && <Blueprints items={snapshot.projectBlueprints}
-          disabled={loading || !allowed('import-blueprint')} preview={importBlueprint}/>}
-        <Checklist status={snapshot} steps={read(steps)}/>
+          disabled={loading || !allowed('import-blueprint')} start={importBlueprint}/>}
+        <Checklist status={snapshot} steps={latest?.outcome?.steps ?? []}/>
       </Stack> : !loading && <Text>Refresh Sync to load your projects and bots.</Text>)}
       {current === 'settings' && <Stack>
         {fields && <SettingsForm fields={fields} disabled={loading || latest?.status === 'running'}
@@ -354,13 +315,13 @@ export default function Panel() {
         {snapshot && (configured ? <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>
           : <PrivateBackupNotice disabled={loading}/>)}
         {snapshot && configured && !snapshot.repo && <Button disabled={connectDisabled}
-          onPress={() => run(() => prepare({ kind: 'connect' }))}>Preview connection</Button>}
+          onPress={() => run(() => start({ kind: 'connect' }))}>Connect</Button>}
         {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={connectDisabled}
-          update={snapshot.repo ? () => run(() => prepare({ kind: 'connect' })) : null}/>}
+          update={snapshot.repo ? () => run(() => start({ kind: 'connect' })) : null}/>}
         {snapshot?.repo && <Drift status={snapshot}/>}
         {diagnostics && <SetupReport report={diagnostics}/>}
         {selectionForm && <Collapsible title="Advanced save">{selectionForm}</Collapsible>}
       </Stack>}
-    </Stack>}
+    </Stack>
   </Stack>
 }

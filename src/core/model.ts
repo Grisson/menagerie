@@ -297,6 +297,17 @@ export type JobProgress = {
   total: number | null
   message: string
 }
+export type JobOutcome = {
+  /** Bot name for single-bot jobs; null for bulk or connection jobs. */
+  subject: string | null
+  /** Blocking conflicts (never raw secrets). */
+  problems: { path: string; message: string }[]
+  warnings: string[]
+  /** Manual follow-up steps (`needsUser` actions). */
+  steps: { botSlug: string | null; summary: string }[]
+  /** Concise summaries of applied actions. */
+  changes: string[]
+}
 /** Times are milliseconds since the epoch. */
 export type JobRecord = {
   schemaVersion: 1
@@ -317,6 +328,8 @@ export type JobRecord = {
   planDigest: string | null
   /** Pull requests published so far, kept even if the job later fails. */
   publications: (WorkspacePublicationResult & { botSlug: string })[]
+  /** Structured result summary; null while running or for v0.3.0 records. */
+  outcome?: JobOutcome | null
 }
 
 /** Per-computer state kept in plugin storage; never committed. */
@@ -871,6 +884,16 @@ const errorCheck = object<ErrorInfo>({
   retryable: bool
 })
 
+const outcomeText = text(wellFormed, maxLength(500))
+
+const jobOutcomeCheck = object<JobOutcome>({
+  subject: nullable(outcomeText),
+  problems: array(object({ path: outcomeText, message: outcomeText })),
+  warnings: array(outcomeText),
+  steps: array(object({ botSlug: nullable(slug), summary: outcomeText })),
+  changes: array(outcomeText)
+})
+
 const jobCheck = object<JobRecord>(
   {
     schemaVersion: version,
@@ -898,7 +921,8 @@ const jobCheck = object<JobRecord>(
         prUrl: nullable(text(maxLength(2048), prUrlRule))
       }),
       (item) => item.botSlug
-    )
+    ),
+    outcome: nullable(jobOutcomeCheck)
   },
   (job) => {
     const running = job.status === 'running'
@@ -954,7 +978,12 @@ export const parseBlueprint = parser(blueprintCheck)
 export const parseBotMemory = parser(memoryCheck)
 export const parsePrivateConfig = parser(privateConfigCheck)
 export const parseWorkspacePublication = parser(publicationCheck)
-export const parseJob = parser(jobCheck)
+export function parseJob(input: unknown): ValidationResult<JobRecord> {
+  if (isPlainObject(input) && !Object.hasOwn(input, 'outcome')) {
+    input = { ...input, outcome: null }
+  }
+  return parser(jobCheck)(input)
+}
 export const parseLocalState = parser(localStateCheck)
 export const parseSlug = parser(slug)
 export const parseRepoUrl = parser(text(repoUrlRule))

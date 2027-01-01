@@ -159,7 +159,7 @@ export async function runtime(orca: OrcaWorkerApi, deps: Dependencies, options: 
         if (merged) delete host.pendingBlueprints[slug]
         await save()
       } else {
-        // Preview/prepare must never persist merge bases before collision and availability checks pass.
+        // prepare must never persist merge bases before collision and availability checks pass.
         baseBotFiles[slug] = adopted
       }
     }

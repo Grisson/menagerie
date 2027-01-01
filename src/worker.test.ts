@@ -8,9 +8,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { mockHost, mountWorker } from 'orca/testing'
 import { createJournal } from './adapters/files/journal.ts'
 import { createProcessRunner, type ProcessRunner } from './adapters/git/runner.ts'
-import { MenagerieError, canonicalJson, planDigest, type BotManifest, type JobRecord, type PlanRequest } from './core/model.ts'
+import { MenagerieError, canonicalJson, type BotManifest, type JobRecord, type PlanRequest } from './core/model.ts'
+import { execute } from './jobs/execute.ts'
+import { prepare } from './jobs/plan.ts'
+import { runtime, type Dependencies } from './jobs/runtime.ts'
 import type { Reply } from './protocol.ts'
 import { register } from './worker.ts'
+import type { OrcaWorkerApi } from 'orca/worker'
 
 const repoUrl = 'https://git.example.com/me/private.git'
 const workspace = 'https://github.com/me/project.git'
@@ -98,30 +102,8 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
     backupParentDir: legacyBackup ? root : '', orcaCliPath: process.execPath, ...legacy },
     storage: previous ? { job: previous } : {} })
   const overrides: Record<string, string | null> = {}
-  const worker = await mountWorker({ default: orca => register({ ...orca,
-    storage: {
-    ...orca.storage,
-    async get(key) {
-      if (key === 'job' && failRecovery) {
-        failRecovery = false
-        throw new Error('Transient failure')
-      }
-      if (key.startsWith('host-') && state.savedProject) {
-        return { localState: { schemaVersion: 1, projects: [{ slug: 'other', orcaRepoId: 'old', path: state.savedProject }],
-          bots: [], lastSyncedAt: null, lastSyncedCommit: null } }
-      }
-      const saved = await orca.storage.get(key)
-      return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
-    },
-    async set(key, data) {
-      state.largestWrite = Math.max(state.largestWrite, Buffer.byteLength(JSON.stringify(data)))
-      if (key === 'job' && state.failHeartbeat) {
-        state.failHeartbeat = false
-        throw new MenagerieError('io_failed', 'Heartbeat failed.')
-      }
-      await orca.storage.set(key, data)
-    }
-  } }, {
+  let workerOrca!: OrcaWorkerApi
+  const deps: Dependencies = {
     userData, botsRoot, runner,
     async cliRunner(_file, args) {
       calls.push(args)
@@ -149,14 +131,44 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
         default: throw new Error('Unexpected CLI command')
       }
     }
-  }) }, { host })
+  }
+  const worker = await mountWorker({ default: orca => {
+    workerOrca = { ...orca,
+      storage: {
+      ...orca.storage,
+      async get(key) {
+        if (key === 'job' && failRecovery) {
+          failRecovery = false
+          throw new Error('Transient failure')
+        }
+        if (key.startsWith('host-') && state.savedProject) {
+          return { localState: { schemaVersion: 1, projects: [{ slug: 'other', orcaRepoId: 'old', path: state.savedProject }],
+            bots: [], lastSyncedAt: null, lastSyncedCommit: null } }
+        }
+        const saved = await orca.storage.get(key)
+        return key === 'settings' && saved && typeof saved === 'object' ? { ...saved, ...overrides } : saved
+      },
+      async set(key, data) {
+        state.largestWrite = Math.max(state.largestWrite, Buffer.byteLength(JSON.stringify(data)))
+        if (key === 'job' && state.failHeartbeat) {
+          state.failHeartbeat = false
+          throw new MenagerieError('io_failed', 'Heartbeat failed.')
+        }
+        await orca.storage.set(key, data)
+      }
+    } }
+    register(workerOrca, deps)
+  } }, { host })
   t.after(async () => {
     await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
     assert.deepEqual(worker.refusals, [])
   })
-  const preview = async (request: PlanRequest) => value(await worker.request('plan.create', request))
-  const start = async (planDigest: string) => value(await worker.request('job.start', { planDigest }))
+  const runJob = async (request: PlanRequest) => value(await worker.request('job.run', request))
+  const inspect = async (request: PlanRequest) => {
+    const r = await runtime(workerOrca, deps, { signal: null, onSpawn: null }, request)
+    return { r, prepared: await prepare(r, request, '12345678') }
+  }
   async function finish(job: JobRecord) {
     assert.equal(job.status, 'running')
     for (let i = 0; i < 1500; i++) {
@@ -168,10 +180,7 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
     assert.fail(JSON.stringify([host.data().storage.job, worker.logs]))
   }
   async function apply(request: PlanRequest, expected = 'succeeded') {
-    const { plan, digest } = await preview(request)
-    assert.deepEqual(plan.conflicts, [])
-    assert.equal(await planDigest(plan), digest)
-    const job = await finish(await start(digest))
+    const job = await finish(await runJob(request))
     assert.equal(job.status, expected, JSON.stringify(job))
     return job
   }
@@ -179,19 +188,19 @@ async function setup(t: TestContext, previous?: JobRecord, failRecovery = false,
     const dir = readdirSync(userData).find(name => name.startsWith('bases-'))!
     return readFileSync(join(userData, dir, slug + '.json'), 'utf8')
   }
-  return { overrides, worker, host, state, focus, calls, git, root, bare, checkout, memory, soul, userData, preview, start, finish, apply,
+  return { overrides, worker, host, state, focus, calls, git, root, bare, checkout, memory, soul, userData, runJob, inspect, finish, apply,
     base, folder, botsRoot }
 }
 
 test('migration preserves valid settings and reports a bad legacy folder until corrected', async t => {
-  const { worker, host, root } = await setup(t, undefined, false, false, { backupParentDir: 'Backups' })
+  const { worker, host, root, apply } = await setup(t, undefined, false, false, { backupParentDir: 'Backups' })
   const expected = { privateRepoUrl: repoUrl, backupParentDir: null, orcaCliPath: process.execPath }
   const snapshot = value(await worker.request('status.get'))
   assert.deepEqual(snapshot.settings, expected)
   assert.deepEqual(host.data().storage.settings, expected)
   assert.deepEqual(snapshot.settingsIssues.map(issue => issue.path), ['$.backupParentDir'])
-  const blocked = await worker.request('plan.create', connect)
-  assert.ok(!blocked.ok && blocked.error.code === 'invalid_input')
+  const blocked = await apply(connect, 'failed')
+  assert.equal(blocked.error?.code, 'invalid_input')
   value(await worker.request('settings.save', { ...expected, backupParentDir: root }))
   const fixed = value(await worker.request('status.get'))
   assert.deepEqual(fixed.settingsIssues, [])
@@ -218,8 +227,8 @@ test('migration rejects unsafe legacy paths without dropping the private repo', 
   assert.doesNotMatch(JSON.stringify([snapshot, host.data().storage, worker.logs]), /neverEchoThis/)
 })
 
-test('panel settings migrate, validate without leaking credentials and invalidate approvals', async t => {
-  const { worker, host, preview, root } = await setup(t, undefined, false, true)
+test('panel settings migrate, validate without leaking credentials and reset private confirmations', async t => {
+  const { worker, host, root } = await setup(t, undefined, false, true)
   const legacy = { privateRepoUrl: repoUrl, orcaCliPath: process.execPath, backupParentDir: root }
   assert.deepEqual(value(await worker.request('status.get')).settings, legacy)
   assert.deepEqual(host.data().storage.settings, legacy)
@@ -232,20 +241,17 @@ test('panel settings migrate, validate without leaking credentials and invalidat
     assert.doesNotMatch(JSON.stringify(reply), /neverEchoThis|secret/)
     assert.deepEqual(host.data().storage.settings, legacy)
   }
-  const { digest } = await preview(connect)
   value(await worker.request('repo.confirmPrivate', { repoUrl }))
   const saved = value(await worker.request('settings.save', {
     privateRepoUrl: ' ' + workspace + ' ', orcaCliPath: ' ', backupParentDir: ' ~/backup '
   }))
   assert.deepEqual(saved, { privateRepoUrl: workspace, orcaCliPath: null, backupParentDir: '~/backup' })
   assert.deepEqual(host.data().storage.confirmedPrivate, [])
-  const stale = await worker.request('job.start', { planDigest: digest })
-  assert.ok(!stale.ok && stale.error.code === 'plan_stale')
   assert.deepEqual(value(await worker.request('status.get')).settings, saved)
 })
 
 test('status, doctor, palette, visibility and exact URL confirmation fail closed', async t => {
-  const { worker, host, state, preview } = await setup(t)
+  const { worker, host, state, apply } = await setup(t)
   const status = value(await worker.request('status.get'))
   assert.equal(status.repo, null)
   assert.equal(status.bots[0].state, 'not_saved')
@@ -253,19 +259,17 @@ test('status, doctor, palette, visibility and exact URL confirmation fail closed
   assert.ok(value(await worker.request('doctor.run')).checks.some(item => item.id === 'orca' && item.result === 'ok'))
   assert.ok((await worker.command('doctor') as Reply<unknown>).ok)
   assert.equal(value(await worker.request('repo.checkVisibility', { repoUrl })).visibility, 'auth_required')
-  const { plan, digest } = await preview(connect)
-  assert.ok(plan.warnings[0].includes(repoUrl))
-  assert.equal(await planDigest(plan), digest)
   assert.equal(value(await worker.request('repo.confirmPrivate', { repoUrl })), null)
   assert.deepEqual(host.data().storage.confirmedPrivate, [repoUrl])
   for (state.visibility of ['public', 'unknown']) {
     assert.equal((await worker.request('repo.confirmPrivate', { repoUrl })).ok, false)
-    assert.equal((await worker.request('plan.create', connect)).ok, false)
+    const blocked = await apply(connect, 'failed')
+    assert.equal(blocked.error?.code, state.visibility === 'public' ? 'repo_public' : 'repo_visibility_unknown')
   }
 })
 
 test('private save, busy refusal, write before forget, manual work choices and idempotent restore', async t => {
-  const { apply, preview, git, root, bare, state, calls, soul, memory, host } = await setup(t)
+  const { apply, inspect, git, root, bare, state, calls, soul, memory, host } = await setup(t)
   await apply(connect)
   assert.deepEqual(host.data().storage.confirmedPrivate, [repoUrl])
   await apply(save)
@@ -287,13 +291,17 @@ test('private save, busy refusal, write before forget, manual work choices and i
   // setBotLaunch runs before botFiles.write so local bot files remain byte-identical on failure.
   assert.equal(readFileSync(soul, 'utf8'), 'Garden instructions.\n')
   assert.equal(readFileSync(memory, 'utf8'), '- Remember\n- Forget this\n')
-  const retry = (await preview(restore)).plan.actions
+  const retry = (await inspect(restore)).prepared.plan.actions
   assert.deepEqual(retry.map(item => [item.id, item.needsUser]),
     [['configure-bot:fern', false], ['work-choices:fern', true], ['write-bot-files:fern', false]])
   assert.equal(retry[1].summary,
     'In Bot Settings for "Fern", turn off "Use worker agents" and turn off "Track tasks and questions".')
   state.failSet = false
-  await apply(restore)
+  const restored = await apply(restore)
+  assert.deepEqual(restored.outcome?.steps, [{
+    botSlug: 'fern',
+    summary: 'In Bot Settings for "Fern", turn off "Use worker agents" and turn off "Track tasks and questions".'
+  }])
   assert.equal(readFileSync(soul, 'utf8'), 'Updated garden.\n')
   assert.equal(readFileSync(memory, 'utf8').trim(), '- Remember')
   assert.ok(calls.some(args => args.includes('--fact') && args.includes('Forget this')))
@@ -304,44 +312,43 @@ test('private save, busy refusal, write before forget, manual work choices and i
     assert.ok(!args.includes('--questions') && !args.includes('--code-work'))
   }
   assert.match(JSON.stringify(host.data().storage), /"baseBotManifests":\{"fern"/)
-  assert.deepEqual((await preview(restore)).plan.actions, [])
+  const noop = await apply(restore)
+  assert.equal(noop.progress?.message, 'Everything is already up to date.')
+  assert.deepEqual(noop.outcome?.changes, [])
 })
 
 test('restore remembers manual choices when Orca omits them and no launch settings change', async t => {
-  const { apply, preview, calls } = await setup(t)
+  const { apply, calls } = await setup(t)
   await apply(connect)
   await apply({ ...save, bots: [{ ...save.bots[0], manifest: { ...manifest, model: null, effort: null } }] })
-  assert.deepEqual((await preview(restore)).plan.actions.map(item => [item.id, item.needsUser]),
-    [['work-choices:fern', true]])
-  await apply(restore)
-  assert.deepEqual((await preview(restore)).plan.actions, [])
+  const first = await apply(restore)
+  assert.equal(first.outcome?.steps.length, 1)
+  const second = await apply(restore)
+  assert.equal(second.progress?.message, 'Everything is already up to date.')
+  assert.deepEqual(second.outcome?.steps, [])
   assert.equal(calls.some(args => args[0] === 'bot' && args[1] === 'set'), false)
 })
 
-test('invalid digest and a public repository after approval cannot start a push', async t => {
-  const { apply, preview, worker, start, finish, state, git, bare } = await setup(t)
+test('a public repository cannot start a push', async t => {
+  const { apply, state, git, bare } = await setup(t)
   await apply(connect)
-  const approved = await preview(save)
-  const refused = await worker.request('job.start', { planDigest: approved.digest + '0' })
-  assert.ok(!refused.ok && refused.error.code === 'plan_stale')
   state.visibility = 'public'
-  assert.equal((await finish(await start(approved.digest))).error?.code, 'repo_public')
+  const failed = await apply(save, 'failed')
+  assert.equal(failed.error?.code, 'repo_public')
   assert.equal(git(bare, 'for-each-ref'), '')
 })
 
-test('secret findings block start and changed local files invalidate the approved digest', async t => {
-  const { apply, preview, worker, start, finish, soul, git, bare } = await setup(t)
+test('secret findings block job execution, populate outcome problems, and never leak secret text', async t => {
+  const { apply, soul, git, bare, worker, host } = await setup(t)
   await apply(connect)
-  const approved = await preview(save)
-  writeFileSync(soul, 'New text')
-  const stale = await finish(await start(approved.digest))
-  assert.equal(stale.error?.code, 'plan_stale')
   const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
   writeFileSync(soul, secret)
-  const blocked = await preview(save)
-  assert.ok(blocked.plan.conflicts.some(issue => issue.message.includes('secret_detected')))
-  assert.equal(JSON.stringify(blocked).includes(secret), false)
-  assert.equal((await worker.request('job.start', { planDigest: blocked.digest })).ok, false)
+  const blocked = await apply(save, 'failed')
+  assert.equal(blocked.error?.code, 'conflict')
+  assert.match(blocked.error!.message, /secret_detected/)
+  assert.match(blocked.error!.message, /Nothing was changed/)
+  assert.ok(blocked.outcome?.problems.some(issue => issue.message.includes('secret_detected')))
+  assert.equal(JSON.stringify([blocked, worker.posts, worker.logs, host.data().storage]).includes(secret), false)
   assert.equal(git(bare, 'for-each-ref'), '')
 })
 
@@ -417,9 +424,8 @@ test('workspace PR goes through a managed clone and leaves the dirty checkout un
   assert.equal(git(checkout, 'status', '--porcelain', '-b'), before)
 })
 
-test('start returns during revalidation, excludes a second job, journals pid and cancels', async t => {
-  const { worker, state, preview, start, finish, userData, host } = await setup(t)
-  const { digest } = await preview(connect)
+test('job.run returns immediately, excludes a second job, journals pid and cancels', async t => {
+  const { worker, state, runJob, finish, userData, host } = await setup(t)
   // Hold the anonymous read while advancing only the background heartbeat.
   let beat: () => void = () => assert.fail('No heartbeat registered')
   t.mock.method(globalThis, 'setInterval', (callback: () => void, interval: number) => {
@@ -428,7 +434,7 @@ test('start returns during revalidation, excludes a second job, journals pid and
     return undefined
   })
   state.hold = true
-  const job = await start(digest)
+  const job = await runJob(connect)
   const journal = createJournal(userData, 'test')
   for (let i = 0; i < 100 && !(await journal.loadJob())?.childPid; i++) await delay(5)
   assert.equal((await journal.loadJob())?.childPid, 12345)
@@ -439,7 +445,7 @@ test('start returns during revalidation, excludes a second job, journals pid and
   assert.ok(heartbeat.heartbeatAt > job.heartbeatAt)
   assert.equal(heartbeat.childPid, 12345)
   assert.deepEqual(await journal.loadJob(), heartbeat)
-  const second = await worker.request('job.start', { planDigest: digest })
+  const second = await worker.request('job.run', connect)
   assert.ok(!second.ok && second.error.code === 'job_running')
   const busy = await worker.request('settings.save', { privateRepoUrl: null, backupParentDir: null, orcaCliPath: null })
   assert.ok(!busy.ok && busy.error.code === 'job_running')
@@ -464,7 +470,7 @@ test('activation recovers a crashed worker in storage and on disk without killin
 })
 
 test('large skill bases stay on disk through save and restore', async t => {
-  const { apply, state, folder, base, git, root, preview } = await setup(t)
+  const { apply, state, folder, base, git, root } = await setup(t)
   const skill = 'Water the flowers.\n'.repeat(16000)
   mkdirSync(join(folder, 'skills'))
   writeFileSync(join(folder, 'skills/garden.md'), skill)
@@ -478,12 +484,12 @@ test('large skill bases stay on disk through save and restore', async t => {
   git(other, 'push')
   await apply(restore)
   assert.equal(readFileSync(join(folder, 'skills/garden.md'), 'utf8'), skill + 'Again.\n')
-  assert.deepEqual((await preview(restore)).plan.actions, [])
+  assert.equal((await apply(restore)).progress?.message, 'Everything is already up to date.')
   assert.ok(state.largestWrite < 262144)
 })
 
 test('a busy second bot preserves the completed first restore and its new merge base', async t => {
-  const { apply, preview, state, git, root, botsRoot, base, soul, host } = await setup(t)
+  const { apply, inspect, state, git, root, botsRoot, base, soul, host } = await setup(t)
   state.otto = true
   git(root, 'init', '--bare', 'project.git')
   git(root, 'clone', workspace, 'project')
@@ -510,8 +516,8 @@ test('a busy second bot preserves the completed first restore and its new merge 
   assert.equal(JSON.parse(base('otto')).soul, 'Original Otto.\n')
   assert.match(JSON.stringify(host.data().storage), /"baseBotManifests":\{"fern"/)
   writeFileSync(soul, 'Local edit.\n')
-  assert.deepEqual((await preview(save)).plan.conflicts, [])
-  assert.deepEqual((await preview(restore)).plan.actions, [])
+  assert.deepEqual((await inspect(save)).prepared.plan.conflicts, [])
+  assert.deepEqual((await inspect(restore)).prepared.plan.actions, [])
 })
 
 for (const absent of [true, false]) {
@@ -540,12 +546,11 @@ test('a failed activation recovery can be retried on the next status request', a
 })
 
 test('a heartbeat failure aborts work with the original storage error', async t => {
-  const { preview, start, finish, state, userData } = await setup(t)
-  const { digest } = await preview(connect)
+  const { runJob, finish, state, userData } = await setup(t)
   let beat: () => void = () => assert.fail('Missing heartbeat')
   t.mock.method(globalThis, 'setInterval', (callback: () => void) => { beat = callback })
   state.hold = true
-  const job = await start(digest)
+  const job = await runJob(connect)
   const journal = createJournal(userData, 'test')
   for (let i = 0; i < 100 && !(await journal.loadJob())?.childPid; i++) await delay(5)
   state.failHeartbeat = true
@@ -557,7 +562,7 @@ test('a heartbeat failure aborts work with the original storage error', async t 
 })
 
 test('a backup folder cannot overlap projects, registered checkouts or app data', async t => {
-  const { overrides, worker, preview, root, checkout, userData, state } = await setup(t)
+  const { overrides, worker, inspect, root, checkout, userData, state } = await setup(t)
   for (const parent of [root, checkout, userData]) {
     const path = join(parent, 'private')
     overrides.backupParentDir = parent
@@ -570,7 +575,7 @@ test('a backup folder cannot overlap projects, registered checkouts or app data'
     const check = value(await worker.request('doctor.run')).checks.find(c => c.label === 'Backup folder')
     assert.equal(check?.result, 'warning')
     assert.equal(check?.detail, status.backupFolder?.detail)
-    const { plan } = await preview(connect)
+    const { plan } = (await inspect(connect)).prepared
     assert.ok(plan.warnings.includes(status.backupFolder!.detail))
     assert.deepEqual(plan.actions.map(action => action.kind), ['connect-repo'])
     assert.deepEqual(readdirSync(path), ['mine'])
@@ -579,18 +584,18 @@ test('a backup folder cannot overlap projects, registered checkouts or app data'
 })
 
 test('direct import rejects an invalid CLI path and unregistered sources', async t => {
-  const { overrides, worker } = await setup(t)
+  const { overrides, apply } = await setup(t)
   const request = { kind: 'import-blueprint' as const, botSlug: 'fern', repoUrl, baseRef: 'main' }
   Object.assign(overrides, { privateRepoUrl: null, orcaCliPath: 'relative' })
-  const invalid = await worker.request('plan.create', request)
-  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+  const invalid = await apply(request, 'failed')
+  assert.equal(invalid.error?.code, 'invalid_input')
   overrides.orcaCliPath = process.execPath
-  const missing = await worker.request('plan.create', request)
-  assert.ok(!missing.ok && missing.error.code === 'conflict')
+  const missing = await apply(request, 'failed')
+  assert.equal(missing.error?.code, 'conflict')
 })
 
-test('doctor reports installed agents and restore preview blocks missing agents or models', async t => {
-  const { apply, preview, worker, state } = await setup(t)
+test('doctor reports installed agents and restore blocks missing agents or models', async t => {
+  const { apply, worker, state } = await setup(t)
   await apply(connect)
   await apply(save)
   state.availableAgents = [
@@ -604,25 +609,24 @@ test('doctor reports installed agents and restore preview blocks missing agents 
   assert.equal(agentsCheck.result, 'ok')
   assert.equal(agentsCheck.detail, 'claude, copilot')
 
-  // Restore preview blocks missing agent ("codex" not in availableAgents).
-  const missingAgent = await preview(restore)
-  assert.ok(missingAgent.plan.conflicts.some(c => /Agent "codex"/.test(c.message)))
-  assert.equal(missingAgent.plan.actions.length, 0)
+  // Restore blocks missing agent ("codex" not in availableAgents).
+  const missingAgent = await apply(restore, 'failed')
+  assert.equal(missingAgent.error?.code, 'conflict')
+  assert.ok(missingAgent.outcome?.problems.some(c => /Agent "codex"/.test(c.message)))
 
   // Adding codex with different models blocks unavailable model ("example").
   state.availableAgents.push({ agent: 'codex', models: [{ id: 'gpt-5-codex' }] })
-  const missingModel = await preview(restore)
-  assert.ok(missingModel.plan.conflicts.some(c => /Model "example".*agent "codex"/.test(c.message)))
-  assert.equal(missingModel.plan.actions.length, 0)
+  const missingModel = await apply(restore, 'failed')
+  assert.equal(missingModel.error?.code, 'conflict')
+  assert.ok(missingModel.outcome?.problems.some(c => /Model "example".*agent "codex"/.test(c.message)))
 
-  // Adding the expected model unblocks preview.
+  // Adding the expected model unblocks restore.
   state.availableAgents[2].models.push({ id: 'example' })
-  const okPlan = await preview(restore)
-  assert.deepEqual(okPlan.plan.conflicts, [])
+  await apply(restore)
 })
 
 test('status exposes localBots and localProjects without privateRepoUrl and publish-blueprint validates CLI path', async t => {
-  const { overrides, worker, git, root, checkout } = await setup(t)
+  const { overrides, worker, apply, git, root, checkout } = await setup(t)
   git(root, 'init', '--bare', 'project.git')
   git(root, 'clone', workspace, checkout)
   writeFileSync(join(checkout, 'notes'), 'initial')
@@ -639,18 +643,18 @@ test('status exposes localBots and localProjects without privateRepoUrl and publ
   }])
 
   overrides.orcaCliPath = 'relative'
-  const invalid = await worker.request('plan.create', {
+  const invalid = await apply({
     kind: 'publish-blueprint',
     projectRepoUrl: workspace,
     baseRef: 'main',
     botSlug: 'fern',
     bot: { orcaBotId: 'bot1', manifest: { ...manifest, purpose: null }, replaceSettings: false }
-  })
-  assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+  }, 'failed')
+  assert.equal(invalid.error?.code, 'invalid_input')
 })
 
 test('publishing from a stale checkout keeps the model, effort and tools already on the remote branch', async t => {
-  const { apply, overrides, worker, git, root, checkout } = await setup(t)
+  const { apply, inspect, overrides, worker, git, root, checkout } = await setup(t)
   git(root, 'init', '--bare', 'project.git')
   git(root, 'clone', workspace, checkout)
   writeFileSync(join(checkout, 'notes'), 'initial')
@@ -679,7 +683,7 @@ test('publishing from a stale checkout keeps the model, effort and tools already
 
   const marker = '.menagerie/menagerie.json'
   const initial = git(other, 'rev-parse', 'HEAD')
-  const repair = value(await worker.request('plan.create', publish(false)))
+  const repair = (await inspect(publish(false))).prepared
   assert.deepEqual(repair.plan.actions.map(action => action.paths), [[marker]])
   assert.match(repair.plan.actions[0].summary, /project index/)
   assert.doesNotMatch(repair.plan.warnings.join(' '), /update it|will be replaced/)
@@ -690,8 +694,9 @@ test('publishing from a stale checkout keeps the model, effort and tools already
   assert.deepEqual(JSON.parse(git(other, 'show', 'FETCH_HEAD:' + marker)), { schemaVersion: 1, kind: 'menagerie-project' })
   git(other, 'merge', '--ff-only', 'FETCH_HEAD')
   git(other, 'push', 'origin', 'main')
-  const same = value(await worker.request('plan.create', publish(false)))
-  assert.deepEqual([same.plan.conflicts, same.plan.actions], [[], []], 'nothing differs, so nothing is published')
+  const same = await apply(publish(false))
+  assert.equal(same.progress?.message, 'The project already has this version of the bot. There is nothing to publish.')
+  assert.deepEqual(same.publications, [])
   mkdirSync(join(root, 'bots/local/skills/watering'), { recursive: true })
   writeFileSync(join(root, 'bots/local/skills/watering/SKILL.md'), 'Water the driest plant first.\n')
   const kept = await apply(publish(false))
@@ -722,8 +727,8 @@ test('setBotLaunch failure redacts secret-shaped model values in JobRecord and l
   assert.equal(serialized.includes(secretModel), false)
 })
 
-test('blocked preview after a merged workspace PR does not prematurely persist an adopted base', async t => {
-  const { apply, preview, git, root, checkout, base, soul, host } = await setup(t)
+test('blocked job after a merged workspace PR does not prematurely persist an adopted base', async t => {
+  const { apply, git, root, checkout, base, soul, host } = await setup(t)
   git(root, 'init', '--bare', 'project.git')
   git(root, 'clone', workspace, checkout)
   writeFileSync(join(checkout, 'notes'), 'initial')
@@ -742,13 +747,13 @@ test('blocked preview after a merged workspace PR does not prematurely persist a
   const hostKey = Object.keys(host.data().storage).find(key => key.startsWith('host-'))!
   const beforePending = JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints)
 
-  // Merge PR on remote, then put a secret in local SOUL.md so preview is blocked!
+  // Merge PR on remote, then put a secret in local SOUL.md so save is blocked!
   git(join(root, 'project.git'), 'update-ref', 'refs/heads/main', 'refs/heads/' + job.publications[0].branch)
   const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
   writeFileSync(soul, secret + '\n')
-  const blocked = await preview(publish)
-  assert.ok(blocked.plan.conflicts.some(c => c.message.includes('secret_detected')))
-  // Base on disk and pendingBlueprints in storage MUST remain unchanged by the blocked preview!
+  const blocked = await apply(publish, 'failed')
+  assert.ok(blocked.outcome?.problems.some(c => c.message.includes('secret_detected')))
+  // Base on disk and pendingBlueprints in storage MUST remain unchanged by the blocked save!
   assert.equal(base('fern'), beforeBase)
   assert.equal(
     JSON.stringify((host.data().storage[hostKey] as { pendingBlueprints: unknown }).pendingBlueprints),
@@ -756,8 +761,8 @@ test('blocked preview after a merged workspace PR does not prematurely persist a
   )
 })
 
-test('file-only restore keeps the same approval digest when availableAgents changes between preview and start', async t => {
-  const { apply, preview, start, finish, git, root, state, soul } = await setup(t)
+test('file-only restore succeeds when availableAgents is empty', async t => {
+  const { apply, git, root, state, soul } = await setup(t)
   await apply(connect)
   await apply({
     ...save,
@@ -775,20 +780,12 @@ test('file-only restore keeps the same approval digest when availableAgents chan
   git(other, 'push')
 
   state.availableAgents = []
-  const approved = await preview(restore)
-  assert.deepEqual(approved.plan.conflicts, [])
-  assert.ok(approved.plan.actions.some(action => action.kind === 'write-bot-files'))
-  assert.equal(approved.plan.actions.some(action => action.id === 'configure-bot:fern'), false)
-
-  // Change availableAgents between plan.create and job.start (e.g. [] -> null).
-  state.availableAgents = null
-  const job = await finish(await start(approved.digest))
-  assert.equal(job.status, 'succeeded', JSON.stringify(job))
+  await apply(restore)
   assert.equal(readFileSync(soul, 'utf8'), 'Updated file-only soul.\n')
 })
 
-test('refresh after committed deletion waits for approved Save to recreate the index', async t => {
-  const { apply, git, root, bare, preview, worker, start, finish } = await setup(t)
+test('refresh after committed deletion waits for Save to recreate the index', async t => {
+  const { apply, git, root, bare, worker } = await setup(t)
   await apply(connect)
   await apply(save)
   const dir = join(root, 'trial')
@@ -798,33 +795,30 @@ test('refresh after committed deletion waits for approved Save to recreate the i
   git(dir, 'push', 'origin', 'main')
   const deleted = git(dir, 'rev-parse', 'HEAD')
   assert.deepEqual(value(await worker.request('status.get')).configIssues, [])
-  const { plan, digest } = await preview(save)
-  assert.ok(plan.actions.find(action => action.kind === 'write-config')?.paths.includes('menagerie.json'))
   assert.equal(git(bare, 'rev-parse', 'main'), deleted)
-  assert.equal((await finish(await start(digest))).status, 'succeeded')
+  await apply(save)
   assert.deepEqual(JSON.parse(git(bare, 'show', 'main:menagerie.json')), { schemaVersion: 1, kind: 'menagerie' })
-  assert.deepEqual((await preview(save)).plan.actions, [])
+  assert.equal((await apply(save)).progress?.message, 'Everything is already up to date.')
 })
 
 test('cannot share a blueprint to the configured private remote under an alias', async t => {
-  const { worker } = await setup(t)
-  const result = await worker.request('plan.create', { kind: 'publish-blueprint', projectRepoUrl: repoUrl.replace('.git', ''),
-    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest, replaceSettings: false } })
-  assert.ok(!result.ok && result.error.code === 'conflict')
+  const { apply } = await setup(t)
+  const result = await apply({ kind: 'publish-blueprint', projectRepoUrl: repoUrl.replace('.git', ''),
+    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest, replaceSettings: false } }, 'failed')
+  assert.equal(result.error?.code, 'conflict')
 })
 
-test('committed empty backup preview lists every new file before approval', async t => {
-  const { git, root, bare, apply, preview, start, finish } = await setup(t)
+test('committed empty backup save writes every planned file cleanly', async t => {
+  const { git, root, bare, apply, inspect } = await setup(t)
   git(root, 'clone', repoUrl, 'empty')
   const dir = join(root, 'empty')
   git(dir, 'commit', '--allow-empty', '-m', 'Empty')
   git(dir, 'push', 'origin', 'main')
   const empty = git(dir, 'rev-parse', 'HEAD')
   await apply(connect)
-  const { plan, digest } = await preview(save)
-  const paths = plan.actions.find(action => action.kind === 'write-config')!.paths
+  const paths = (await inspect(save)).prepared.plan.actions.find(action => action.kind === 'write-config')!.paths
   assert.equal(git(bare, 'rev-parse', 'main'), empty)
-  assert.equal((await finish(await start(digest))).status, 'succeeded')
+  await apply(save)
   assert.deepEqual([...paths].sort(), git(bare, 'diff', '--name-only', empty, 'main').split('\n'))
 })
 
@@ -848,16 +842,16 @@ test('bot.current names the focused bot without touching Git', async t => {
   assert.deepEqual(readdirSync(userData), [])
 })
 
-test('a single-bot preview refuses any other bot, project, request or workspace', async t => {
-  const { worker, focus, apply, state, botsRoot } = await setup(t)
+test('a single-bot job refuses any other bot, project, request or workspace', async t => {
+  const { worker, focus, apply, finish, state, botsRoot } = await setup(t)
   state.otto = true
   mkdirSync(join(botsRoot, 'otto'))
   writeFileSync(join(botsRoot, 'otto', 'bot.json'), '{"id":"bot2"}')
   await apply(connect)
   const otto = { slug: 'otto', orcaBotId: 'bot2', manifest: { ...manifest, slug: 'otto', name: 'Otto' }, source: { kind: 'private' } } as const
   await apply({ ...save, bots: [...save.bots, otto] })
-  const refused = async (input: ReturnType<typeof scoped>, code: string) => {
-    const result = await worker.request('plan.createForBot', input)
+  const refusedSync = async (input: ReturnType<typeof scoped>, code: string) => {
+    const result = await worker.request('job.runForBot', input)
     assert.ok(!result.ok && result.error.code === code, JSON.stringify([input, result]))
   }
   for (const request of [
@@ -866,46 +860,46 @@ test('a single-bot preview refuses any other bot, project, request or workspace'
     { ...restore, botSlugs: ['fern', 'otto'] }, { ...restore, botSlugs: [] }, { ...restore, projectSlugs: ['project'] },
     { ...publish, bot: { ...publish.bot, orcaBotId: 'bot2' } },
     connect, { kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' }
-  ] as PlanRequest[]) await refused(scoped(request), 'invalid_input')
-  await refused(scoped({ ...restore, botSlugs: ['otto'] }), 'conflict')
-  await refused(scoped({ ...restore, botSlugs: ['missing'] }), 'conflict')
-  await refused(scoped(save, 'bot1', 'folder:otto'), 'conflict')
-  await refused(scoped({ ...save, bots: [otto] }, 'bot2'), 'conflict')
+  ] as PlanRequest[]) await refusedSync(scoped(request), 'invalid_input')
+  await refusedSync(scoped(save, 'bot1', 'folder:otto'), 'conflict')
+  await refusedSync(scoped({ ...save, bots: [otto] }, 'bot2'), 'conflict')
   for (const workspaceId of ['folder:otto', 'identity:tree', null]) {
     focus.workspaceId = workspaceId
-    await refused(scoped(save), 'conflict')
+    await refusedSync(scoped(save), 'conflict')
   }
   focus.workspaceId = 'folder:fern'
-  assert.deepEqual(value(await worker.request('plan.createForBot', scoped(restore))).plan.conflicts, [])
+  for (const wrongRestore of [{ ...restore, botSlugs: ['otto'] }, { ...restore, botSlugs: ['missing'] }]) {
+    const started = value(await worker.request('job.runForBot', scoped(wrongRestore)))
+    const failed = await finish(started)
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.error?.code, 'conflict')
+  }
+  const okJob = await finish(value(await worker.request('job.runForBot', scoped(restore))))
+  assert.equal(okJob.status, 'succeeded')
 })
 
-test('changing bots after a preview blocks the start and writes nothing', async t => {
+test('changing bots before job.runForBot blocks the start and writes nothing', async t => {
   const { worker, focus, apply, git, bare, host, finish } = await setup(t)
   await apply(connect)
   for (const workspaceId of ['folder:otto', 'identity:tree', null]) {
-    focus.workspaceId = 'folder:fern'
-    const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
-    const before = JSON.stringify(host.data())
     focus.workspaceId = workspaceId
-    for (const message of [/^Selected bot changed since preview\. Preview again\.$/, /^Review a new plan/]) {
-      const result = await worker.request('job.start', { planDigest: digest })
-      assert.ok(!result.ok && result.error.code === 'plan_stale')
-      assert.match(result.error.message, message)
-      focus.workspaceId = 'folder:fern'
-    }
+    const before = JSON.stringify(host.data())
+    const result = await worker.request('job.runForBot', scoped(save))
+    assert.ok(!result.ok && result.error.code === 'conflict')
+    assert.match(result.error.message, /^Selected bot changed/)
     assert.equal(JSON.stringify(host.data()), before)
     assert.equal(git(bare, 'for-each-ref'), '')
   }
-  const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
-  const job = await finish(value(await worker.request('job.start', { planDigest: digest })))
+  focus.workspaceId = 'folder:fern'
+  const job = await finish(value(await worker.request('job.runForBot', scoped(save))))
   assert.equal(job.status, 'succeeded')
+  assert.equal(job.outcome?.subject, 'Fern')
 })
 
 test('changing bots after the start does not redirect or stop the job', async t => {
   const { worker, focus, apply, state, git, bare, finish } = await setup(t)
   await apply(connect)
-  const { digest } = value(await worker.request('plan.createForBot', scoped(save)))
-  const started = value(await worker.request('job.start', { planDigest: digest }))
+  const started = value(await worker.request('job.runForBot', scoped(save)))
   focus.workspaceId = 'folder:otto'
   state.otto = true
   assert.equal((await finish(started)).status, 'succeeded')
@@ -913,7 +907,7 @@ test('changing bots after the start does not redirect or stop the job', async t 
 })
 
 test('the private repository is never offered as a project, under any address', async t => {
-  const { worker, state, overrides } = await setup(t)
+  const { worker, apply, state, overrides } = await setup(t)
   for (const url of [repoUrl, repoUrl.replace('.git', ''), 'git@git.example.com:me/private.git']) {
     state.projectUrl = url
     const snapshot = value(await worker.request('status.get'))
@@ -921,11 +915,88 @@ test('the private repository is never offered as a project, under any address', 
     for (const request of [
       { ...publish, projectRepoUrl: url }, { kind: 'import-blueprint', repoUrl: url, baseRef: 'main', botSlug: 'fern' }
     ] as PlanRequest[]) {
-      const result = await worker.request('plan.create', request)
-      assert.ok(!result.ok && result.error.code === 'conflict')
-      assert.match(result.error.message, /separate from your private backup/)
+      const result = await apply(request, 'failed')
+      assert.equal(result.error?.code, 'conflict')
+      assert.match(result.error!.message, /separate from your private backup/)
     }
   }
   Object.assign(overrides, { privateRepoUrl: null })
   assert.equal(value(await worker.request('status.get')).localProjects?.length, 1)
+})
+
+test('execute refuses directly if called with unresolved conflicts', async t => {
+  const { apply, inspect, soul } = await setup(t)
+  await apply(connect)
+  const secret = ['ghp', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  writeFileSync(soul, secret)
+  const { r, prepared } = await inspect(save)
+  assert.ok(prepared.plan.conflicts.length > 0)
+  await assert.rejects(
+    execute(r, prepared, async () => {}),
+    (error: unknown) => error instanceof MenagerieError && error.code === 'conflict'
+  )
+})
+
+test('zero-action job succeeds with up-to-date message and leaves merge bases and files byte-identical', async t => {
+  const { apply, base, soul, memory } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  const beforeBase = base('fern')
+  const beforeSoul = readFileSync(soul, 'utf8')
+  const beforeMemory = readFileSync(memory, 'utf8')
+  const noop = await apply(save)
+  assert.equal(noop.progress?.message, 'Everything is already up to date.')
+  assert.deepEqual(noop.outcome?.changes, [])
+  assert.deepEqual(noop.outcome?.problems, [])
+  assert.equal(base('fern'), beforeBase)
+  assert.equal(readFileSync(soul, 'utf8'), beforeSoul)
+  assert.equal(readFileSync(memory, 'utf8'), beforeMemory)
+})
+
+test('job.outcome redacts scanText tokens in blueprint tool warnings and never persists them', async t => {
+  const { overrides, apply, worker, host, git, root, checkout } = await setup(t)
+  const npmToken = ['npm', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'].join('_')
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  mkdirSync(join(checkout, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(checkout, '.menagerie/bots/fern/bot.json'), JSON.stringify({
+    ...manifest, model: null, effort: null,
+    tools: [{ kind: 'command', name: 'pkg', command: `npx pkg ${npmToken}` }]
+  }))
+  writeFileSync(join(checkout, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(checkout, 'add', '--all')
+  git(checkout, 'commit', '-m', 'Add blueprint with npm token tool')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null })
+  const job = await apply({ kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' })
+  assert.ok(job.outcome?.warnings.includes('Sensitive details hidden.'), JSON.stringify(job.outcome))
+  const serialized = JSON.stringify([job, worker.posts, worker.logs, host.data().storage.job])
+  assert.equal(serialized.includes(npmToken), false)
+})
+
+test('job.outcome truncates surrogate pairs at the 500-char boundary cleanly for parseJob', async t => {
+  const { overrides, apply, git, root, checkout } = await setup(t)
+  // Warning prefix before command is 84 chars ("This bot blueprint configures MCP tool(s) from the project repository: pkg (command: ").
+  // 414 ASCII + 2-unit emoji places the high surrogate at index 498 (cut boundary 499).
+  const longCmd = 'a'.repeat(414) + '🌿' + 'tail'
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  mkdirSync(join(checkout, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(checkout, '.menagerie/bots/fern/bot.json'), JSON.stringify({
+    ...manifest, model: null, effort: null,
+    tools: [{ kind: 'command', name: 'pkg', command: longCmd }]
+  }))
+  writeFileSync(join(checkout, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(checkout, 'add', '--all')
+  git(checkout, 'commit', '-m', 'Add blueprint with long unicode tool command')
+  git(checkout, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null })
+  const job = await apply({ kind: 'import-blueprint', repoUrl: workspace, baseRef: 'main', botSlug: 'fern' })
+  const toolWarning = job.outcome?.warnings.find(item => item.includes('MCP tool(s)'))
+  assert.ok(toolWarning, JSON.stringify(job.outcome))
+  assert.ok(toolWarning.length <= 500)
+  assert.ok(toolWarning.endsWith('…'))
+  assert.equal(/\p{Surrogate}/u.test(toolWarning), false)
 })

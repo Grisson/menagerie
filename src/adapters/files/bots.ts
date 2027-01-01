@@ -8,7 +8,7 @@ import type { BotFileStore, BotHome, LocalBotFiles } from '../../core/ports.ts'
 import { atomic, bytes, directory, inspect, io, isAtomicTemp } from './io.ts'
 
 function conflict(): never {
-  throw new MenagerieError('conflict', 'Bot files changed or overlap. Review a new plan.')
+  throw new MenagerieError('conflict', 'Bot files changed or overlap. Try again.')
 }
 
 function locate(root: string, id: string) {

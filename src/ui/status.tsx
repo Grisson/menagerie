@@ -2,9 +2,9 @@ import {
   atom, Button, Badge, Callout, Card, Checkbox, Code, Heading, Input, Link, Progress, read,
   RelativeTime, Row, Stack, Text, update
 } from 'orca'
-import { hasCredential, type MenagerieSettings, type JobRecord, type PlanAction, type RepoVisibilityResult } from '../core/model.ts'
+import { hasCredential, type MenagerieSettings, type JobOutcome, type JobRecord, type RepoVisibilityResult } from '../core/model.ts'
 import type { BackupFolderStatus, DoctorReport, ProjectBlueprintSummary, StatusSnapshot } from '../protocol.ts'
-import { folderLabel, Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
+import { Conflict, folderLabel, Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
 
 export function SettingsForm({ fields, disabled, change, save }: {
   fields: MenagerieSettings; disabled: boolean
@@ -19,6 +19,7 @@ export function SettingsForm({ fields, disabled, change, save }: {
     <Input label="Private backup repo URL" value={url} disabled={disabled}
       type={hasCredential(url) || /^\s*https?:\/\/[^/]*@/i.test(url) ? 'password' : 'text'} onChange={privateRepoUrl => change({ privateRepoUrl })}/>
     <Text muted>Leave passwords and tokens out of the URL.</Text>
+    <Text muted>Use a private repository. Menagerie blocks ones it can see are public, but cannot always confirm that one is private. Connecting or saving confirms that it is.</Text>
     <Input label="Backup folder location" value={fields.backupParentDir ?? ''} disabled={disabled}
       onChange={backupParentDir => change({ backupParentDir })}/>
     <Text muted>Where to keep a visible copy of your backup repo. Leave blank to use Menagerie's default folder.</Text>
@@ -91,29 +92,40 @@ export function BackupFolder({ folder, disabled, update }: {
     {edited && <Callout tone="warning" title="Your edits are left untouched">
       <Text>Menagerie will not change this folder. To add your edits to your backups, run git commit and then git push in it. Save and Restore still work.</Text>
     </Callout>}
-    {update && (state === 'not_created' || state === 'behind') && <Button disabled={disabled} onPress={update}>
-      {state === 'behind' ? 'Preview folder update' : 'Preview folder setup'}
-    </Button>}
+    {update && (state === 'not_created' || state === 'behind') && <Stack gap="xs">
+      <Button disabled={disabled} onPress={update}>
+        {state === 'behind' ? 'Update backup folder' : 'Set up backup folder'}
+      </Button>
+      <Text muted>Menagerie only makes a new copy here or adds newer backups to it. It never overwrites your edits.</Text>
+    </Stack>}
   </Card>
 }
 
-export function Blueprints({ items, disabled, preview }: {
+export function Blueprints({ items, disabled, start }: {
   items: readonly ProjectBlueprintSummary[]; disabled: boolean
-  preview: (item: ProjectBlueprintSummary) => void
+  start: (item: ProjectBlueprintSummary) => void
 }) {
   return <Stack>
     <Heading level={3}>Project bot blueprints</Heading>
-    <Text>Your projects share these bots. Preview one to see what it adds before you import it.</Text>
-    <Paged id="blueprints" items={items} size={4} render={page => page.map(item =>
-      <Card key={JSON.stringify([item.projectPath, item.repoUrl, item.baseRef, item.botSlug])}>
+    <Text>Your projects share these bots.</Text>
+    <Paged id="blueprints" items={items} size={4} render={page => page.map(item => {
+      const key = JSON.stringify([item.projectPath, item.repoUrl, item.baseRef, item.botSlug])
+      return <Card key={key}>
         <Row wrap>
           <Text weight="semibold">{short(item.botName, 200)}</Text>
           {item.installedLocally && <Badge tone="success">On this computer</Badge>}
         </Row>
         <Text>From {short(item.projectName, 200)} · {short(item.baseRef, 200)} · Uses {short(item.botAgent, 200)}</Text>
         <Text muted>{safeMessage(item.repoUrl)}</Text>
-        <Button icon="download" disabled={disabled} onPress={() => preview(item)}>Preview import</Button>
-      </Card>)}/>
+        {!!item.tools?.length && <Stack gap="xs">
+          <Text>Tools it adds:</Text>
+          <Paged id={'tools-' + key} items={item.tools} render={tools => tools.map((tool, i) =>
+            <Code key={i} block>{short(tool, 2500)}</Code>)}/>
+        </Stack>}
+        <Text muted>Adds this bot's instructions, skills and tool commands to this computer. Only import from projects you trust.</Text>
+        <Button icon="download" disabled={disabled} onPress={() => start(item)}>Import {short(item.botName, 200)}</Button>
+      </Card>
+    })}/>
   </Stack>
 }
 
@@ -137,6 +149,8 @@ export function Drift({ status }: { status: StatusSnapshot }) {
 
 export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () => void; cancelling: boolean }) {
   const p = job.progress
+  const { subject = null, problems = [], warnings = [], steps = [], changes = [] } = job.outcome ?? {}
+  const blocked = job.status === 'failed' && problems.length > 0
   const label = {
     connect: 'Connection', save: 'Save', restore: 'Restore',
     'import-blueprint': 'Bot blueprint import',
@@ -144,16 +158,30 @@ export function Job({ job, cancel, cancelling }: { job: JobRecord; cancel: () =>
   }[job.kind]
   const state = { running: 'in progress', succeeded: 'complete', failed: 'failed',
     cancelled: 'cancelled', interrupted: 'interrupted' }[job.status]
-  return <Card title={label + ' ' + state}>
+  return <Card title={(subject ? short(subject, 200) + ' · ' : '') + label + ' ' + state}>
     {job.status === 'running' && (p?.total
       ? <Progress label={p.completed + ' of ' + p.total} value={Math.min(1, p.completed / p.total)}/>
       : <Progress label="Working…"/>)}
-    {p && <Text>{safeMessage(p.message)}</Text>}
+    {p && !warnings.includes(p.message) && <Text>{safeMessage(p.message)}</Text>}
     {job.status === 'running' && <Button disabled={cancelling} onPress={cancel}>
       {cancelling ? 'Cancelling…' : 'Cancel'}
     </Button>}
-    {job.error && <Problem message={job.error.message}/>}
-    <Paged id="links" items={job.publications} render={page => page.map(pub =>
+    {blocked ? <Stack>
+      <Text weight="semibold">Nothing was changed.</Text>
+      <Paged id={'problems-' + job.id} items={problems} render={page => page.map((issue, i) =>
+        <Conflict key={i} {...issue}/>)}/>
+    </Stack> : job.error && <Problem message={job.error.message}/>}
+    <Paged id={'changes-' + job.id} items={changes} render={page => page.map((change, i) =>
+      <Text key={i}>{safeMessage(change)}</Text>)}/>
+    {warnings.length > 0 && <Callout tone="warning" title="Good to know">
+      <Paged id={'warnings-' + job.id} items={warnings} render={page => page.map((warning, i) =>
+        <Text key={i}>{safeMessage(warning)}</Text>)}/>
+    </Callout>}
+    {steps.length > 0 && <Callout title="Your turn">
+      <Paged id={'steps-' + job.id} items={steps} render={page => page.map((step, i) =>
+        <Text key={i}>{safeMessage(step.summary)}</Text>)}/>
+    </Callout>}
+    <Paged id={'links-' + job.id} items={job.publications} render={page => page.map(pub =>
       pub.prUrl ? <Link key={pub.botSlug} href={pub.prUrl}>Open pull request for {pub.botSlug}</Link>
         : <Text key={pub.botSlug}>Open a pull request from {pub.branch} in your project.</Text>)}/>
   </Card>
@@ -180,20 +208,20 @@ export function SetupReport({ report }: { report: DoctorReport }) {
 
 const completed = atom<Record<string, boolean>>('checklist', {}, { persist: 'plugin' })
 
-export function Checklist({ status, steps }: { status: StatusSnapshot; steps: PlanAction[] }) {
+export function Checklist({ status, steps }: { status: StatusSnapshot; steps: JobOutcome['steps'] }) {
   const missing = status.bots.filter(bot => bot.state === 'not_installed' &&
     !steps.some(step => step.botSlug === bot.slug))
   const tasks = [
-    ...steps.map(step => step.summary),
+    ...steps.map(step => safeMessage(step.summary)),
     ...missing.map(bot => 'Create ' + bot.name + ' in Orca. ' +
-      (bot.detail || 'Preview Restore to check which agent to use.')),
+      (bot.detail || 'Choose Restore selected to see which agent to use.')),
     'Sign in to each agent on this computer.',
     'Sign in to your connectors.',
     'Connect each bot’s tools in the terminal.'
   ]
   return <Stack>
     <Heading>After restoring or importing</Heading>
-    <Text>In Orca, create or accept any missing bots with the names and agents shown. Then preview again.</Text>
+    <Text>In Orca, create or accept any missing bots with the names and agents shown. Then restore or import again.</Text>
     <Paged id="tasks" items={tasks} render={(page, offset) => page.map((task, i) => {
       const key = short(task, 200)
       return <Stack key={offset + i}>

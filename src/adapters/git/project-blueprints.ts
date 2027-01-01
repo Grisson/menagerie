@@ -1,10 +1,11 @@
 import { realpathSync } from 'node:fs'
 import { isAbsolute, relative } from 'node:path'
-import { MenagerieError, parsePlanRequest, parseSlug, repoPaths } from '../../core/model.ts'
+import { hasCredential, MenagerieError, parsePlanRequest, parseSlug, repoPaths } from '../../core/model.ts'
 import type { BotBlueprint, BotTool } from '../../core/model.ts'
 import type { GitRunner, OrcaRepo } from '../../core/ports.ts'
 import { remotesEqual } from '../../core/remotes.ts'
 import type { ProjectBlueprintSummary } from '../../protocol.ts'
+import { scanText } from '../../security/scanner.ts'
 import { allowedPaths, readBlueprintFiles } from './files.ts'
 import type { RepoFile } from './files.ts'
 import { UNTRACKED } from './repo.ts'
@@ -109,6 +110,31 @@ export async function readProjectBlueprint(input: Source & { botSlug: string }):
   return load(input, input.botSlug, entries)
 }
 
+const MAX_TOOL_SUMMARY = 500
+
+function truncateUtf16(value: string, max: number): string {
+  if (value.length <= max) return value
+  let cut = max - 1
+  if (cut > 0) {
+    const code = value.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff) cut--
+  }
+  return value.slice(0, cut) + '…'
+}
+
+function hasSecret(value: string): boolean {
+  return hasCredential(value) || scanText('tool', value).length > 0
+}
+
+function summarizeTool(tool: BotTool): string {
+  const name = hasSecret(tool.name) ? '[redacted]' : tool.name
+  const target = tool.kind === 'command' ? tool.command : tool.url
+  const raw = hasSecret(target)
+    ? `${name} (${tool.kind === 'command' ? 'command' : 'URL'} hidden)`
+    : `${name}: ${target}`
+  return truncateUtf16(raw, MAX_TOOL_SUMMARY)
+}
+
 /** Only registered local checkouts are scanned. No network fallback or reads of uncommitted files. */
 export async function listProjectBlueprints({
   projects, runner, readLocalWorktree = true, installedBotSlugs = []
@@ -133,7 +159,8 @@ export async function listProjectBlueprints({
           summaries.push({
             projectName: name, projectPath: path, repoUrl: remoteUrl, baseRef: ref,
             botSlug, botName: manifest.name, botAgent: manifest.agent,
-            installedLocally: installedBotSlugs.includes(botSlug)
+            installedLocally: installedBotSlugs.includes(botSlug),
+            tools: manifest.tools.map(summarizeTool)
           })
         } catch {
           // An invalid bot does not hide its neighbors.

@@ -3,15 +3,16 @@ import { homedir } from 'node:os'
 import { mkdir } from 'node:fs/promises'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createJournal } from './adapters/files/journal.ts'
-import { JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
-  type JobRecord, type PlanRequest } from './core/model.ts'
+import { hasCredential, JOB_HEARTBEAT_INTERVAL_MS, MenagerieError, parseJob, parseMenagerieSettings, parsePlanRequest, parseRepoUrl,
+  type JobOutcome, type JobRecord, type PlanRequest } from './core/model.ts'
 import { normalizeAbsolutePath, type Platform } from './core/paths.ts'
 import { resolveCurrentBot } from './jobs/current-bot.ts'
 import { execute } from './jobs/execute.ts'
-import { bareBranch, prepare, type FolderApproval, type Prepared } from './jobs/plan.ts'
+import { bareBranch, prepare, type Prepared } from './jobs/plan.ts'
 import { checkCancelled, defaults, failure, readSettings, runtime, valid, type Dependencies, type Runtime } from './jobs/runtime.ts'
 import { doctor, status } from './jobs/status.ts'
 import type { Reply } from './protocol.ts'
+import { scanText } from './security/scanner.ts'
 
 declare module 'orca' {
   interface PluginRequests {
@@ -19,12 +20,98 @@ declare module 'orca' {
   }
 }
 
-/** The focused bot a preview was made for. null for bulk previews. */
+/** The focused bot a scoped job was started for. null for bulk jobs. */
 type Scope = { workspaceId: string; orcaBotId: string }
-type Preview = { folder: FolderApproval | null; request: PlanRequest; digest: string; shortId: string; scope: Scope | null }
 
-function stale(message = 'Review a new plan before applying changes.'): never {
-  throw new MenagerieError('plan_stale', message, true)
+const MAX_OUTCOME_ITEMS = 100
+const MAX_OUTCOME_TEXT = 500
+
+function truncateUtf16(value: string, max: number): string {
+  if (value.length <= max) return value
+  let cut = max - 1
+  if (cut > 0) {
+    const code = value.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff) cut--
+  }
+  return value.slice(0, cut) + '…'
+}
+
+function safeOutcomeText(value: string, fallback = 'Sensitive details hidden.'): string {
+  const clean = hasCredential(value) || scanText('outcome', value).length > 0 ? fallback : value
+  return truncateUtf16(clean, MAX_OUTCOME_TEXT)
+}
+
+function safeBotSlug(value: string | null): string | null {
+  if (value === null) return null
+  if (value.length > MAX_OUTCOME_TEXT || hasCredential(value) || scanText('outcome', value).length > 0) {
+    return null
+  }
+  return value
+}
+
+function capStrings(items: readonly string[]): string[] {
+  const mapped = items.slice(0, items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1)
+    .map(item => safeOutcomeText(item))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more`]
+}
+
+function capProblems(items: readonly { path: string; message: string }[]): { path: string; message: string }[] {
+  const limit = items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1
+  const mapped = items.slice(0, limit).map(({ path, message }) => ({
+    path: safeOutcomeText(path, '[redacted]'),
+    message: safeOutcomeText(message)
+  }))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, { path: 'summary', message: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }]
+}
+
+function capSteps(items: readonly { botSlug: string | null; summary: string }[]): { botSlug: string | null; summary: string }[] {
+  const limit = items.length <= MAX_OUTCOME_ITEMS ? items.length : MAX_OUTCOME_ITEMS - 1
+  const mapped = items.slice(0, limit).map(({ botSlug, summary }) => ({
+    botSlug: safeBotSlug(botSlug),
+    summary: safeOutcomeText(summary)
+  }))
+  if (items.length <= MAX_OUTCOME_ITEMS) return mapped
+  return [...mapped, { botSlug: null, summary: `... and ${items.length - (MAX_OUTCOME_ITEMS - 1)} more` }]
+}
+
+function subjectOf(prepared: Prepared, scope: Scope | null): string | null {
+  const { request, orcaBots, projectBlueprint, remoteConfig } = prepared.input
+  const single = scope !== null ||
+    request.kind === 'import-blueprint' ||
+    request.kind === 'publish-blueprint' ||
+    (request.kind === 'save' && !request.projects.length && request.bots.length === 1) ||
+    (request.kind === 'restore' && !request.projectSlugs.length && request.botSlugs.length === 1)
+  if (!single) return null
+  if (prepared.botIds.size === 1) {
+    const id = [...prepared.botIds.values()][0]
+    const bot = orcaBots.find(item => item.id === id)
+    if (bot) return bot.name
+  }
+  if (request.kind === 'import-blueprint') {
+    return projectBlueprint?.blueprint.manifest.name ?? request.botSlug
+  }
+  if (request.kind === 'publish-blueprint') {
+    return orcaBots.find(item => item.id === request.bot.orcaBotId)?.name ?? request.botSlug
+  }
+  if (request.kind === 'save' && request.bots.length === 1) {
+    return orcaBots.find(item => item.id === request.bots[0].orcaBotId)?.name ?? request.bots[0].slug
+  }
+  if (request.kind === 'restore' && request.botSlugs.length === 1) {
+    const slug = request.botSlugs[0]
+    const remote = remoteConfig?.bots.find(item => item.binding.slug === slug)
+    return remote?.blueprint?.manifest.name ?? slug
+  }
+  return null
+}
+
+function conflictHeadline(conflicts: readonly { path: string; message: string }[]): string {
+  const secret = conflicts.find(item => /secret_detected/i.test(item.message))
+  if (secret) return `${secret.message} Nothing was changed.`
+  const first = conflicts[0]
+  if (conflicts.length === 1) return `${first.message} Nothing was changed.`
+  return `${first.message} (${conflicts.length} problems found. Nothing was changed.)`
 }
 
 function onlyBot(request: PlanRequest, { orcaBotId }: Scope) {
@@ -47,7 +134,6 @@ export default function activate(orca: OrcaWorkerApi) {
 export function register(orca: OrcaWorkerApi, deps: Dependencies) {
   const workerInstanceId = randomUUID()
   const journal = createJournal(deps.userData, workerInstanceId)
-  let preview: Preview | null = null
   let active: { job: JobRecord; controller: AbortController } | null = null
 
   async function recover() {
@@ -153,7 +239,6 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       }
       await orca.storage.set('settings', parsed.value)
       if (previous.settingsIssues.length) await orca.storage.set('invalidLegacyFields', [])
-      preview = null
       return parsed.value
     })
   }))
@@ -171,56 +256,31 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     return currentBot(await runtime(orca, deps), workspaceId)
   }))
 
-  async function createPreview(input: unknown, signal: AbortSignal, scope: Scope | null) {
-    if ((await latest())?.status === 'running') running()
-    return journal.withLock(async () => {
-      preview = null
-      const request = valid(parsePlanRequest(input))
-      if (scope && !onlyBot(request, scope)) throw new MenagerieError('invalid_input', 'Choose only the selected bot.')
-      if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
-        request.baseRef = bareBranch(request.baseRef)
-      }
-      const shortId = randomUUID().slice(0, 8)
-      const options = { signal, onSpawn: null }
-      const r = await runtime(orca, deps, options, request)
-      if (scope && !await isFocused(r, scope)) {
-        throw new MenagerieError('conflict', 'Could not confirm the selected bot. Open it in Orca and try again.', true)
-      }
-      const prepared = await prepare(r, request, shortId)
-      const { plan, digest, effects, folder } = prepared
-      checkCancelled(options)
-      if (scope && !resolvesTo(prepared, scope)) {
-        throw new MenagerieError('conflict', 'This backup does not belong to the selected bot.')
-      }
-      if (!plan.conflicts.length && plan.actions.length) {
-        preview = { request, shortId, digest, scope, folder: folder && { snapshot: folder, update: !!effects.backupFolderUpdate } }
-      }
-      return { plan, digest }
-    })
-  }
-  orca.panels.handle('plan.create', (input, context) => reply(() => createPreview(input, context.signal, null)))
-  orca.panels.handle('plan.createForBot', (input, context) => reply(async () => {
-    const { workspaceId, orcaBotId, request } = input ?? {}
-    if (!workspaceId || typeof workspaceId !== 'string' || !orcaBotId || typeof orcaBotId !== 'string') {
-      throw new MenagerieError('invalid_input', 'Choose a bot.')
-    }
-    return createPreview(request, context.signal, { workspaceId, orcaBotId })
-  }))
-
-  async function run(approved: Preview, started: (job: JobRecord) => void) {
+  async function run(request: PlanRequest, scope: Scope | null, started: (job: JobRecord) => void) {
     const now = Date.now()
     const controller = new AbortController()
+    const shortId = randomUUID().slice(0, 8)
     const job: JobRecord = {
-      schemaVersion: 1, id: randomUUID(), workerInstanceId, kind: approved.request.kind,
+      schemaVersion: 1, id: randomUUID(), workerInstanceId, kind: request.kind,
       status: 'running', startedAt: now, heartbeatAt: now, childPid: null, finishedAt: null,
-      progress: null, error: null, planDigest: approved.digest, publications: []
+      progress: null, error: null, planDigest: null, publications: [], outcome: null
     }
     active = { job, controller }
     // Serialize host writes so an outstanding heartbeat cannot replace a terminal record.
     let writes = Promise.resolve()
     function persist() {
       job.heartbeatAt = Date.now()
-      const record = { ...job, publications: [...job.publications] }
+      const record: JobRecord = {
+        ...job,
+        publications: [...job.publications],
+        outcome: job.outcome ? {
+          subject: job.outcome.subject,
+          problems: [...job.outcome.problems],
+          warnings: [...job.outcome.warnings],
+          steps: [...job.outcome.steps],
+          changes: [...job.outcome.changes]
+        } : null
+      }
       const next = Promise.all([journal.saveJob(record), writes]).then(async () => {
         await orca.storage.set('job', record)
         orca.panels.post('job.changed', record)
@@ -250,25 +310,68 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
       await persist()
       announced = true
       started({ ...job })
-      const r = await runtime(orca, deps, options, approved.request)
-      const next = await prepare(r, approved.request, approved.shortId, approved.folder)
+      const r = await runtime(orca, deps, options, request)
+      const prepared = await prepare(r, request, shortId)
       checkCancelled(options)
-      if (next.digest !== approved.digest) {
-        if (approved.request.kind === 'import-blueprint') {
-          throw new MenagerieError('conflict', 'The bot or its blueprint changed. Preview the import again.')
-        }
-        stale()
+      job.planDigest = prepared.digest
+      if (scope && !resolvesTo(prepared, scope)) {
+        throw new MenagerieError('conflict', 'This backup does not belong to the selected bot.')
       }
-      if (approved.scope && !resolvesTo(next, approved.scope)) stale()
-      const note = await execute(r, next, async result => {
-        job.publications = [...job.publications, result]
-        await persist()
-      })
-      clearInterval(timer)
-      await writes
-      if (persistenceError) throw persistenceError
-      if (note) job.progress = { completed: 1, total: 1, message: note }
-      job.status = 'succeeded'
+      const rawSubject = subjectOf(prepared, scope)
+      const subject = rawSubject ? safeOutcomeText(rawSubject, '[redacted]') : null
+      if (prepared.plan.conflicts.length > 0) {
+        job.outcome = {
+          subject,
+          problems: capProblems(prepared.plan.conflicts),
+          warnings: capStrings(prepared.plan.warnings),
+          steps: [],
+          changes: []
+        }
+        throw new MenagerieError('conflict', conflictHeadline(prepared.plan.conflicts))
+      }
+      if (prepared.plan.actions.length === 0) {
+        clearInterval(timer)
+        await writes
+        if (persistenceError) throw persistenceError
+        const message = request.kind === 'publish-blueprint'
+          ? 'The project already has this version of the bot. There is nothing to publish.'
+          : 'Everything is already up to date.'
+        job.progress = { completed: 1, total: 1, message }
+        job.outcome = {
+          subject,
+          problems: [],
+          warnings: capStrings(prepared.plan.warnings),
+          steps: [],
+          changes: []
+        }
+        job.status = 'succeeded'
+      } else {
+        const note = await execute(r, prepared, async result => {
+          job.publications = [...job.publications, result]
+          await persist()
+        })
+        clearInterval(timer)
+        await writes
+        if (persistenceError) throw persistenceError
+        const warnings = note ? [...prepared.plan.warnings, note] : prepared.plan.warnings
+        const folderSkipped = Boolean(prepared.effects.backupFolderUpdate && note)
+        const steps = prepared.plan.actions
+          .filter(action => action.needsUser)
+          .map(action => ({ botSlug: action.botSlug, summary: action.summary }))
+        const changes = prepared.plan.actions
+          .filter(action => !action.needsUser && !(folderSkipped && action.kind === 'update-backup-folder'))
+          .map(action => action.summary)
+        const outcome: JobOutcome = {
+          subject,
+          problems: [],
+          warnings: capStrings(warnings),
+          steps: capSteps(steps),
+          changes: capStrings(changes)
+        }
+        job.outcome = outcome
+        if (note) job.progress = { completed: 1, total: 1, message: note }
+        job.status = 'succeeded'
+      }
     } catch (error) {
       const info = failure(persistenceError ?? error)
       if (!persistenceError && (controller.signal.aborted || info.code === 'cancelled')) job.status = 'cancelled'
@@ -285,21 +388,22 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
     }
   }
 
-  orca.panels.handle('job.start', input => reply(async () => {
+  async function startJob(input: unknown, scope: Scope | null) {
     if ((await latest())?.status === 'running') running()
-    const approved = preview
-    if (!approved || approved.digest !== input?.planDigest) stale()
-    // Resolve after lock acquisition and the first durable record. Re-fetch and re-plan
-    // inside the background job so even slow remotes cannot time out the start request.
+    const request = valid(parsePlanRequest(input))
+    if (scope && !onlyBot(request, scope)) throw new MenagerieError('invalid_input', 'Choose only the selected bot.')
+    if (request.kind === 'import-blueprint' || request.kind === 'publish-blueprint') {
+      request.baseRef = bareBranch(request.baseRef)
+    }
+    // Resolve after lock acquisition and the first durable record. Plan and validate inside
+    // the background job so slow remotes cannot time out the click and Cancel works immediately.
     return new Promise<JobRecord>((resolve, reject) => {
       void journal.withLock(async () => {
-        if (preview !== approved) stale()
-        preview = null
-        // After this check the job belongs to the approved bot, whatever the user opens next.
-        if (approved.scope && !await isFocused(await runtime(orca, deps), approved.scope)) {
-          stale('Selected bot changed since preview. Preview again.')
+        // After this check the job belongs to the focused bot, whatever the user opens next.
+        if (scope && !await isFocused(await runtime(orca, deps), scope)) {
+          throw new MenagerieError('conflict', 'Selected bot changed. Open the bot in Orca and try again.', true)
         }
-        await run(approved, resolve)
+        await run(request, scope, resolve)
       }).then(async () => {
         const next = await snapshot(false)
         if (!active && next.job?.id === (await latest())?.id) orca.panels.post('status.changed', next)
@@ -308,6 +412,15 @@ export function register(orca: OrcaWorkerApi, deps: Dependencies) {
         orca.log(failure(error).message)
       })
     })
+  }
+
+  orca.panels.handle('job.run', input => reply(() => startJob(input, null)))
+  orca.panels.handle('job.runForBot', input => reply(async () => {
+    const { workspaceId, orcaBotId, request } = input ?? {}
+    if (!workspaceId || typeof workspaceId !== 'string' || !orcaBotId || typeof orcaBotId !== 'string') {
+      throw new MenagerieError('invalid_input', 'Choose a bot.')
+    }
+    return startJob(request, { workspaceId, orcaBotId })
   }))
 
   async function lookup(id: string) {

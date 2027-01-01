@@ -38,6 +38,12 @@ async function checkBot() {
     resetShare()
     clearOverwrite()
   }
+  const localBots = read(status)?.localBots
+  if (next?.kind === 'bot' && localBots && !localBots.some(bot => bot.orcaBotId === next.bot.orcaBotId)) {
+    // A recreated bot can leave its old ID in the saved bindings until status is refreshed.
+    await run(async () => { await refresh() })
+    if (ticket !== sequence) return
+  }
   set(currentBot, next ?? { kind: 'unavailable', workspaceId: workspaceId ?? null, reason: 'host_unavailable' })
 }
 
@@ -329,9 +335,6 @@ export default function Panel() {
         {snapshot && hint && <Button size="sm" variant="ghost" disabled={loading} onPress={openSettings}>
           {hint} · Open Settings
         </Button>}
-        <Button size="sm" icon="refresh" disabled={loading} onPress={() => run(async () => {
-          await Promise.all([checkBot(), refresh()])
-        })}>Refresh</Button>
       </Stack>}
       {current === 'restore' && (snapshot ? <Stack>
         {configured && selectionForm ? <Stack>
@@ -349,7 +352,11 @@ export default function Panel() {
             disabled={loading || !focus || !allowed('import-blueprint')} start={importBlueprint}/>
         </Collapsible>}
         <Checklist status={snapshot} steps={latest?.outcome?.steps ?? []}/>
-      </Stack> : !loading && <Text>Refresh Sync to load your projects and bots.</Text>)}
+      </Stack> : !loading && <Text>Refresh to load your projects and bots.</Text>)}
+      {(current === 'sync' || current === 'restore') && <Button size="sm" icon="refresh" disabled={loading}
+        onPress={() => run(async () => {
+          await Promise.all([checkBot(), refresh()])
+        })}>Refresh</Button>}
       {current === 'settings' && <Stack>
         {fields && <SettingsForm fields={fields} disabled={loading || latest?.status === 'running'}
           change={patch => {

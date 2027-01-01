@@ -216,12 +216,15 @@ export function resetShare() {
 
 export const overwriteLocal = atom(false)
 
-function backupSlug(status: StatusSnapshot, bot: LocalBotSummary) {
+function backupMatch(status: StatusSnapshot, bot: LocalBotSummary) {
   const saved = status.bots.filter(item => item.slug !== null)
   const bound = saved.filter(item => item.orcaId === bot.orcaBotId)
-  if (bound.length) return bound.length === 1 ? bound[0].slug : null
-  const named = saved.filter(item => item.name.toLowerCase() === bot.name.toLowerCase())
-  return named.length === 1 && !named[0].orcaId ? named[0].slug : null
+  const matches = bound.length ? bound : saved.filter(item => item.name.toLowerCase() === bot.name.toLowerCase())
+  const match = matches.length === 1 ? matches[0] : null
+  return {
+    slug: match && (!match.orcaId || match.orcaId === bot.orcaBotId) ? match.slug : null,
+    ambiguous: matches.length > 1
+  }
 }
 
 function restoreRequest(slug: string, overwrite = false): PlanRequest {
@@ -233,8 +236,10 @@ export function RestoreBot({ status, bot, disabled, start }: {
   status: StatusSnapshot; bot: LocalBotSummary | null; disabled: boolean
   start: (request: PlanRequest) => void
 }) {
-  const slug = bot && backupSlug(status, bot)
+  const match = bot && backupMatch(status, bot)
+  const slug = match?.slug
   const name = bot && short(bot.name, 200)
+  if (match?.ambiguous) return <Text>{'More than one saved backup matches ' + name + '.'}</Text>
   if (!slug) {
     const saved = status.bots.filter(item => item.slug !== null)
     return <Stack>
@@ -284,7 +289,7 @@ export function SyncBot({ status, bot, disabled, blocked, start, settings }: {
   const selected = options.find(option => option.value === draft.projectId) ?? options[0]
   const project = projects.find(item => item.orcaRepoId === selected?.value)
   const saved = status.bots.find(item => item.orcaId === bot.orcaBotId && item.slug)
-  const restoreSlug = backupSlug(status, bot)
+  const restoreSlug = backupMatch(status, bot).slug
   const canOverwrite = !saved || saved.source?.kind === 'private'
   const slug = project ? draft.slug ?? bot.suggestedSlug : saved?.slug ?? bot.suggestedSlug
   const baseRef = draft.baseRef ?? project?.baseRef ?? 'main'

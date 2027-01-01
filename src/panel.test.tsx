@@ -1429,11 +1429,16 @@ test('Sync and Restore use unique saved names, reject ambiguous bindings and ign
   await p.press(restoreBot)
   expect(requests.length === 2 && requests.every(r => r.kind === 'restore' && r.botSlugs.join() === 'garden' &&
     !r.overwrite), 'unique name did not resolve to the saved slug')
-  for (const bots of [[saved, { ...saved, slug: 'other' }],
-    [ready.bots[0], { ...ready.bots[0], slug: 'other' }],
-    [{ ...saved, name: 'Otto', slug: 'fern' }, { ...ready.bots[0], slug: null }]]) {
+  const ambiguous = 'More than one saved backup matches Fern.'
+  const missing = 'No backup found for Fern.'
+  for (const { bots, message } of [
+    { bots: [saved, { ...saved, name: 'Fern', slug: 'other' }], message: ambiguous },
+    { bots: [ready.bots[0], { ...ready.bots[0], slug: 'other' }], message: ambiguous },
+    { bots: [{ ...saved, name: 'Otto', slug: 'fern' }, { ...ready.bots[0], slug: null }], message: missing },
+    { bots: [{ ...saved, orcaId: 'another-live-bot' }], message: missing }
+  ]) {
     await p.post('status.changed', { ...ready, bots })
-    expect(!p.find(restoreBot) && p.find({ text: 'No backup found for Fern.' }), 'unsafe restore')
+    expect(!p.find(restoreBot) && p.find({ text: message }), 'expected ' + message + ' in ' + JSON.stringify(p.tree()))
     await p.select(tabs, 'sync')
     expect(p.find(restoreBot)?.disabled, 'unsafe quick restore')
     await p.select(tabs, 'restore')
@@ -1486,5 +1491,41 @@ test('Restore hides the old bot and disables actions during a workspace lookup',
   resume()
   await pending
   expect(p.find({ text: 'No backup found for Otto.' }), 'new focus not shown')
+  clean(p)
+})
+
+test('Restore refreshes stale bindings for a recreated bot and targets its new ID', async () => {
+  const recreated = { ...fern, workspaceId: 'B', bot: { ...fern.bot, orcaBotId: 'new-fern' } }
+  let reads = 0
+  let target = ''
+  const p = await open('restore-ready', {
+    'bot.current': ({ workspaceId }) => ok(workspaceId === 'B' ? recreated : fern),
+    'status.get': () => ++reads === 1 ? ok({ ...ready, localBots: [fern.bot] })
+      : ok({ ...ready, localBots: [recreated.bot], bots: [{ ...ready.bots[0], orcaId: null }] }),
+    'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
+      if (request.kind === 'restore') target = [workspaceId, orcaBotId, ...request.botSlugs].join('/')
+      return ok(running)
+    }
+  })
+  await workspace(p, 'B')
+  expect(reads === 2 && p.find(restoreBot), 'stale binding blocked the recreated bot')
+  await p.setVisible(false)
+  await p.setVisible(true)
+  expect(reads === 2, 'known bot triggered another status refresh')
+  await p.press(restoreBot)
+  expect(target === 'B/new-fern/fern', 'restore targeted the deleted bot')
+  clean(p)
+})
+
+test('Restore Refresh rechecks both focus and backup without leaving the tab', async () => {
+  let reads = 0
+  let checks = 0
+  const p = await open('restore-ready', {
+    'bot.current': () => { checks++; return ok(fern) },
+    'status.get': () => ++reads === 1 ? ok({ ...ready, bots: [] }) : ok(ready)
+  })
+  expect(p.find({ text: 'No backup found for Fern.' }), 'unexpected initial match')
+  await p.press(button('Refresh'))
+  expect(reads === 2 && checks === 2 && p.valueOf(tabs) === 'restore' && p.find(restoreBot), 'refresh failed')
   clean(p)
 })

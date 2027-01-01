@@ -198,7 +198,7 @@ test('public and unknown repositories block saves and restores', async () => {
     const p = await open('ready', {
       'repo.checkVisibility': ok({ visibility, detail: null, checkedAt: 1 })
     })
-    expect(p.find(save)?.disabled && p.find(restoreBot)?.disabled && p.find(attention), 'private actions enabled')
+    expect(p.find(save)?.disabled && !p.find(restoreBot) && p.find(attention), 'private actions enabled')
     await p.select(tabs, 'restore')
     expect(!p.find(projects) && !p.find(restoreBot), 'restore enabled')
     clean(p)
@@ -278,12 +278,13 @@ test('a finished job shows its changes, warnings and steps with credentials hidd
   const q = await open('save-up-to-date')
   expect(q.find({ label: 'Fern · Save complete' }) && q.find({ text: 'Everything is already up to date.' }) &&
     !q.find({ type: 'Callout' }), 'no-op not explained')
-  await q.post('job.changed', succeeded({}, { publications: [
+  await q.post('job.changed', succeeded({}, { kind: 'save', publications: [
     { botSlug: 'fern', branch: 'menagerie/fern-abcdef', commit: 'f'.repeat(40), prUrl: null }] }))
   expect(q.find({ text: /Open a pull request from menagerie\/fern-abcdef/ }), 'missing branch fallback')
   // Jobs saved by v0.3.0 have no outcome.
   const { outcome, ...old } = running
   await q.post('job.changed', { ...old, status: 'succeeded', finishedAt: 1, progress: null })
+  await q.select(tabs, 'restore')
   expect(q.find({ label: 'Restore complete' }), 'old job not shown')
   clean(q)
 })
@@ -369,10 +370,10 @@ test('two quick clicks start only one job', async () => {
   const first = p.press(save)
   await calling
   await new Promise<void>(resolve => setImmediate(resolve))
-  expect(p.find(save)?.disabled && p.find(restoreBot)?.disabled, 'actions enabled while starting')
+  expect(p.find(save)?.disabled && !p.find(restoreBot), 'actions enabled while starting')
   answer()
   await first
-  expect(calls === 1 && p.find({ label: 'Save in progress' }) && p.find(save)?.disabled && p.find(restoreBot)?.disabled,
+  expect(calls === 1 && p.find({ label: 'Save in progress' }) && p.find(save)?.disabled && !p.find(restoreBot),
     'actions enabled while running')
   clean(p)
 })
@@ -460,7 +461,7 @@ test('plain URL and sign-in errors remain readable while credential values stay 
     'status.get': ok({ ...ready,
       settingsIssues: [{ path: '$.privateRepoUrl', message: url }],
       configIssues: [{ path: '$.projects[0].repoUrl', message: 'token=keep-this-hidden' }],
-      job: { ...running, status: 'failed', finishedAt: Date.now(),
+      job: { ...running, kind: 'connect', status: 'failed', finishedAt: Date.now(),
         error: { code: 'git_failed', message: git, retryable: true } }
     })
   })
@@ -509,7 +510,7 @@ test('connection reuses verification and switches to a new URL safely', async ()
   expect(urls.length === 1 && p.find(save)?.disabled === false, 'connection lost verification')
   const url = 'https://git.example.com/me/other.git'
   await p.post('status.changed', { ...ready, repo: { ...ready.repo!, url } })
-  expect(urls.length === 2 && urls[1] === url && p.find(restoreBot)?.disabled === false, 'new URL unchecked')
+  expect(urls.length === 2 && urls[1] === url && p.find(save)?.disabled === false && !p.find(restoreBot), 'new URL unchecked')
   clean(p)
 })
 
@@ -844,7 +845,7 @@ test('first save uses focused bot defaults in empty and generated-only private r
         return ok({ ...running, kind: request.kind })
       }
     })
-    expect(p.find(restoreBot)?.disabled && p.find({ text: /Orca defaults/ }), 'first save state')
+    expect(!p.find(restoreBot) && p.find({ text: /Orca defaults/ }), 'first save state')
     await p.press(save)
     const [request] = requests
     expect(request.kind === 'save' && !request.projects.length && request.bots.length === 1 &&
@@ -858,9 +859,12 @@ test('first save uses focused bot defaults in empty and generated-only private r
 test('single restore uses the saved slug and shows worker focus changes verbatim', async () => {
   const message = 'Selected bot changed. Open the bot in Orca and try again.'
   let calls = 0
-  const p = await open('ready', {
+  const p = await open('restore-ready', {
     'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
-    'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: 'original' }] }),
+    'status.get': ok({ ...ready, bots: [
+      { ...ready.bots[0], slug: 'original' },
+      { ...ready.bots[0], name: 'Otto', orcaId: 'b2', slug: 'otto' }
+    ] }),
     'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
       if (++calls > 1) return ok({ ...running, kind: request.kind })
       expect(workspaceId === 'A' && orcaBotId === 'b1' && request.kind === 'restore' &&
@@ -871,14 +875,14 @@ test('single restore uses the saved slug and shows worker focus changes verbatim
   await p.press(restoreBot)
   expect(p.find({ text: message }) && !p.find({ type: 'Progress' }), 'lost focus message')
   await workspace(p, 'B')
-  expect(p.find(button('Save Otto')) && p.find({ text: message }), 'trailing event erased the focus message')
+  expect(p.find(button('Restore Otto')) && p.find({ text: message }), 'trailing event erased the focus message')
   await workspace(p, 'A')
-  expect(p.find(save) && !p.find({ text: message }), 'focus message survived a second switch')
+  expect(p.find(restoreBot) && !p.find({ text: message }), 'focus message survived a second switch')
   calls = 0
   await p.press(restoreBot)
   await workspace(p, 'B')
   expect(p.find({ text: message }), 'trailing event erased the second message')
-  await p.press(button('Save Otto'))
+  await p.press(button('Restore Otto'))
   expect(calls === 2 && !p.find({ text: message }), 'focus message survived the next action')
   clean(p)
 })
@@ -1011,7 +1015,7 @@ test('Check setup refreshes status and keeps connection and changes visible if d
   await p.press(button('Check setup'))
   expect(reads === 3 && checks === 2 && p.find({ text: 'System checks' }) && p.find(button('Re-check')), 'no report')
   await p.select(tabs, 'sync')
-  expect(p.find(attention) && p.find(save)?.disabled && p.find(restoreBot)?.disabled, 'config issue ignored')
+  expect(p.find(attention) && p.find(save)?.disabled && !p.find(restoreBot), 'config issue ignored')
   clean(p)
 })
 
@@ -1166,7 +1170,7 @@ test('Sync Overwrite backup copy is one-shot, warns, resets on save, project swi
   expect(!p.valueOf(overwriteSwitch) && p.find(save) && !p.find({ text: /Other bots in the backup are untouched/ }),
     'overwrite not off by default')
   await p.toggle(overwriteSwitch)
-  expect(p.find(overwriteButton) && p.find(restoreBot) &&
+  expect(p.find(overwriteButton) && !p.find(restoreBot) &&
     p.find({ text: /Replaces this bot's instructions, skills, and memory in your private backup with this computer's copy\. Other bots in the backup are untouched\./ }),
     'overwrite warning or button label missing')
   await p.press(overwriteButton)
@@ -1414,10 +1418,10 @@ test('Restore resets overwrite on tab, workspace, slug, snapshot and repo change
   clean(p)
 })
 
-test('Sync and Restore use unique saved names, reject ambiguous bindings and ignore suggested slugs', async () => {
+test('Restore uses unique saved names, rejects ambiguous bindings and ignores suggested slugs', async () => {
   const saved = { ...restore.bots[0], name: 'FERN', slug: 'garden' }
   const requests: PlanRequest[] = []
-  const p = await open('ready', {
+  const p = await open('restore-ready', {
     'status.get': ok({ ...ready, bots: [saved] }),
     'job.runForBot': ({ request }) => {
       requests.push(request)
@@ -1425,10 +1429,8 @@ test('Sync and Restore use unique saved names, reject ambiguous bindings and ign
     }
   })
   await p.press(restoreBot)
-  await p.select(tabs, 'restore')
-  await p.press(restoreBot)
-  expect(requests.length === 2 && requests.every(r => r.kind === 'restore' && r.botSlugs.join() === 'garden' &&
-    !r.overwrite), 'unique name did not resolve to the saved slug')
+  expect(requests.length === 1 && requests[0].kind === 'restore' && requests[0].botSlugs.join() === 'garden' &&
+    !requests[0].overwrite, 'unique name did not resolve to the saved slug')
   const ambiguous = 'More than one saved backup matches Fern.'
   const missing = 'No backup found for Fern.'
   for (const { bots, message } of [
@@ -1440,7 +1442,7 @@ test('Sync and Restore use unique saved names, reject ambiguous bindings and ign
     await p.post('status.changed', { ...ready, bots })
     expect(!p.find(restoreBot) && p.find({ text: message }), 'expected ' + message + ' in ' + JSON.stringify(p.tree()))
     await p.select(tabs, 'sync')
-    expect(p.find(restoreBot)?.disabled, 'unsafe quick restore')
+    expect(!p.find(restoreBot), 'restore button shown on Sync')
     await p.select(tabs, 'restore')
   }
   clean(p)
@@ -1527,5 +1529,162 @@ test('Restore Refresh rechecks both focus and backup without leaving the tab', a
   expect(p.find({ text: 'No backup found for Fern.' }), 'unexpected initial match')
   await p.press(button('Refresh'))
   expect(reads === 2 && checks === 2 && p.valueOf(tabs) === 'restore' && p.find(restoreBot), 'refresh failed')
+  clean(p)
+})
+
+type TreeNode = { type?: string; text?: string; props?: Record<string, unknown>; children?: unknown[] }
+
+function nodeText(node: unknown): string {
+  if (typeof node === 'string') return node
+  if (!node || typeof node !== 'object') return ''
+  const n = node as TreeNode
+  if (typeof n.text === 'string') return n.text
+  if (typeof n.props?.text === 'string') return n.props.text
+  if (Array.isArray(n.children)) return n.children.map(nodeText).join('')
+  return ''
+}
+
+function findRows(node: unknown, out: TreeNode[] = []): TreeNode[] {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) findRows(item, out)
+    return out
+  }
+  const n = node as TreeNode
+  if (n.type === 'Row') out.push(n)
+  if (Array.isArray(n.children)) findRows(n.children, out)
+  return out
+}
+
+function hasInlineBotRow(p: TestPanel, name: string) {
+  return findRows(p.tree()).some(row => {
+    const children = (row.children ?? []) as TreeNode[]
+    return children.some(child => child.type === 'Text' && nodeText(child) === 'Bot') &&
+      children.some(child => child.type === 'Heading' && nodeText(child) === name)
+  })
+}
+
+test('Sync has no Restore button and both Sync and Restore render Bot label and name on one Row', async () => {
+  const p = await open('share-bot-connected')
+  expect(p.find(save) && !p.find(restoreBot), 'Sync should show Save without Restore')
+  expect(hasInlineBotRow(p, 'Fern'), 'Sync Bot label and name not in the same Row')
+  await p.toggle(options)
+  await p.toggle({ label: 'Overwrite backup copy' })
+  expect(p.find(button('Overwrite Fern in backup')) && !p.find(restoreBot), 'Sync Overwrite should not show Restore')
+  await p.select({ label: 'Project' }, 'p2')
+  expect(p.find(button('Share Fern')) && !p.find(restoreBot), 'Sync Share should not show Restore')
+  await p.select(tabs, 'restore')
+  expect(p.find(restoreBot) && hasInlineBotRow(p, 'Fern'), 'Restore Bot label and name not in the same Row')
+  clean(p)
+})
+
+test('job cards appear only on the tab that started the job and fall back by kind on reload', async () => {
+  let seq = 0
+  const p = await open('settings', {
+    'status.get': ok({ ...ready, repo: null }),
+    'job.run': request => ok({ ...running, id: 'job-' + ++seq, kind: request.kind }),
+    'job.runForBot': ({ request }) => ok({ ...running, id: 'job-' + ++seq, kind: request.kind })
+  })
+  // Settings: Connect
+  await p.press(button('Connect'))
+  expect(p.find({ label: 'Connection in progress' }), 'Connect job missing on Settings')
+  await p.select(tabs, 'sync')
+  expect(!p.find({ label: 'Connection in progress' }), 'Connect job leaked onto Sync')
+  await p.select(tabs, 'restore')
+  expect(!p.find({ label: 'Connection in progress' }), 'Connect job leaked onto Restore')
+  await p.select(tabs, 'settings')
+  expect(p.find({ label: 'Connection in progress' }), 'Connect job lost on Settings')
+  await p.post('job.changed', succeeded({}, { id: 'job-' + seq, kind: 'connect' }))
+  await p.post('status.changed', { ...ready, job: null })
+
+  // Settings: Advanced save (kind: 'save', but started from Settings)
+  await p.toggle(advanced)
+  await p.toggle({ label: /Bot · Fern/ })
+  await p.press(saveSelected)
+  expect(p.find({ label: 'Save in progress' }), 'Advanced save job missing on Settings')
+  await p.select(tabs, 'sync')
+  expect(!p.find({ label: 'Save in progress' }), 'Advanced save job leaked onto Sync')
+  await p.select(tabs, 'restore')
+  expect(!p.find({ label: 'Save in progress' }), 'Advanced save job leaked onto Restore')
+  await p.select(tabs, 'settings')
+  expect(p.find({ label: 'Save in progress' }), 'Advanced save job lost on Settings')
+  await p.post('job.changed', succeeded({}, { id: 'job-' + seq, kind: 'save' }))
+
+  // Sync: Save
+  await p.select(tabs, 'sync')
+  await p.press(save)
+  expect(p.find({ label: 'Save in progress' }), 'Sync save job missing on Sync')
+  await p.select(tabs, 'restore')
+  expect(!p.find({ label: 'Save in progress' }), 'Sync save job leaked onto Restore')
+  await p.select(tabs, 'settings')
+  expect(!p.find({ label: 'Save in progress' }), 'Sync save job leaked onto Settings')
+  await p.select(tabs, 'sync')
+  expect(p.find({ label: 'Save in progress' }), 'Sync save job lost on Sync')
+  await p.post('job.changed', succeeded({}, { id: 'job-' + seq, kind: 'save' }))
+
+  // Restore: Restore bot
+  await p.select(tabs, 'restore')
+  await p.press(restoreBot)
+  expect(p.find({ label: 'Restore in progress' }), 'Restore job missing on Restore')
+  await p.select(tabs, 'sync')
+  expect(!p.find({ label: 'Restore in progress' }), 'Restore job leaked onto Sync')
+  await p.select(tabs, 'settings')
+  expect(!p.find({ label: 'Restore in progress' }), 'Restore job leaked onto Settings')
+  await p.select(tabs, 'restore')
+  expect(p.find({ label: 'Restore in progress' }), 'Restore job lost on Restore')
+  clean(p)
+
+  // Persisted job fallback by kind on startup
+  const cases = [
+    { kind: 'connect' as const, owner: 'settings' as const, label: 'Connection complete' },
+    { kind: 'restore' as const, owner: 'restore' as const, label: 'Restore complete' },
+    { kind: 'import-blueprint' as const, owner: 'restore' as const, label: 'Bot blueprint import complete' },
+    { kind: 'save' as const, owner: 'sync' as const, label: 'Save complete' },
+    { kind: 'publish-blueprint' as const, owner: 'sync' as const, label: 'Bot blueprint publish complete' }
+  ]
+  for (const item of cases) {
+    const q = await open('ready', {
+      'status.get': ok({ ...ready, job: succeeded({}, { id: 'persisted-' + item.kind, kind: item.kind }) })
+    })
+    for (const tab of ['sync', 'restore', 'settings'] as const) {
+      await q.select(tabs, tab)
+      expect(Boolean(q.find({ label: item.label })) === (tab === item.owner),
+        item.kind + ' visibility wrong on ' + tab)
+    }
+    clean(q)
+  }
+})
+
+test('errors stay scoped to their originating tab across navigation while preserving stale-focus handling', async () => {
+  const settingsError = 'Settings save failed.'
+  const syncError = 'Selected bot changed. Open the bot in Orca and try again.'
+  const p = await open('settings', {
+    'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
+    'settings.save': { ok: false, error: { code: 'invalid_input', message: settingsError, retryable: false } },
+    'job.runForBot': { ok: false, error: { code: 'conflict', message: syncError, retryable: true } }
+  })
+  await p.press(button('Save settings'))
+  expect(p.find({ text: settingsError }), 'Settings error missing on Settings')
+
+  await p.select(tabs, 'sync')
+  expect(!p.find({ text: settingsError }), 'Settings error leaked onto Sync')
+  await p.press(save)
+  expect(p.find({ text: syncError }), 'Sync error missing on Sync')
+
+  await p.select(tabs, 'restore')
+  expect(!p.find({ text: settingsError }) && !p.find({ text: syncError }), 'errors leaked onto Restore')
+
+  await p.select(tabs, 'settings')
+  expect(p.find({ text: settingsError }) && !p.find({ text: syncError }), 'Settings error lost or Sync error leaked')
+
+  // Switching workspaces unwraps the Sync stale-focus error without wiping Settings' error.
+  await workspace(p, 'B')
+  expect(p.find({ text: settingsError }), 'workspace.changed wiped Settings error')
+  await p.select(tabs, 'sync')
+  expect(p.find({ text: syncError }), 'stale-focus Sync error erased on first workspace.changed')
+  await workspace(p, 'A')
+  expect(!p.find({ text: syncError }), 'Sync error survived second workspace.changed')
+  await p.select(tabs, 'settings')
+  expect(p.find({ text: settingsError }), 'Settings error lost after workspace switches')
   clean(p)
 })

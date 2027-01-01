@@ -134,6 +134,9 @@ Because Menagerie never copies logins, do these once per machine (after Git sign
 
 ## Troubleshooting
 
+- **Missing `menagerie.json` after a trial?** On **Sync**, click **Check Status** or connect if needed. Preview and approve **Save** to recreate the private repo’s index at its root. This works when the latest commit is empty or contains only Menagerie’s original, unchanged `.gitignore` and `.gitattributes`. If other files remain, including partial backups, restore the index from Git history or choose a new empty private repo.
+- **Project index missing?** Approving a blueprint share adds `.menagerie/menagerie.json` on the review branch, even if the blueprint is unchanged. Older blueprints still work without it.
+- **Restore works but Save or sharing is blocked?** Files such as `bots/<name>/memory/README.md` can look like private bot notes. Restore ignores those unrelated files. Menagerie blocks Save or publication involving that project to avoid sharing private data.
 - **Start with Check setup:** It checks Git, Orca, your settings, repo privacy and the optional backup folder. Open the **Check setup** tab, or run the command **Menagerie: Check Setup**.
 - **A shared bot does not appear?** Make sure the project is in Orca and its blueprint has been merged (accepted into the project's main branch). Update your local copy of that branch, then click **Check Status**.
 - **The backup folder shows a warning?** Menagerie found edits or a different setup there and left the folder alone. See [Back up your own setup](#1-back-up-your-own-setup-private-backup-repo).

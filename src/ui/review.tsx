@@ -69,9 +69,10 @@ export function Review({ value, busy, apply, back, savedBots }: {
       <Text>Into this project, on branch {request.baseRef}:</Text>
       <Code block>{request.projectRepoUrl}</Code>
       <Text>Files to publish: SOUL.md (instructions), bot.json (settings) and the skills folder.</Text>
-      <Text>{request.bot.manifest
-        ? 'The settings name ' + short(request.bot.manifest.agent, 200) + ' as the agent. Model, effort, work choices and tools are left at Orca’s defaults, even if the project already shares other choices for this bot.'
-        : 'Settings and tools the project already shares for this bot stay the same.'}</Text>
+      {!request.bot.replaceSettings && <Text>If the project already shares this bot, its settings and tools stay the same.</Text>}
+      {request.bot.manifest && <Text>{request.bot.replaceSettings ? 'The settings name ' : 'For a new bot, the settings name '}
+        {short(request.bot.manifest.agent, 200)} as the agent and leave the model, effort, work choices and tools at Orca’s defaults.</Text>}
+      {request.bot.manifest?.purpose && <Text>Purpose: {short(request.bot.manifest.purpose)}</Text>}
       <Text>Bot memory (MEMORY.md) stays private on this computer. It is never published.</Text>
       {!plan.conflicts.length && !plan.actions.length &&
         <Text weight="semibold">The project already has this version of the bot. There is nothing to publish.</Text>}

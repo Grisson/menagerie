@@ -1934,7 +1934,11 @@ async function buildPublishBlueprintPlan(
         })
       } else {
         warnings.push(
-          `A bot blueprint already exists at ${blueprintPath} on branch "${request.baseRef}". Publishing will open a pull request to update it.`
+          `A bot blueprint already exists at ${blueprintPath} on branch "${request.baseRef}". Publishing will open a pull request to update it. ${
+            request.bot.replaceSettings && request.bot.manifest !== null
+              ? 'Its saved settings and tools will be replaced.'
+              : 'Its saved settings and tools stay the same.'
+          }`
         )
       }
     }
@@ -1953,7 +1957,9 @@ async function buildPublishBlueprintPlan(
           soulMarkdown: localFiles.soul,
           botName: draft.name || orcaBot.name
         })
-        manifest = { ...draft, purpose: resolvedPurpose }
+        // The panel cannot always know what the remote branch holds, so never reset its settings unasked.
+        const settings = remoteBp === null || request.bot.replaceSettings ? draft : remoteBp.manifest
+        manifest = { ...settings, purpose: resolvedPurpose }
       } else {
         manifest = remoteBp?.manifest ?? null
       }

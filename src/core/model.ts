@@ -198,8 +198,10 @@ export type SaveBotSelection = {
 }
 export type PublishBlueprintBot = {
   orcaBotId: string
-  /** New portable settings, or null to keep those already in the project's blueprint. */
+  /** Settings for a blueprint the project does not have yet. A typed purpose also updates an existing one. */
   manifest: BotManifestDraft | null
+  /** True only when the user chose to replace the settings and tools the project already shares. */
+  replaceSettings: boolean
 }
 export type PlanRequest =
   | { kind: 'connect' }
@@ -831,7 +833,8 @@ const planRequestCheck = byKind<PlanRequest>({
       botSlug: slug,
       bot: object<PublishBlueprintBot>({
         orcaBotId: token,
-        manifest: nullable(botManifestDraftCheck)
+        manifest: nullable(botManifestDraftCheck),
+        replaceSettings: bool
       })
     },
     (value) =>

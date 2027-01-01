@@ -1063,7 +1063,7 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
     projectRepoUrl: TEAPOT,
     baseRef: 'origin/main',
     botSlug: 'fern',
-    bot: { orcaBotId: 'fern-id', manifest: { ...manifest, purpose: null } }
+    bot: { orcaBotId: 'fern-id', manifest: { ...manifest, purpose: null }, replaceSettings: false }
   }
 
   // 2) Secrets in SOUL.md or skills or tools block publish without leaking the secret.
@@ -1138,7 +1138,7 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
     projectRepoUrl: TEAPOT,
     baseRef: 'main',
     botSlug: 'fern',
-    bot: { orcaBotId: 'sage-id', manifest: { ...manifest, name: 'Sage', purpose: null } }
+    bot: { orcaBotId: 'sage-id', manifest: { ...manifest, name: 'Sage', purpose: null }, replaceSettings: false }
   })
   assert.ok(unrelatedConflict.conflicts.some(c => /Fern.*Sage/.test(c.message)))
 
@@ -1366,4 +1366,40 @@ test('v0.2.1 review E2E: cross-project workspace slug switch (Otto -> Sage) is b
   assert.equal(crossBranchBlocked.actions.length, 0)
   assert.ok(crossBranchBlocked.conflicts.some(item => /otto.*otto-alt/.test(item.message)), JSON.stringify(crossBranchBlocked.conflicts))
   assert.deepEqual(fingerprint(ottoFolder), beforeBranchSwitch)
+})
+
+test('v0.2.1: an import saved by v0.2.0 still owns its bot when another branch is imported', async t => {
+  const world = createWorld(t)
+  // v0.2.0 kept one record per project and branch, under a hashed key and with no list of them.
+  const legacyKey = 'host-' + createHash('sha256')
+    .update(JSON.stringify(['import', 'github.com/acme/teapot', 'main'])).digest('hex')
+  const legacy = { [legacyKey]: {
+    localState: { schemaVersion: 1, projects: [], lastSyncedCommit: null, lastSyncedAt: null,
+      bots: [{ slug: 'otto', orcaBotId: 'otto-id', syncedDigest: null }] },
+    pendingBlueprints: {}, baseBotManifests: {}
+  } }
+  const c = await createMachine(t, world, 'c', { earlier: { bots: [], repos: [], storage: structuredClone(legacy),
+    data: join(world.root, 'c', 'data') } })
+  Object.assign(c.overrides, { privateRepoUrl: null, projectsRoot: null })
+  const folder = c.addBot({ 'SOUL.md': 'Otto on main.\n' }, { id: 'otto-id', name: 'Otto', agent: 'codex' })
+  const teapot = world.clone(TEAPOT, join(c.home, 'teapot'))
+  c.addRepo(teapot)
+  const otto = (slug: string) => ({
+    [`.menagerie/bots/${slug}/bot.json`]: JSON.stringify({ ...manifest, slug, name: 'Otto', agent: 'codex', model: null, effort: null, tools: [] }),
+    [`.menagerie/bots/${slug}/SOUL.md`]: 'Otto on main.\n'
+  })
+  world.git(teapot, 'checkout', '--quiet', '-b', 'other')
+  write(teapot, { ...otto('otto'), ...otto('otto-alt') })
+  world.git(teapot, 'add', '--all')
+  world.git(teapot, 'commit', '--quiet', '-m', 'Share Otto twice')
+
+  const before = fingerprint(folder)
+  const blocked = await c.refused({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'other', botSlug: 'otto-alt' })
+  assert.equal(blocked.actions.length, 0)
+  assert.ok(blocked.conflicts.some(item => /"otto".*"otto-alt"/.test(item.message)), JSON.stringify(blocked.conflicts))
+  assert.deepEqual(fingerprint(folder), before)
+
+  // The bot's own short name is still welcome, and the record of the other branch stays as it was.
+  await c.apply({ kind: 'import-blueprint', repoUrl: TEAPOT, baseRef: 'other', botSlug: 'otto' })
+  assert.deepEqual(c.host.data().storage[legacyKey], legacy[legacyKey])
 })

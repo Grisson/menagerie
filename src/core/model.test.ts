@@ -520,12 +520,12 @@ test('validates standalone publish-blueprint requests and jobs with optional pur
     projectRepoUrl: 'https://example.com/team/project.git',
     baseRef: 'main',
     botSlug: 'fern',
-    bot: { orcaBotId: 'bot-1', manifest: draft }
+    bot: { orcaBotId: 'bot-1', manifest: draft, replaceSettings: false }
   }
   assert.deepEqual(value(model.parsePlanRequest(request)), request)
   assert.deepEqual(
-    value(model.parsePlanRequest({ ...request, bot: { orcaBotId: 'bot-1', manifest: null } })),
-    { ...request, bot: { orcaBotId: 'bot-1', manifest: null } }
+    value(model.parsePlanRequest({ ...request, bot: { orcaBotId: 'bot-1', manifest: null, replaceSettings: false } })),
+    { ...request, bot: { orcaBotId: 'bot-1', manifest: null, replaceSettings: false } }
   )
   const job = { ...runningJob(), kind: 'publish-blueprint' as const }
   assert.deepEqual(value(model.parseJob(job)), job)
@@ -533,7 +533,7 @@ test('validates standalone publish-blueprint requests and jobs with optional pur
   rejects(
     model.parsePlanRequest({
       ...request,
-      bot: { orcaBotId: 'bot-1', manifest: { ...draft, slug: 'other' } }
+      bot: { orcaBotId: 'bot-1', manifest: { ...draft, slug: 'other' }, replaceSettings: false }
     }),
     '$.bot.manifest.slug'
   )
@@ -546,7 +546,10 @@ test('validates standalone publish-blueprint requests and jobs with optional pur
       rejects(model.parsePlanRequest({ ...request, [key]: input }), '$.' + key)
     }
   }
-  rejects(model.parsePlanRequest({ ...request, bot: { orcaBotId: '-bad', manifest: null } }), '$.bot.orcaBotId')
+  for (const replaceSettings of [undefined, null, 'true']) {
+    rejects(model.parsePlanRequest({ ...request, bot: { ...request.bot, replaceSettings } }), '$.bot.replaceSettings')
+  }
+  rejects(model.parsePlanRequest({ ...request, bot: { orcaBotId: '-bad', manifest: null, replaceSettings: false } }), '$.bot.orcaBotId')
 })
 
 test('backup folder updates are included in plan approval', async () => {

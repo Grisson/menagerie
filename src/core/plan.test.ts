@@ -13,6 +13,7 @@ import {
 import type {
   BotBlueprint,
   BotManifest,
+  BotManifestDraft,
   LocalState,
   MenagerieSettings,
   PrivateConfig,
@@ -2566,6 +2567,7 @@ test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and p
     botSlug: 'fern',
     bot: {
       orcaBotId: 'bot-fern-1',
+      replaceSettings: false,
       manifest: {
         ...fernManifest(),
         purpose: null
@@ -2671,6 +2673,7 @@ test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and p
         ...basePublishRequest,
         bot: {
           orcaBotId: 'bot-sage-1',
+          replaceSettings: false,
           manifest: { ...fernManifest({ name: 'Sage' }), purpose: null }
         }
       },
@@ -2742,6 +2745,53 @@ test('v0.2.1: standalone publish-blueprint works with privateRepoUrl: null and p
     existingBp.manifest.purpose
   )
   assert.equal(updateSameBot.effects.workspaceBlueprints[0]!.blueprint.soul, 'New soul.\n')
+})
+
+test('v0.2.1: publishing keeps the settings a remote blueprint already has unless replaceSettings is true', async () => {
+  const local: OrcaBot = { id: 'bot-fern-1', name: 'Fern', agent: 'codex', paused: false, choices: null }
+  const remote = fernBlueprint()
+  // What the panel sends when the local checkout does not show that the branch already has Fern.
+  const defaults = { ...fernManifest({ agent: 'codex', model: null, effort: null, codeWork: null, questions: null, tools: [] }), purpose: null }
+  const publish = async (replaceSettings: boolean, manifest: BotManifestDraft | null, blueprint: BotBlueprint | null = remote) => {
+    const result = await createPlan(
+      baseInput({
+        request: {
+          kind: 'publish-blueprint', projectRepoUrl: 'https://github.com/acme/teapot.git', baseRef: 'main',
+          botSlug: 'fern', bot: { orcaBotId: local.id, manifest, replaceSettings }
+        },
+        repoStatus: null,
+        remoteConfig: null,
+        orcaBots: [local],
+        localBotFiles: {
+          [local.id]: { soul: remote.soul, memory: { index: null, files: [] },
+            skills: [...remote.skills, { path: 'skills/new/SKILL.md', encoding: 'utf8', content: 'New.\n', executable: false }] }
+        },
+        workspaceSources: {
+          fern: { baseRef: 'main', workspaceBaseRevision: COMMIT_WS, blueprint, shortId: 'pub12345' }
+        }
+      })
+    )
+    assert.deepEqual(result.plan.conflicts, [])
+    return { plan: result.plan, manifest: result.effects.workspaceBlueprints[0]!.blueprint.manifest }
+  }
+
+  const kept = await publish(false, defaults)
+  assert.deepEqual(kept.manifest, remote.manifest)
+  assert.ok(kept.plan.warnings.some((w) => /already exists.*stay the same/.test(w)))
+  assert.deepEqual((await publish(false, null)).manifest, remote.manifest)
+  assert.deepEqual((await publish(true, null)).manifest, remote.manifest)
+
+  const retitled = await publish(false, { ...defaults, purpose: 'Tends the orchids.' })
+  assert.deepEqual(retitled.manifest, { ...remote.manifest, purpose: 'Tends the orchids.' })
+
+  const replaced = await publish(true, defaults)
+  assert.deepEqual(replaced.manifest, { ...defaults, purpose: remote.manifest.purpose })
+  assert.ok(replaced.plan.warnings.some((w) => /already exists.*will be replaced/.test(w)))
+
+  // A branch without the blueprint still gets the settings from the request.
+  const created = await publish(false, defaults, null)
+  assert.equal(created.manifest.agent, 'codex')
+  assert.deepEqual(created.manifest.tools, [])
 })
 
 test('v0.2.1: save slug collision guard blocks unrelated bots (even with identical SOUL.md or destination switch) while preserving same-bot and B2 recreated same-name updates', async () => {

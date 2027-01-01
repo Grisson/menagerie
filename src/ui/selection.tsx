@@ -1,6 +1,5 @@
 import { atom, Button, Card, Checkbox, Heading, Input, read, Select, Stack, Switch, Text, update } from 'orca'
 import { hasCredential, parseBinding, parseSlug, repoPaths, type BotTool, type BotManifest, type PlanRequest } from '../core/model.ts'
-import { remotesEqual } from '../core/remotes.ts'
 import type { ItemStatus, StatusSnapshot } from '../protocol.ts'
 import { Paged, short, stateLabel } from './common.tsx'
 
@@ -176,19 +175,17 @@ function sharing(status: StatusSnapshot) {
   if (!bot || !project) return null
   const slug = draft.slug ?? bot.suggestedSlug
   const baseRef = draft.baseRef ?? project.baseRef ?? 'main'
-  const existing = status.projectBlueprints.some(item => item.botSlug === slug && item.baseRef === baseRef.trim() &&
-    item.botName.toLowerCase() === bot.name.toLowerCase() && remotesEqual(item.repoUrl, project.repoUrl))
-  return { draft, bot, project, slug, baseRef, existing }
+  return { draft, bot, project, slug, baseRef }
 }
 
 export function publishRequest(status: StatusSnapshot): Extract<PlanRequest, { kind: 'publish-blueprint' }> | null {
   const form = sharing(status)
   if (!form) return null
-  const { draft, bot, project, slug, baseRef, existing } = form
+  const { draft, bot, project, slug, baseRef } = form
   return {
     kind: 'publish-blueprint', projectRepoUrl: project.repoUrl, baseRef: baseRef.trim(), botSlug: slug,
-    // Settings the project already shares are kept unless the user asks to replace them.
-    bot: { orcaBotId: bot.orcaBotId, manifest: existing && !draft.replace ? null : {
+    // The worker checks the online branch and keeps settings it already shares unless replaceSettings is true.
+    bot: { orcaBotId: bot.orcaBotId, replaceSettings: draft.replace, manifest: {
       schemaVersion: 1, slug, name: bot.name, agent: bot.agent, purpose: draft.purpose.trim() || null,
       model: null, effort: null, codeWork: null, questions: null, tools: []
     } }
@@ -224,15 +221,12 @@ export function ShareBot({ status, disabled, preview }: {
         <Input label="Short name" maxLength={64} value={form.slug} invalid={!validSlug}
           onChange={slug => change({ slug, replace: false })}/>
         {!validSlug && <Text tone="warning">Use lowercase letters, numbers and single hyphens.</Text>}
-        {form.existing && <Stack>
-          <Text>This project already shares {short(form.bot.name, 200)}. Its saved settings and tools stay the same.</Text>
-          <Switch label="Replace saved settings" checked={draft.replace} onChange={replace => change({ replace })}/>
-        </Stack>}
-        {(!form.existing || draft.replace) && <Stack>
-          {form.existing && <Text tone="warning">This resets the shared model, effort, work choices and tools.</Text>}
-          <Input label="Purpose (optional)" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
-          <Text muted>Leave it blank and Menagerie fills it in from SOUL.md, or from the bot’s name.</Text>
-        </Stack>}
+        <Input label="Purpose (optional)" maxLength={2000} value={draft.purpose} onChange={purpose => change({ purpose })}/>
+        <Text muted>Leave it blank to keep the purpose already shared. For a new bot, Menagerie fills it in from SOUL.md, or from the bot’s name.</Text>
+        <Switch label="Replace saved settings" checked={draft.replace} onChange={replace => change({ replace })}/>
+        {draft.replace
+          ? <Text tone="warning">If the project already shares this bot, its agent becomes {short(form.bot.agent, 200)}. Its model, effort, work choices and tools are reset.</Text>
+          : <Text muted>If the project already shares this bot, its settings and tools stay the same.</Text>}
       </Stack>}
       <Button icon="upload" disabled={disabled || !form || !validSlug || !form.baseRef.trim()}
         onPress={preview}>Preview publish</Button>

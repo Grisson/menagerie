@@ -581,25 +581,29 @@ test('publishing ignores private repository privacy and keeps the form after Bac
   clean(p)
 })
 
-test('updating a bot the project already shares keeps its settings unless asked', async () => {
+test('shared settings are only replaced when the user asks, whatever the local checkout shows', async () => {
   const requests: PlanRequest[] = []
   const p = await open('share-bot', {
-    'status.get': ok({ ...sharer, projectBlueprints: [{ ...blueprint, botSlug: 'fern', botName: 'Fern' }] }),
     'plan.create': request => {
       requests.push(request)
       return ok({ plan: { ...publishPlan, request, workspacePublications: [], actions: [] }, digest })
     }
   })
+  const replace = { label: 'Replace saved settings' }
   await choose(p)
-  expect(p.find({ text: /already shares Fern/ }) && !p.find({ label: 'Purpose (optional)' }), 'existing bot not noticed')
   await p.press(button('Preview publish'))
   expect(p.find({ text: /nothing to publish/ }) && !p.find(apply), 'empty publish can be applied')
+  expect(p.find({ text: /settings and tools stay the same/ }), 'kept settings not explained')
   await p.press(button('Back'))
-  await p.toggle({ label: 'Replace saved settings' })
+  await p.toggle(replace)
   await p.press(button('Preview publish'))
-  const [kept, replaced] = requests
-  expect(kept.kind === 'publish-blueprint' && kept.bot.manifest === null, 'settings overwritten')
-  expect(replaced.kind === 'publish-blueprint' && replaced.bot.manifest?.agent === 'claude', 'settings not replaced')
+  expect(!p.find({ text: /settings and tools stay the same/ }), 'wrong promise')
+  await p.press(button('Back'))
+  await p.type({ label: 'Project branch' }, 'other', { replace: true })
+  expect(!p.valueOf(replace), 'choice carried over to another branch')
+  await p.press(button('Preview publish'))
+  const choices = requests.map(request => request.kind === 'publish-blueprint' && request.bot.replaceSettings)
+  expect(JSON.stringify(choices) === '[false,true,false]', JSON.stringify(choices))
   clean(p)
 })
 

@@ -543,9 +543,47 @@ test('status exposes localBots and localProjects without privateRepoUrl and publ
     projectRepoUrl: workspace,
     baseRef: 'main',
     botSlug: 'fern',
-    bot: { orcaBotId: 'bot1', manifest: { ...manifest, purpose: null } }
+    bot: { orcaBotId: 'bot1', manifest: { ...manifest, purpose: null }, replaceSettings: false }
   })
   assert.ok(!invalid.ok && invalid.error.code === 'invalid_input')
+})
+
+test('publishing from a stale checkout keeps the model, effort and tools already on the remote branch', async t => {
+  const { apply, overrides, worker, git, root, checkout } = await setup(t)
+  git(root, 'init', '--bare', 'project.git')
+  git(root, 'clone', workspace, checkout)
+  writeFileSync(join(checkout, 'notes'), 'initial')
+  git(checkout, 'add', 'notes')
+  git(checkout, 'commit', '-m', 'initial')
+  git(checkout, 'push', 'origin', 'main')
+
+  // Someone else shares Fern with their own settings. The local checkout never fetches it.
+  const shared: BotManifest = { ...manifest, tools: [{ kind: 'url', name: 'almanac', url: 'https://mcp.example.com/almanac' }] }
+  const other = join(root, 'other')
+  git(root, 'clone', workspace, other)
+  mkdirSync(join(other, '.menagerie/bots/fern'), { recursive: true })
+  writeFileSync(join(other, '.menagerie/bots/fern/bot.json'), JSON.stringify(shared))
+  writeFileSync(join(other, '.menagerie/bots/fern/SOUL.md'), 'Garden instructions.\n')
+  git(other, 'add', '--all')
+  git(other, 'commit', '-m', 'Share Fern')
+  git(other, 'push', 'origin', 'main')
+
+  Object.assign(overrides, { privateRepoUrl: null, projectsRoot: null })
+  assert.deepEqual(value(await worker.request('status.get')).projectBlueprints, [])
+  const defaults = { ...manifest, purpose: null, model: null, effort: null, questions: null, codeWork: null, tools: [] }
+  const publish = (replaceSettings: boolean): PlanRequest => ({ kind: 'publish-blueprint', projectRepoUrl: workspace,
+    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest: defaults, replaceSettings } })
+  const published = (branch: string) =>
+    JSON.parse(git(join(root, 'project.git'), 'show', branch + ':.menagerie/bots/fern/bot.json'))
+
+  const same = value(await worker.request('plan.create', publish(false)))
+  assert.deepEqual([same.plan.conflicts, same.plan.actions], [[], []], 'nothing differs, so nothing is published')
+  mkdirSync(join(root, 'bots/local/skills/watering'), { recursive: true })
+  writeFileSync(join(root, 'bots/local/skills/watering/SKILL.md'), 'Water the driest plant first.\n')
+  const kept = await apply(publish(false))
+  assert.deepEqual(published(kept.publications[0].branch), shared)
+  const replaced = await apply(publish(true))
+  assert.deepEqual(published(replaced.publications[0].branch), { ...defaults, purpose: manifest.purpose })
 })
 
 test('setBotLaunch failure redacts secret-shaped model values in JobRecord and logs', async t => {

@@ -1,8 +1,8 @@
 import { settings } from 'orca'
 import { mockHost, mount, test, type MockRequests, type TestPanel } from 'orca/testing'
 import * as panel from './panel.tsx'
-import scenarios, { blueprint, contributor, digest, dirtyFolder, fern, folderPlan, importPlan, ok, plan,
-  publishPlan, ready, restore, running, sharer } from './panel.check.ts'
+import scenarios, { blocked, blueprint, contributor, dirtyFolder, fern, ok, ready, restore, running, sharer,
+  succeeded } from './panel.check.ts'
 import type { MenagerieSettings, PlanRequest } from './core/model.ts'
 import type { BackupFolderState } from './protocol.ts'
 
@@ -14,6 +14,7 @@ function expect(condition: unknown, detail: string) {
 }
 
 function clean(p: TestPanel) {
+  expect(!/I approve|I trust|Apply changes|Preview/.test(JSON.stringify(p.tree())), 'approval step shown')
   const issues = [...p.warnings, ...p.errors, ...p.refusals]
   expect(!issues.length, JSON.stringify(issues))
   p.unmount()
@@ -28,9 +29,9 @@ function open(name: keyof typeof scenarios = 'ready', overrides: MockRequests = 
 
 const button = (text: string) => ({ type: 'Button', text })
 const tabs = { type: 'Tabs' }
-const approve = { label: 'I approve these changes' }
-const trust = { label: /I trust these bot/ }
-const apply = button('Apply changes')
+const restoreSelected = button('Restore selected')
+const saveSelected = button('Save selected')
+const importOtto = button('Import Otto')
 const setupLink = button('Set up private backup · Open Settings')
 const attention = button('Setup needs attention · Open Settings')
 const save = button('Save Fern')
@@ -41,7 +42,7 @@ const advanced = { type: 'Collapsible', label: 'Advanced save' }
 const repoField = { label: 'Private backup repo URL' }
 const cloneField = { label: 'Folder for cloned projects' }
 
-test('fresh setup shows unconfigured notice on Sync, configures in Settings and previews connection in Settings', async () => {
+test('fresh setup shows unconfigured notice on Sync, configures in Settings and connects in one click', async () => {
   let kind = ''
   let reads = 0
   const saves: MenagerieSettings[] = []
@@ -54,16 +55,16 @@ test('fresh setup shows unconfigured notice on Sync, configures in Settings and 
       saves.push(input)
       return ok(input)
     },
-    'plan.create': request => {
+    'job.run': request => {
       kind = request.kind
-      return ok({ plan: { ...plan, request }, digest })
+      return ok({ ...running, kind: request.kind })
     }
   })
   expect(p.find(setupLink), 'missing unconfigured notice')
   expect(!p.find(repoField) && !p.find({ label: 'Backup folder location' }) && !p.find(button('Save settings')),
     'inline backup configuration shown on Sync')
-  expect(!p.find(button('Preview connection')), 'preview connection shown before configuring URL')
-  expect(p.find(button('Share Fern')) && !p.find(button('Preview import')), 'sharing hidden')
+  expect(!p.find(button('Connect')), 'connection offered before configuring URL')
+  expect(p.find(button('Share Fern')) && !p.find(importOtto), 'sharing hidden')
   await p.press(setupLink)
   expect(p.valueOf(tabs) === 'settings' && p.find(repoField) && p.find({ label: 'Backup folder location' }) &&
     p.find({ label: 'Orca CLI path' }), 'Settings fields missing after Open Settings')
@@ -78,8 +79,10 @@ test('fresh setup shows unconfigured notice on Sync, configures in Settings and 
     'configured Sync state not updated')
   await p.press(button('Finish setup'))
   expect(p.find({ text: ready.repo!.url }), 'configured URL missing')
-  await p.press(button('Preview connection'))
-  expect(kind === 'connect' && p.find(apply)?.disabled, 'connection should require review')
+  expect(p.find({ text: /Use a private repository.*Connecting or saving confirms that it is/ }), 'missing privacy note')
+  await p.press(button('Connect'))
+  expect(kind === 'connect' && p.find({ label: 'Connection in progress' }) && p.valueOf(tabs) === 'settings' &&
+    p.find(button('Connect'))?.disabled, 'connection not started in place')
   clean(p)
 })
 
@@ -129,7 +132,7 @@ test('clearing the backup repo URL in Settings returns Sync to unconfigured whil
     currentSettings.orcaCliPath === '/usr/local/bin/orca-ide', 'other Settings fields not preserved')
   await p.select(tabs, 'sync')
   expect(p.find(setupLink) &&
-    !p.find(button('Preview connection')) && !p.find(repoField), 'Sync did not return to unconfigured notice')
+    !p.find(button('Connect')) && !p.find(repoField), 'Sync did not return to unconfigured notice')
   await p.select({ label: 'Project' }, 'p2')
   expect(p.find(button('Share Fern'))?.disabled === false, 'standalone share selectors broken')
   clean(p)
@@ -156,23 +159,25 @@ test('Settings keeps invalid input masked for correction and blocks saving durin
 test('Restore asks for a folder only for selected missing projects', async () => {
   const requests: PlanRequest[] = []
   const p = await open('restore-missing', {
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ plan, digest })
+      return ok(running)
     }
   })
-  expect(p.find(cloneField) && p.find(button('Preview Restore'))?.disabled, 'folder required')
+  expect(p.find(cloneField) && p.find(restoreSelected)?.disabled, 'folder required')
   await p.type(cloneField, '  ')
-  expect(p.find(button('Preview Restore'))?.disabled, 'blank folder accepted')
-  await p.type(cloneField, '~/Code ')
-  await p.press(button('Preview Restore'))
+  expect(p.find(restoreSelected)?.disabled, 'blank folder accepted')
+  await p.type(cloneField, 'Code', { replace: true })
+  await p.press(restoreSelected)
+  expect(!requests.length && p.find({ text: /Enter a full path/ }), 'relative folder sent')
+  await p.type(cloneField, '~/Code ', { replace: true })
+  await p.press(restoreSelected)
   const request = requests[0]
   expect(request.kind === 'restore' && request.cloneRoot === '~/Code' &&
     request.projectSlugs[0] === 'teapot', 'wrong clone destination')
-  await p.press(button('Back'))
   await p.post('status.changed', ready)
-  expect(!p.find(cloneField) && p.find(button('Preview Restore'))?.disabled === false, 'existing project blocked')
-  await p.press(button('Preview Restore'))
+  expect(!p.find(cloneField) && p.find(restoreSelected)?.disabled === false, 'existing project blocked')
+  await p.press(restoreSelected)
   expect(requests[1].kind === 'restore' && requests[1].cloneRoot === null, 'stale clone path')
   clean(p)
 })
@@ -184,72 +189,88 @@ test('public and unknown repositories block saves and restores', async () => {
     })
     expect(p.find(save)?.disabled && p.find(restoreBot)?.disabled && p.find(attention), 'private actions enabled')
     await p.select(tabs, 'restore')
-    expect(!p.find(button('Preview Restore')), 'restore enabled')
+    expect(!p.find(restoreSelected), 'restore enabled')
     clean(p)
   }
 })
 
-test('restore honors clone selection and requires two fresh approvals for each digest', async () => {
-  const starts: string[] = []
+test('restore honors clone selection, starts once in place and keeps its manual steps after a reload', async () => {
   const requests: PlanRequest[] = []
-  const second = 'sha256:' + 'd'.repeat(64)
   const p = await open('ready', {
     'status.get': ok(restore),
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ plan, digest: requests.length === 1 ? digest : second })
-    },
-    'job.start': input => {
-      starts.push(input.planDigest)
       return ok(running)
     }
   })
   await p.select(tabs, 'restore')
   await p.toggle({ label: /Clone project/ })
   expect(!p.find(cloneField), 'folder shown for bot only')
-  await p.press(button('Preview Restore'))
-  const req = requests[0]
-  expect(req.kind === 'restore' && req.cloneRoot === null && !req.projectSlugs.length && req.botSlugs[0] === 'fern', 'wrong selection')
-  expect(p.rowsOf({ type: 'Table' }).length === 5, 'missing changes')
-  await p.toggle(approve)
-  expect(p.find(apply)?.disabled, 'trust required')
-  await p.toggle(trust)
-  await p.press(button('Back'))
-  await p.press(button('Preview Restore'))
-  expect(!p.valueOf(approve) && !p.valueOf(trust), 'approval reused')
-  await p.toggle(trust)
-  expect(p.find(apply)?.disabled, 'approval required')
-  await p.toggle(approve)
-  await p.press(apply)
-  expect(starts.length === 1 && starts[0] === second, 'wrong digest')
-  expect(p.find({ type: 'Progress' }), 'no progress')
-  await p.select(tabs, 'restore')
-  expect(p.find({ label: /Create Fern in Orca with the Claude agent/ }), 'missing bot step')
+  await p.press(restoreSelected)
+  const [req] = requests
+  expect(requests.length === 1 && req.kind === 'restore' && req.cloneRoot === null && !req.projectSlugs.length &&
+    req.botSlugs[0] === 'fern', 'wrong selection')
+  expect(p.valueOf(tabs) === 'restore' && p.find({ type: 'Progress' }) && p.find(button('Cancel')), 'no progress in place')
+  expect(!p.find(restoreSelected), 'second restore allowed while running')
+  const step = { type: 'Checkbox', label: /Create Fern in Orca with the Claude agent/ }
+  const finished = succeeded({ subject: 'Fern', steps: [{ botSlug: 'fern', summary: 'Create Fern in Orca with the Claude agent.' }] })
+  await p.post('job.changed', finished)
+  expect(p.find({ label: 'Fern · Restore complete' }) && p.find({ label: 'Your turn' }) &&
+    p.findAll(step).length === 1, 'missing bot step')
   clean(p)
+  const q = await open('restore-missing', { 'status.get': ok({ ...restore, job: finished }) })
+  expect(q.findAll(step).length === 1, 'manual step lost after a reload')
+  clean(q)
 })
 
 test('secret conflicts display only location and rule, never matching contents', async () => {
-  const p = await open('secret-blocked', {
-    'plan.create': ok({ digest, plan: { ...plan, conflicts: [
-      { path: 'bots/fern/MEMORY.md', message: 'Line 8 · Possible secret (API key) = keep-this-hidden' }
-    ] } })
-  })
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
+  const p = await open('secret-blocked', { 'status.get': ok({ ...restore, job: blocked([
+    { path: 'bots/fern/MEMORY.md', message: 'Line 8 · Possible secret (API key) = keep-this-hidden' }
+  ]) }) })
   const tree = JSON.stringify(p.tree())
   expect(tree.includes('MEMORY.md') && tree.includes('Line 8') && tree.includes('API key'), tree)
-  expect(!tree.includes('keep-this-hidden') && !p.find(apply), 'unsafe preview')
+  expect(!tree.includes('keep-this-hidden') && p.find({ text: 'Nothing was changed.' }), 'unsafe result')
   expect(p.find({ type: 'Callout' })?.props.tone === 'danger', 'missing block banner')
   clean(p)
 })
 
-test('a conflict explains both problems and prevents approval', async () => {
+test('a blocked job explains every problem and says nothing was changed', async () => {
   const p = await open('conflict')
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
+  expect(p.find({ label: 'Restore failed' }) && p.find({ text: 'Nothing was changed.' }), 'missing outcome')
   expect(p.find({ text: 'SOUL.md' }) && p.find({ text: /different repository/ }), 'missing conflict')
-  expect(!p.find(approve) && !p.find(apply), 'approval available')
+  expect(p.findAll({ type: 'Callout' }).length === 2, 'problem repeated')
   clean(p)
+})
+
+test('a job that fails partway keeps its pull requests and never claims nothing was changed', async () => {
+  const p = await open('save-failed-partway')
+  expect(p.find({ label: 'Save failed' }) && p.find({ text: 'Could not upload your backup.' }), 'missing error')
+  expect(p.find({ type: 'Link' })?.props.href === 'https://git.example.com/me/teapot/pull/3', 'pull request lost')
+  expect(!/Nothing was changed/.test(JSON.stringify(p.tree())), 'false claim')
+  clean(p)
+})
+
+test('a finished job shows its changes, warnings and steps with credentials hidden', async () => {
+  const p = await open('restore-complete')
+  expect(p.find({ text: 'Create a local copy of Teapot' }) && p.find({ text: /Backup folder left alone/ }) &&
+    p.find({ text: 'Create Fern in Orca with the Claude agent.' }), 'incomplete result')
+  const note = 'Backup folder left alone. Check it.'
+  await p.post('job.changed', succeeded({ warnings: [note, 'token=keep-this-hidden'], changes: ['token=keep-this-hidden'],
+    steps: [{ botSlug: null, summary: 'token=keep-this-hidden' }] }, { progress: { completed: 1, total: 1, message: note } }))
+  expect(p.findAll({ type: 'Text', text: note }).length === 1, 'note repeated')
+  expect(!JSON.stringify(p.tree()).includes('keep-this-hidden'), 'credential shown')
+  clean(p)
+  const q = await open('save-up-to-date')
+  expect(q.find({ label: 'Fern · Save complete' }) && q.find({ text: 'Everything is already up to date.' }) &&
+    !q.find({ type: 'Callout' }), 'no-op not explained')
+  await q.post('job.changed', succeeded({}, { publications: [
+    { botSlug: 'fern', branch: 'menagerie/fern-abcdef', commit: 'f'.repeat(40), prUrl: null }] }))
+  expect(q.find({ text: /Open a pull request from menagerie\/fern-abcdef/ }), 'missing branch fallback')
+  // Jobs saved by v0.3.0 have no outcome.
+  const { outcome, ...old } = running
+  await q.post('job.changed', { ...old, status: 'succeeded', finishedAt: 1, progress: null })
+  expect(q.find({ label: 'Restore complete' }), 'old job not shown')
+  clean(q)
 })
 
 test('setup check, checklist and status updates are reachable from sync', async () => {
@@ -267,19 +288,12 @@ test('setup check, checklist and status updates are reachable from sync', async 
   clean(p)
 })
 
-test('saving a bot blueprint previews files, branches and revision, then links to the result', async () => {
+test('saving a bot blueprint sends the chosen settings, warns inline, then links to the result', async () => {
   const requests: PlanRequest[] = []
-  const publication = {
-    projectSlug: 'teapot', botSlug: 'fern', repoUrl: 'https://git.example.com/me/teapot.git',
-    path: '.menagerie/bots/fern', baseRef: 'main', workspaceBaseRevision: 'a'.repeat(40),
-    branch: 'menagerie/fern-abcdef'
-  }
   const p = await open('ready', {
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ digest, plan: { ...plan, request, workspacePublications: [publication],
-        actions: [{ ...plan.actions[2], kind: 'publish-workspace-blueprint',
-          paths: ['bot.json', 'SOUL.md', 'skills/watering/SKILL.md'] }] } })
+      return ok({ ...running, kind: request.kind })
     }
   })
   await p.select(tabs, 'settings')
@@ -294,63 +308,88 @@ test('saving a bot blueprint previews files, branches and revision, then links t
   await p.select({ label: /questions go/ }, 'chat')
   await p.toggle({ label: /Publish a bot blueprint/ })
   await p.type({ label: 'Project short name' }, 'teapot')
-  await p.press(button('Preview Save'))
+  expect(p.find({ text: /replaces all saved settings and tools/ }), 'no replacement warning')
+  expect(p.find({ text: /Anyone who can see it can read them. Memory stays private/ }), 'no sharing warning')
+  await p.press(saveSelected)
+  expect(p.valueOf(tabs) === 'settings' && p.find({ label: 'Save in progress' }), 'save not started in place')
   const request = requests[0]
   if (request.kind !== 'save') throw new Error('expected save')
   const { source, manifest } = request.bots[0]
   expect(request.projects[0].orcaRepoId === 'p1' && source.kind === 'workspace' &&
-    source.path === publication.path && manifest?.model === 'test' && manifest.effort === 'high' &&
+    source.path === '.menagerie/bots/fern' && manifest?.model === 'test' && manifest.effort === 'high' &&
     manifest.codeWork === 'workers' && manifest.questions === 'chat', 'wrong save request')
-  expect(JSON.stringify(p.tree()).includes('Bot settings will be replaced'), 'no replacement warning')
-  for (const field of [...Object.values(publication), 'SOUL.md']) {
-    expect(JSON.stringify(p.tree()).includes(field), 'missing ' + field)
-  }
   const prUrl = 'https://git.example.com/me/teapot/pull/1'
   await p.post('job.changed', { ...running, kind: 'save', status: 'succeeded', finishedAt: Date.now(),
-    publications: [{ botSlug: 'fern', branch: publication.branch, commit: 'f'.repeat(40), prUrl }] })
+    publications: [{ botSlug: 'fern', branch: 'menagerie/fern-abcdef', commit: 'f'.repeat(40), prUrl }] })
   expect(p.find({ type: 'Link' })?.props.href === prUrl, 'missing pull request')
   clean(p)
 })
 
-test('large previews stay paged and live job messages stay bounded', async () => {
-  const paths = Array.from({ length: 7000 }, (_, i) => 'path-' + i)
-  const p = await open('plan-review', {
-    'plan.create': ok({ digest, plan: { ...plan, actions: [{ ...plan.actions[2], paths }] } })
-  })
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
-  expect(p.rowsOf({ type: 'Table' }).length === 10, 'page too large')
+test('large job results stay paged and live job messages stay bounded', async () => {
+  const p = await open('restore-missing')
+  await p.post('job.changed', succeeded({ changes: Array.from({ length: 100 }, (_, i) => 'change-' + i) }))
+  expect(p.findAll({ text: /^change-/ }).length === 6, 'page too large')
   await p.press(button('Next'))
-  expect(p.rowsOf({ type: 'Table' })[0] === '10', 'wrong page')
+  expect(p.find({ text: 'change-6' }) && !p.find({ text: 'change-5' }), 'wrong page')
+  await p.post('job.changed', blocked(Array.from({ length: 100 }, (_, i) => ({ path: 'file-' + i, message: 'Changed.' })), {}))
+  expect(p.findAll({ type: 'Callout' }).length === 6, 'problems not paged')
   await p.post('job.changed', { ...running, progress: { completed: 1, total: null, message: 'Working'.repeat(10000) } })
   expect(p.find({ text: /Working/ }) && JSON.stringify(p.tree()).length < 16000, 'progress missing or too long')
   clean(p)
 })
 
-test('a changed repository invalidates approval before starting a job', async () => {
-  const p = await open('plan-review')
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
-  await p.toggle(approve)
-  await p.toggle(trust)
-  await p.post('status.changed', { ...restore, repo: { ...ready.repo!, headCommit: 'f'.repeat(40) } })
-  expect(!p.find(apply) && p.find({ text: /repository changed/ }), 'stale approval remained')
+test('two quick clicks start only one job', async () => {
+  let calls = 0
+  let answer!: () => void
+  let called!: () => void
+  const calling = new Promise<void>(resolve => { called = resolve })
+  const p = await open('ready', {
+    'job.runForBot': async () => {
+      calls++
+      called()
+      await new Promise<void>(resolve => { answer = resolve })
+      return ok({ ...running, kind: 'save' as const })
+    }
+  })
+  const first = p.press(save)
+  await calling
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(p.find(save)?.disabled && p.find(restoreBot)?.disabled, 'actions enabled while starting')
+  answer()
+  await first
+  expect(calls === 1 && p.find({ label: 'Save in progress' }) && p.find(save)?.disabled && p.find(restoreBot)?.disabled,
+    'actions enabled while running')
   clean(p)
 })
 
-test('a stale plan reply asks for a new preview and clears approvals', async () => {
-  const p = await open('plan-review', {
-    'job.start': { ok: false, error: { code: 'plan_stale', message: 'Something changed. Preview again.', retryable: true } }
+test('a job that finishes before its reply arrives is not shown as running again', async () => {
+  let p!: TestPanel
+  let posted = Promise.resolve()
+  p = await open('ready', {
+    'job.runForBot': async () => {
+      // Waiting for the event would wait for this reply too.
+      posted = p.post('job.changed', succeeded({ subject: 'Fern' }, { kind: 'save' }))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      return ok({ ...running, kind: 'save' as const })
+    }
+  })
+  await p.press(save)
+  await posted
+  expect(p.find({ label: 'Fern · Save complete' }) && !p.find(button('Cancel')), 'finished job shown as running')
+  clean(p)
+})
+
+test('a refused job shows its error, starts nothing and can be tried again', async () => {
+  let calls = 0
+  const message = 'A job is already running.'
+  const p = await open('restore-missing', {
+    'job.run': () => ++calls === 1 ? { ok: false, error: { code: 'job_running', message, retryable: true } } : ok(running)
   })
   await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
-  await p.toggle(trust)
-  await p.toggle(approve)
-  await p.press(apply)
-  expect(p.find({ text: /Preview again/ }) && !p.find(apply), 'stale plan still visible')
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
-  expect(!p.valueOf(trust) && !p.valueOf(approve), 'approval reused after stale reply')
+  await p.press(restoreSelected)
+  expect(p.find({ text: message }) && !p.find({ type: 'Progress' }) && p.valueOf(cloneField) === '~/Projects', 'wrong failure')
+  await p.press(restoreSelected)
+  expect(calls === 2 && !p.find({ text: message }) && p.find({ type: 'Progress' }), 'retry failed')
   clean(p)
 })
 
@@ -358,25 +397,23 @@ test('new bots require only an agent, and a blank purpose is sent as null', asyn
   const requests: PlanRequest[] = []
   const p = await open('settings', {
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null, state: 'not_saved' }] }),
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ digest, plan: { ...plan, request } })
+      return ok(succeeded({}, { kind: request.kind }))
     }
   })
   await p.toggle(advanced)
   await p.toggle({ label: /Bot · Fern/ })
-  await p.press(button('Preview Save'))
-  expect(!requests.length && p.find({ text: /Enter an agent for each bot/ }), 'invalid preview')
+  await p.press(saveSelected)
+  expect(!requests.length && p.find({ text: /Enter an agent for each bot/ }), 'invalid save sent')
   await p.type({ label: 'Agent' }, 'claude')
   await p.type({ label: 'Purpose (optional)' }, '-x')
-  await p.press(button('Preview Save'))
+  await p.press(saveSelected)
   expect(!requests.length && p.find({ text: /do not start it with a hyphen/ }), 'unsafe purpose sent')
   await p.type({ label: 'Purpose (optional)' }, '  ', { replace: true })
-  await p.press(button('Preview Save'))
-  await p.press(button('Back'))
-  await p.toggle(advanced)
+  await p.press(saveSelected)
   await p.type({ label: 'Purpose (optional)' }, ' Tend plants ', { replace: true })
-  await p.press(button('Preview Save'))
+  await p.press(saveSelected)
   const [request, typed] = requests
   expect(request.kind === 'save' && request.bots[0].source.kind === 'private' &&
     request.bots[0].manifest?.agent === 'claude' && request.bots[0].manifest.purpose === null && request.bots[0].slug === 'fern', 'wrong private save')
@@ -386,16 +423,16 @@ test('new bots require only an agent, and a blank purpose is sent as null', asyn
 
 test('restore waits for a click when reopened', async () => {
   let calls = 0
-  const p = await open('plan-review', {
-    'plan.create': () => {
+  const p = await open('restore-missing', {
+    'job.run': () => {
       calls++
-      return ok({ plan, digest })
+      return ok(running)
     }
   })
-  expect(!calls && !p.find(apply), 'automatic preview')
+  expect(!calls && !p.find({ type: 'Progress' }), 'automatic restore')
   await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
-  expect(calls === 1 && p.find(apply), 'missing requested preview')
+  await p.press(restoreSelected)
+  expect(calls === 1 && p.find({ type: 'Progress' }), 'missing requested restore')
   clean(p)
 })
 
@@ -419,13 +456,8 @@ test('plain URL and sign-in errors remain readable while credential values stay 
 })
 
 test('explicit scanner findings show only the location and rule', async () => {
-  const p = await open('plan-review', {
-    'plan.create': ok({ digest, plan: { ...plan, conflicts: [
-      { path: 'SOUL.md', message: 'secret_detected line 12 password = keep-this-hidden' }
-    ] } })
-  })
-  await p.type(cloneField, '~/Projects', { replace: true })
-  await p.press(button('Preview Restore'))
+  const p = await open('restore-missing')
+  await p.post('job.changed', blocked([{ path: 'SOUL.md', message: 'secret_detected line 12 password = keep-this-hidden' }]))
   const tree = JSON.stringify(p.tree())
   expect(tree.includes('Remove the secret') && tree.includes('Line 12') && tree.includes('password'), tree)
   expect(!tree.includes('keep-this-hidden') && !tree.includes('secret_detected'), tree)
@@ -492,9 +524,9 @@ test('saved workspace bots retain the project and leave settings and tools untou
   const requests: PlanRequest[] = []
   const p = await open('ready', {
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], source }] }),
-    'plan.createForBot': ({ request }) => {
+    'job.runForBot': ({ request }) => {
       requests.push(request)
-      return ok({ plan: { ...plan, request }, digest })
+      return ok({ ...running, kind: request.kind })
     }
   })
   await p.press(save)
@@ -510,9 +542,9 @@ test('unreported saved destinations require a deliberate choice', async () => {
   ] }) })
   await p.toggle(advanced)
   await p.toggle({ label: /Bot · Fern/ })
-  expect(p.find(button('Preview Save'))?.disabled, 'silently defaulted to private')
+  expect(p.find(saveSelected)?.disabled, 'silently defaulted to private')
   await p.press(button('Use private repository'))
-  expect(p.find(button('Preview Save'))?.disabled === false, 'cannot choose private')
+  expect(p.find(saveSelected)?.disabled === false, 'cannot choose private')
   clean(p)
 })
 
@@ -520,9 +552,9 @@ test('new bots can save URL and command tools without a replacement warning', as
   const requests: PlanRequest[] = []
   const p = await open('settings', {
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: null }] }),
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ digest, plan: { ...plan, request } })
+      return ok(succeeded({}, { kind: request.kind }))
     }
   })
   await p.toggle(advanced)
@@ -535,10 +567,10 @@ test('new bots can save URL and command tools without a replacement warning', as
   await p.press(button('Add command tool'))
   await p.type(p.findAll({ label: 'Tool name' })[1], 'calendar')
   await p.type({ label: 'Tool command' }, 'calendar --token keep-this-hidden')
-  await p.press(button('Preview Save'))
+  await p.press(saveSelected)
   expect(!requests.length, 'credential passed to worker')
   await p.type({ label: 'Tool command' }, 'calendar', { replace: true })
-  await p.press(button('Preview Save'))
+  await p.press(saveSelected)
   const request = requests[0]
   expect(request.kind === 'save' && request.bots[0].manifest?.tools.length === 2, 'tools missing')
   expect(!JSON.stringify(p.tree()).includes('will be replaced'), 'misleading warning')
@@ -569,54 +601,48 @@ test('a remembered doctor tab opens Check setup and runs the check', async () =>
   clean(p)
 })
 
-test('a contributor without a private repository can preview and approve a bot blueprint import', async () => {
+test('a contributor without a private repository imports a bot blueprint in one click', async () => {
   const requests: PlanRequest[] = []
-  const starts: string[] = []
   const p = await open('contributor-blueprints', {
     'repo.checkVisibility': () => { throw new Error('nothing to check') },
-    'plan.create': request => {
+    'job.run': request => {
       requests.push(request)
-      return ok({ plan: importPlan, digest })
-    },
-    'job.start': input => {
-      starts.push(input.planDigest)
       return ok({ ...running, kind: 'import-blueprint' as const })
     }
   })
   expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')) && !p.find(repoField),
     'missing unconfigured notice or inline form shown')
-  await p.press(button('Preview import'))
+  const tree = JSON.stringify(p.tree())
+  for (const text of [blueprint.repoUrl, ...blueprint.tools!, 'Only import from projects you trust.',
+    'instructions, skills and tool commands']) expect(tree.includes(text), 'missing ' + text)
+  await p.press(importOtto)
   expect(JSON.stringify(requests) === JSON.stringify([{ kind: 'import-blueprint', repoUrl: blueprint.repoUrl,
     baseRef: blueprint.baseRef, botSlug: blueprint.botSlug }]), 'wrong import request')
-  expect(p.find({ type: 'Heading', text: 'Review bot blueprint import' }) && !p.find({ text: 'Set up sync' }) &&
-    !p.find({ text: 'Not configured' }), 'wrong review')
-  const tree = JSON.stringify(p.tree())
-  for (const text of [blueprint.repoUrl, 'SOUL.md', 'calendar serve', 'memory stays on this computer']) {
-    expect(tree.includes(text), 'missing ' + text)
-  }
-  expect(!starts.length && p.find(apply)?.disabled, 'applied without approval')
-  await p.toggle(approve)
-  expect(p.find(apply)?.disabled, 'trust required')
-  await p.toggle(trust)
-  await p.press(apply)
-  expect(starts.length === 1 && starts[0] === digest, 'import not started')
-  expect(p.find({ label: 'Bot blueprint import in progress' }), 'missing progress')
-  await p.select(tabs, 'restore')
-  expect(p.find(button('Preview import'))?.disabled, 'second import allowed while running')
+  expect(p.valueOf(tabs) === 'restore' && p.find({ label: 'Bot blueprint import in progress' }), 'missing progress')
+  expect(p.find(importOtto)?.disabled, 'second import allowed while running')
   clean(p)
 })
 
-test('importing a bot blueprint always needs trust, even when Orca must create the bot first', async () => {
+test('import cards always show the trust note, list every tool, and keep manual steps', async () => {
+  const tools = Array.from({ length: 7 }, (_, i) => 'tool-' + i + ': run ' + i)
   const p = await open('contributor-blueprints', {
-    'plan.create': ok({ digest, plan: { ...importPlan, actions: [{ ...plan.actions[1], botSlug: 'otto' }] } })
+    'status.get': ok({ ...contributor, projectBlueprints: [{ ...blueprint, tools }] }),
+    'job.run': ok(succeeded({ subject: 'Otto', steps: [{ botSlug: 'otto', summary: 'Create Otto in Orca.' }] },
+      { kind: 'import-blueprint' }))
   })
-  await p.press(button('Preview import'))
-  await p.toggle(approve)
-  expect(p.find(trust) && p.find(apply)?.disabled, 'trust skipped')
-  await p.press(button('Back'))
-  await p.select(tabs, 'restore')
-  expect(p.find({ label: /Create Fern in Orca/ }), 'missing manual step')
+  await p.press(button('Next'))
+  expect(p.find({ text: tools[6] }), 'tool unreachable')
+  await p.press(importOtto)
+  expect(p.find({ type: 'Checkbox', label: /Create Otto in Orca/ }), 'missing manual step')
   clean(p)
+  for (const none of [undefined, []]) {
+    const { tools: _, ...bare } = blueprint
+    const q = await open('contributor-blueprints', {
+      'status.get': ok({ ...contributor, projectBlueprints: [none ? { ...bare, tools: none } : bare] })
+    })
+    expect(!q.find({ text: 'Tools it adds:' }) && q.find({ text: /Only import from projects you trust/ }), 'wrong empty tools')
+    clean(q)
+  }
 })
 
 test('hand edits in the backup folder are explained and never block Save', async () => {
@@ -626,16 +652,16 @@ test('hand edits in the backup folder are explained and never block Save', async
     })
     expect(p.find({ text: dirtyFolder.backupFolder!.path }) && p.find({ text: dirtyFolder.backupFolder!.detail }) &&
       p.find({ label: 'Your edits are left untouched' }) && p.find({ text: /git commit and then git push/ }), 'missing warning')
-    expect(!p.find(button('Preview folder update')), 'wrong folder action')
+    expect(!p.find(button('Update backup folder')) && !p.find(button('Set up backup folder')), 'wrong folder action')
     await p.select(tabs, 'sync')
     expect(p.find(attention) && p.find(save)?.disabled === false, 'wrong actions')
     clean(p)
   }
 })
 
-test('a missing or outdated backup folder can be previewed, other states cannot', async () => {
+test('a missing or outdated backup folder can be updated in one click, other states cannot', async () => {
   const expected: Record<BackupFolderState, [label: string, action: string | null]> = {
-    not_created: ['Not cloned yet', 'Preview folder setup'], behind: ['Update available', 'Preview folder update'],
+    not_created: ['Not cloned yet', 'Set up backup folder'], behind: ['Update available', 'Update backup folder'],
     up_to_date: ['Synced', null], dirty: ['Has local edits', null],
     diverged: ['Differs from online copy', null], conflict: ['Folder conflict', null]
   }
@@ -644,19 +670,19 @@ test('a missing or outdated backup folder can be previewed, other states cannot'
     let kind = ''
     const p = await open('ready', {
       'status.get': ok({ ...ready, backupFolder: { ...dirtyFolder.backupFolder!, state } }),
-      'plan.create': request => {
+      'job.run': request => {
         kind = request.kind
-        return ok({ plan: folderPlan, digest })
+        return ok({ ...running, kind: request.kind })
       }
     })
     await p.select(tabs, 'settings')
     expect(p.find({ type: 'Badge', text: label }), 'missing ' + label)
-    expect(!!p.find(button('Preview folder setup')) === (action === 'Preview folder setup') &&
-      !!p.find(button('Preview folder update')) === (action === 'Preview folder update'), 'wrong action for ' + state)
+    expect(!!p.find(button('Set up backup folder')) === (action === 'Set up backup folder') &&
+      !!p.find(button('Update backup folder')) === (action === 'Update backup folder'), 'wrong action for ' + state)
     if (action) {
+      expect(p.find({ text: /never overwrites your edits/ }) && p.find({ text: dirtyFolder.backupFolder!.path }), 'unclear folder action')
       await p.press(button(action))
-      expect(kind === 'connect' && p.find({ text: /never overwrites your edits/ }) &&
-        p.find({ text: folderPlan.actions[0].paths[0] }) && p.find(apply)?.disabled, 'unclear folder review')
+      expect(kind === 'connect' && p.find({ label: 'Connection in progress' }) && p.find(button(action))?.disabled, 'update not started')
     }
     clean(p)
   }
@@ -671,38 +697,28 @@ async function choose(p: TestPanel) {
 
 test('a bot can be published to a project without a private repository', async () => {
   const requests: PlanRequest[] = []
-  const starts: string[] = []
   const p = await open('share-bot', {
     'status.get': ok({ ...sharer, settingsIssues: [{ path: '$.backupParentDir', message: 'Choose a full path.' }] }),
     'repo.checkVisibility': () => { throw new Error('nothing to check') },
-    'plan.createForBot': ({ request, workspaceId, orcaBotId }) => {
+    'job.runForBot': ({ request, workspaceId, orcaBotId }) => {
       expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong share target')
       requests.push(request)
-      return ok({ plan: { ...publishPlan, request }, digest })
-    },
-    'job.start': input => {
-      starts.push(input.planDigest)
-      return ok({ ...running, kind: 'publish-blueprint' as const })
+      return ok({ ...running, kind: request.kind })
     }
   })
   const publish = button('Share Fern')
   expect(p.find(publish)?.disabled === false && !p.find(save), 'single workspace not selected')
+  expect(p.find({ text: /Anyone who can see this project can read.*Memory is never shared/ }), 'missing privacy note')
   await choose(p)
   expect(p.valueOf({ label: 'Short name' }) === 'fern' && p.valueOf({ label: 'Project branch' }) === 'main', 'not filled in')
   await p.type({ label: 'Short name' }, 'Fern Bot', { replace: true })
   expect(p.find(publish)?.disabled && p.find({ text: /lowercase letters/ }), 'bad short name allowed')
   await p.type({ label: 'Short name' }, 'fern', { replace: true })
   await p.press(publish)
-  expect(JSON.stringify(requests) === JSON.stringify([publishPlan.request]), JSON.stringify(requests))
-  expect(p.find({ type: 'Heading', text: 'Review bot blueprint publish' }) && !p.find({ text: 'Set up sync' }), 'wrong review')
-  const tree = JSON.stringify(p.tree())
-  for (const text of [...Object.values(publishPlan.workspacePublications[0]).filter(item => item !== 'moon-garden'),
-    'SOUL.md', 'bot.json', 'MEMORY.md', 'never published']) expect(tree.includes(text), 'missing ' + text)
-  await p.toggle(approve)
-  expect(!starts.length && p.find(apply)?.disabled, 'trust required')
-  await p.toggle(trust)
-  await p.press(apply)
-  expect(starts.length === 1 && starts[0] === digest, 'publish not started')
+  expect(JSON.stringify(requests) === JSON.stringify([{ kind: 'publish-blueprint', projectRepoUrl: blueprint.repoUrl,
+    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'b1', manifest: { schemaVersion: 1, slug: 'fern', name: 'Fern',
+      agent: 'claude', model: null, effort: null, codeWork: null, questions: null, tools: [], purpose: null },
+      replaceSettings: false } }]), JSON.stringify(requests))
   expect(p.find({ label: 'Bot blueprint publish in progress' }) && p.find(publish)?.disabled, 'second publish allowed while running')
   const prUrl = 'https://git.example.com/team/moon-garden/pull/7'
   await p.post('job.changed', { ...running, kind: 'publish-blueprint', status: 'succeeded', finishedAt: Date.now(),
@@ -711,16 +727,16 @@ test('a bot can be published to a project without a private repository', async (
   clean(p)
 })
 
-test('publishing ignores private repository privacy and keeps the form after Back', async () => {
+test('publishing ignores private repository privacy and keeps the form afterwards', async () => {
   const requests: PlanRequest[] = []
   const p = await open('share-bot-connected', {
     'status.get': ok({ ...ready, localBots: sharer.localBots,
       localProjects: [{ ...sharer.localProjects![0], baseRef: null }] }),
     'repo.checkVisibility': ok({ visibility: 'public', detail: null, checkedAt: 1 }),
-    'plan.createForBot': ({ request, workspaceId, orcaBotId }) => {
+    'job.runForBot': ({ request, workspaceId, orcaBotId }) => {
       expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong share target')
       requests.push(request)
-      return ok({ plan: { ...publishPlan, request }, digest })
+      return ok(succeeded({}, { kind: request.kind }))
     }
   })
   expect(p.find(save)?.disabled, 'save should stay blocked')
@@ -735,8 +751,6 @@ test('publishing ignores private repository privacy and keeps the form after Bac
   const [request] = requests
   expect(request.kind === 'publish-blueprint' && request.baseRef === 'develop' &&
     request.bot.manifest?.purpose === 'Tend plants', 'wrong publish request')
-  await p.press(button('Back'))
-  await p.toggle(options)
   expect(p.valueOf({ label: 'Project branch' }) === 'develop', 'form lost')
   clean(p)
 })
@@ -744,24 +758,21 @@ test('publishing ignores private repository privacy and keeps the form after Bac
 test('shared settings are only replaced when the user asks, whatever the local checkout shows', async () => {
   const requests: PlanRequest[] = []
   const p = await open('share-bot', {
-    'plan.createForBot': ({ request, workspaceId, orcaBotId }) => {
+    'job.runForBot': ({ request, workspaceId, orcaBotId }) => {
       expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong share target')
       requests.push(request)
-      return ok({ plan: { ...publishPlan, request, workspacePublications: [], actions: [] }, digest })
+      return ok(succeeded({}, { kind: request.kind, progress: { completed: 1, total: 1,
+        message: 'The project already has this version of the bot. There is nothing to publish.' } }))
     }
   })
   const replace = { label: 'Replace saved settings' }
   await choose(p)
-  await p.press(button('Share Fern'))
-  expect(p.find({ text: /nothing to publish/ }) && !p.find(apply), 'empty publish can be applied')
   expect(p.find({ text: /settings and tools stay the same/ }), 'kept settings not explained')
-  await p.press(button('Back'))
-  await p.toggle(options)
-  await p.toggle(replace)
   await p.press(button('Share Fern'))
-  expect(!p.find({ text: /settings and tools stay the same/ }), 'wrong promise')
-  await p.press(button('Back'))
-  await p.toggle(options)
+  expect(p.find({ text: /nothing to publish/ }) && !p.find({ type: 'Link' }), 'empty publish not explained')
+  await p.toggle(replace)
+  expect(!p.find({ text: /settings and tools stay the same/ }) && p.find({ text: /tools are reset/ }), 'wrong promise')
+  await p.press(button('Share Fern'))
   await p.type({ label: 'Project branch' }, 'other', { replace: true })
   expect(!p.valueOf(replace), 'choice carried over to another branch')
   await p.press(button('Share Fern'))
@@ -806,10 +817,10 @@ test('first save uses focused bot defaults in empty and generated-only private r
     const p = await open('ready', {
       'status.get': ok({ ...ready, repo: { ...ready.repo!, headCommit }, bots: [] }),
       'bot.current': ok({ ...fern, bot: { ...fern.bot, suggestedSlug: 'my-fern', agent: 'codex' } }),
-      'plan.createForBot': ({ workspaceId, orcaBotId, request }) => {
+      'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
         expect(workspaceId === 'A' && orcaBotId === 'b1', 'wrong save target')
         requests.push(request)
-        return ok({ plan: { ...plan, request }, digest })
+        return ok({ ...running, kind: request.kind })
       }
     })
     expect(p.find(restoreBot)?.disabled && p.find({ text: /Orca defaults/ }), 'first save state')
@@ -824,26 +835,30 @@ test('first save uses focused bot defaults in empty and generated-only private r
 })
 
 test('single restore uses the saved slug and shows worker focus changes verbatim', async () => {
-  const message = 'Selected bot changed since preview. Preview again.'
+  const message = 'Selected bot changed. Open the bot in Orca and try again.'
+  let calls = 0
   const p = await open('ready', {
     'bot.current': input => ok(input.workspaceId === 'B' ? otto : fern),
     'status.get': ok({ ...ready, bots: [{ ...ready.bots[0], slug: 'original' }] }),
-    'plan.createForBot': ({ workspaceId, orcaBotId, request }) => {
+    'job.runForBot': ({ workspaceId, orcaBotId, request }) => {
+      if (++calls > 1) return ok({ ...running, kind: request.kind })
       expect(workspaceId === 'A' && orcaBotId === 'b1' && request.kind === 'restore' &&
         !request.projectSlugs.length && request.botSlugs.join() === 'original' && !request.cloneRoot, 'wrong restore')
-      return ok({ plan: { ...plan, request }, digest })
-    },
-    'job.start': { ok: false, error: { code: 'plan_stale', message, retryable: true } }
+      return { ok: false, error: { code: 'conflict', message, retryable: true } }
+    }
   })
   await p.press(restoreBot)
-  await p.toggle(approve)
-  await p.toggle(trust)
-  await p.press(apply)
-  expect(p.find({ text: message }) && !p.find(apply), 'lost stale message')
+  expect(p.find({ text: message }) && !p.find({ type: 'Progress' }), 'lost focus message')
   await workspace(p, 'B')
-  expect(p.find(button('Save Otto')) && p.find({ text: message }), 'trailing event erased the stale message')
+  expect(p.find(button('Save Otto')) && p.find({ text: message }), 'trailing event erased the focus message')
   await workspace(p, 'A')
-  expect(p.find(save) && !p.find({ text: message }), 'stale message survived a second switch')
+  expect(p.find(save) && !p.find({ text: message }), 'focus message survived a second switch')
+  calls = 0
+  await p.press(restoreBot)
+  await workspace(p, 'B')
+  expect(p.find({ text: message }), 'trailing event erased the second message')
+  await p.press(button('Save Otto'))
+  expect(calls === 2 && !p.find({ text: message }), 'focus message survived the next action')
   clean(p)
 })
 
@@ -852,42 +867,43 @@ function workspace(p: TestPanel, workspaceId: string) {
   return p.emit('workspace.changed', { context: { workspaceId, branch: 'main', displayName: 'Bot', terminals: [{ id: 't' }] } })
 }
 
-test('terminal changes leave approval intact, switching bots clears it even for an identical digest', async () => {
+test('terminal changes keep the sharing form, switching bots clears it', async () => {
   let reads = 0
-  const p = await open('ready', {
+  const p = await open('share-bot', {
     'bot.current': input => {
       reads++
       return ok(input.workspaceId === 'B' ? otto : fern)
     }
   })
-  await p.press(save)
-  await p.toggle(approve)
-  await p.toggle(trust)
+  await p.toggle(options)
+  await p.type({ label: 'Purpose (optional)' }, 'Tend plants')
+  await p.toggle({ label: 'Replace saved settings' })
   await workspace(p, 'A')
-  expect(reads === 1 && p.valueOf(approve) && p.valueOf(trust), 'terminal churn reset approval')
+  expect(reads === 1 && p.valueOf({ label: 'Purpose (optional)' }) === 'Tend plants' &&
+    p.valueOf({ label: 'Replace saved settings' }), 'terminal churn reset the form')
   await workspace(p, 'B')
-  expect(!p.find(apply) && !p.find(save) && p.find(button('Save Otto')), 'wrong bot after switch')
-  await p.press(button('Save Otto'))
-  expect(!p.valueOf(approve) && !p.valueOf(trust), 'approval crossed workspaces')
-  await p.press(button('Back'))
+  expect(!p.find(button('Share Fern')) && p.find(button('Share Otto')), 'wrong bot after switch')
+  if (!p.find({ label: 'Purpose (optional)' })) await p.toggle(options)
+  expect(p.valueOf({ label: 'Purpose (optional)' }) === '' && !p.valueOf({ label: 'Replace saved settings' }),
+    'choices crossed workspaces')
   await p.setVisible(false)
   await p.setVisible(true)
   expect(reads === 3, 'missing visibility recheck')
   clean(p)
 })
 
-test('late scoped plans and bot lookups cannot replace the new workspace', async () => {
-  let resolvePlan!: () => void
+test('a late job reply still shows the running job, and late bot lookups cannot replace the new workspace', async () => {
+  let resolveJob!: () => void
   let resolveBot!: () => void
-  let planStarted!: () => void
+  let jobRequested!: () => void
   let lookupStarted!: () => void
-  const planning = new Promise<void>(resolve => { planStarted = resolve })
+  const requested = new Promise<void>(resolve => { jobRequested = resolve })
   const looking = new Promise<void>(resolve => { lookupStarted = resolve })
   const p = await open('ready', {
-    'plan.createForBot': async () => {
-      planStarted()
-      await new Promise<void>(resolve => { resolvePlan = resolve })
-      return ok({ plan, digest })
+    'job.runForBot': async () => {
+      jobRequested()
+      await new Promise<void>(resolve => { resolveJob = resolve })
+      return ok({ ...running, kind: 'save' as const })
     },
     'bot.current': async ({ workspaceId }) => {
       if (workspaceId === 'A') {
@@ -898,11 +914,12 @@ test('late scoped plans and bot lookups cannot replace the new workspace', async
     }
   })
   const pending = p.press(save)
-  await planning
+  await requested
   const switched = workspace(p, 'B')
-  resolvePlan()
+  resolveJob()
   await Promise.all([switched, pending])
-  expect(p.find(button('Save Otto')) && !p.find(apply), 'late plan displayed')
+  expect(p.find(button('Save Otto'))?.disabled && p.find({ label: 'Save in progress' }) && p.find(button('Cancel')),
+    'running job hidden after a switch')
   const back = workspace(p, 'A')
   await looking
   // Allow Orca to draw the intermediate state while the mock host is still waiting.
@@ -912,6 +929,26 @@ test('late scoped plans and bot lookups cannot replace the new workspace', async
   resolveBot()
   await Promise.all([back, again])
   expect(p.find(button('Save Otto')) && !p.find(save), 'late lookup displayed')
+  clean(p)
+})
+
+test('a focus error that arrives after the switch is shown until the next one', async () => {
+  const message = 'Selected bot changed. Open the bot in Orca and try again.'
+  let p!: TestPanel
+  let switched = Promise.resolve()
+  p = await open('ready', {
+    'bot.current': ({ workspaceId }) => ok(workspaceId === 'B' ? otto : fern),
+    'job.runForBot': async () => {
+      switched = workspace(p, 'B')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      return { ok: false, error: { code: 'conflict', message, retryable: true } }
+    }
+  })
+  await p.press(save)
+  await switched
+  expect(p.find(button('Save Otto')) && p.find({ text: message }), 'late error hidden')
+  await workspace(p, 'A')
+  expect(p.find(save) && !p.find({ text: message }), 'late error survived the next switch')
   clean(p)
 })
 
@@ -933,7 +970,7 @@ test('Check setup refreshes status and keeps connection and changes visible if d
   const p = await open('settings', {
     'repo.checkVisibility': () => {
       verified++
-      return scenarios.ready.requests['repo.checkVisibility']()
+      return scenarios.ready.requests['repo.checkVisibility']
     },
     'status.get': () => {
       reads++
@@ -972,21 +1009,21 @@ test('a missing saved source cannot silently switch the bot to private', async (
   clean(p)
 })
 
-test('configuration issues allow connection and folder previews with verified private access', async () => {
+test('configuration issues allow connecting and folder updates with verified private access', async () => {
   for (const connected of [false, true]) {
     const p = await open('settings', {
       'status.get': ok({ ...ready, repo: connected ? ready.repo : null,
         configIssues: [{ path: 'repo', message: 'Broken config' }],
         backupFolder: { ...dirtyFolder.backupFolder!, state: 'behind' } }),
-      'plan.create': request => {
-        expect(request.kind === 'connect', 'wrong preview request')
-        return ok({ plan: folderPlan, digest })
+      'job.run': request => {
+        expect(request.kind === 'connect', 'wrong request')
+        return ok({ ...running, kind: request.kind })
       }
     })
-    const action = button(connected ? 'Preview folder update' : 'Preview connection')
+    const action = button(connected ? 'Update backup folder' : 'Connect')
     expect(p.find({ text: 'Broken config' }) && p.find(action)?.disabled === false, 'connection blocked')
     await p.press(action)
-    expect(p.find(apply)?.disabled, 'connection skipped review')
+    expect(p.find({ label: 'Connection in progress' }), 'connection not started')
     clean(p)
   }
 })

@@ -8,7 +8,7 @@ import type { DoctorReport, ProjectBlueprintSummary, Reply, StatusSnapshot } fro
 import { Paged, Problem, resetPages } from './ui/common.tsx'
 import { confirmed, discard, preview, Review } from './ui/review.tsx'
 import { cloneRoot, needsDestination, publishRequest, selection, Selection, ShareBot } from './ui/selection.tsx'
-import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, SettingsForm, SetupReport } from './ui/status.tsx'
+import { BackupFolder, Blueprints, Checklist, Connection, Drift, Job, PrivateBackupNotice, SettingsForm, SetupReport } from './ui/status.tsx'
 
 // Orca remembers the open tab by its value, so values stay the same when labels change.
 const tabs = [
@@ -232,7 +232,7 @@ export default function Panel() {
     ? selection(snapshot, current) : null
   const choice = form?.request
   const fields = snapshot && { ...snapshot.settings, ...read(edits) }
-  const inlineSetup = current === 'sync' && !snapshot?.settings.privateRepoUrl
+  const configured = Boolean(snapshot?.settings.privateRepoUrl)
   return <Stack gap="md">
     <Tabs label="Menagerie" value={current} onChange={navigate}>
       {tabs.map(tab => <Tab key={tab.value} {...tab} disabled={loading}/>)}
@@ -244,13 +244,15 @@ export default function Panel() {
     {!snapshot && !loading && current !== 'sync' && current !== 'doctor' &&
       <Text>Open Sync and check status to load your projects and bots.</Text>}
     {read(saved) && <Text>Settings saved.</Text>}
-    {!value && fields && (inlineSetup || current === 'settings') &&
-      <SettingsForm fields={fields} advanced={!inlineSetup} disabled={loading || latest?.status === 'running'}
+    {!value && fields && current === 'settings' &&
+      <SettingsForm fields={fields} disabled={loading || latest?.status === 'running'}
         change={patch => {
           set(saved, false)
           set(edits, { ...read(edits), ...patch })
         }} save={() => run(() => saveSettings(fields))}/>}
-    {snapshot && (value ? !standalone : current === 'sync' && !inlineSetup) &&
+    {!value && snapshot && current === 'sync' && !configured &&
+      <PrivateBackupNotice disabled={loading} openSettings={() => navigate('settings')}/>}
+    {snapshot && (value ? !standalone : current === 'sync' && configured) &&
       <Connection status={snapshot} visibility={read(visibility)} target={read(target)}/>}
     <Paged id="issues" items={issues} render={page => page.map((issue, i) => <Problem key={i} {...issue}/>)}/>
     {value ? <Review value={value}
@@ -262,7 +264,7 @@ export default function Panel() {
           <Button icon="refresh" disabled={loading} onPress={() => run(refresh)}>Check Status</Button>
           <Button icon="wrench" disabled={loading} onPress={() => run(diagnose)}>Check setup</Button>
         </Row>
-        {snapshot && !snapshot.repo && <Button disabled={disabled}
+        {snapshot && configured && !snapshot.repo && <Button disabled={disabled}
           onPress={() => run(() => prepare({ kind: 'connect' }))}>Preview connection</Button>}
         {snapshot?.backupFolder && <BackupFolder folder={snapshot.backupFolder} disabled={disabled}
           update={snapshot.repo ? () => run(() => prepare({ kind: 'connect' })) : null}/>}
@@ -286,7 +288,8 @@ export default function Panel() {
           onPress={() => run(() => prepare(choice))}>
           {choice.kind === 'save' ? 'Preview Save' : 'Preview Restore'}
         </Button>
-      </Stack> : <Text>Open Sync to check the private connection and wait for any running job to finish.</Text>)}
+      </Stack> : !configured ? <PrivateBackupNotice disabled={loading} openSettings={() => navigate('settings')}/>
+        : <Text>Open Sync to check the private connection and wait for any running job to finish.</Text>)}
       {current === 'checklist' && snapshot && <Checklist status={snapshot} steps={read(steps)}/>}
       {current === 'doctor' && <Stack>
         <Heading>Check setup</Heading>

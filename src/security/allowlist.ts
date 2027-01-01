@@ -143,6 +143,7 @@ export function checkPath(path: string, target: AllowlistTarget): PathVerdict {
       return checkPrivatePath(path)
     case 'workspace-blueprint': {
       if (!parseSlug(target.botSlug).ok) return rejected('The bot has no valid short name.')
+      if (path === repoPaths.projectManifest) return ALLOWED
       const inside = within(path, repoPaths.workspaceBlueprint(target.botSlug))
       return inside === null
         ? ignored("This file is outside the bot blueprint folder.")

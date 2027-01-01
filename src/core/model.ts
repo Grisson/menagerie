@@ -153,6 +153,7 @@ export type PrivateConfig = {
 /** Repository-relative locations. Slugs must already be validated. */
 export const repoPaths = {
   manifest: 'menagerie.json',
+  projectManifest: '.menagerie/menagerie.json',
   project: (slug: string) => `projects/${slug}.json`,
   botBinding: (slug: string) => `bots/${slug}/binding.json`,
   /** Holds `bot.json`, `SOUL.md` and `skills/`. */
@@ -941,6 +942,10 @@ function parser<T>(check: Check<T>): (input: unknown) => ValidationResult<T> {
 
 // Each returns a fresh copy holding only known fields, or every problem found.
 export const parseManifest = parser(manifestCheck)
+export const parseProjectManifest = parser(object<{ schemaVersion: 1; kind: 'menagerie-project' }>({
+  schemaVersion: version,
+  kind: oneOf('menagerie-project')
+}))
 export const parseProject = parser(projectCheck)
 export const parseBinding = parser(bindingCheck)
 export const parseBotManifest = parser(botManifestCheck)

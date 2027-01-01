@@ -382,6 +382,29 @@ test('workspace PR goes through a managed clone and leaves the dirty checkout un
   writeFileSync(soul, 'Shared instructions.\n')
   assert.equal(value(await worker.request('status.get')).bots[0].state, 'in_sync')
   assert.match(base('fern'), /Shared instructions/)
+
+  // Restore from a project with a reformatted index and an unrelated source directory.
+  mkdirSync(join(other, 'bots/discord/memory'), { recursive: true })
+  writeFileSync(join(other, 'bots/discord/memory/store.ts'), 'export const store = {}')
+  for (const name of ['README.md', 'schema.sql', 'data.json']) {
+    writeFileSync(join(other, 'bots/discord/memory', name), 'Unrelated project data')
+  }
+  writeFileSync(join(other, '.menagerie/menagerie.json'), '{"schemaVersion":1, "kind":"menagerie-project"}\r\n')
+  writeFileSync(join(other, '.menagerie/bots/fern/SOUL.md'), 'Restore this update.\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-m', 'Update project')
+  git(other, 'push')
+  const backup = join(root, 'backup')
+  git(root, 'clone', repoUrl, backup)
+  writeFileSync(join(backup, '.gitignore'), 'cache/\n')
+  writeFileSync(join(backup, '.gitattributes'), '*.md text eol=lf\n')
+  git(backup, 'commit', '-am', 'Customize Git files')
+  git(backup, 'push')
+  const refreshed = value(await worker.request('status.get'))
+  assert.deepEqual(refreshed.configIssues, [])
+  assert.equal(refreshed.bots[0].detail, null)
+  await apply(restore)
+  assert.equal(readFileSync(soul, 'utf8'), 'Restore this update.\n')
   assert.equal(git(checkout, 'status', '--porcelain', '-b'), before)
 })
 
@@ -645,6 +668,19 @@ test('publishing from a stale checkout keeps the model, effort and tools already
   const published = (branch: string) =>
     JSON.parse(git(join(root, 'project.git'), 'show', branch + ':.menagerie/bots/fern/bot.json'))
 
+  const marker = '.menagerie/menagerie.json'
+  const initial = git(other, 'rev-parse', 'HEAD')
+  const repair = value(await worker.request('plan.create', publish(false)))
+  assert.deepEqual(repair.plan.actions.map(action => action.paths), [[marker]])
+  assert.match(repair.plan.actions[0].summary, /project index/)
+  assert.doesNotMatch(repair.plan.warnings.join(' '), /update it|will be replaced/)
+  assert.equal(git(join(root, 'project.git'), 'branch', '--format=%(refname:short)'), 'main')
+  const repaired = await apply(publish(false))
+  git(other, 'fetch', 'origin', repaired.publications[0].branch)
+  assert.equal(git(other, 'diff', '--name-only', initial, 'FETCH_HEAD'), marker)
+  assert.deepEqual(JSON.parse(git(other, 'show', 'FETCH_HEAD:' + marker)), { schemaVersion: 1, kind: 'menagerie-project' })
+  git(other, 'merge', '--ff-only', 'FETCH_HEAD')
+  git(other, 'push', 'origin', 'main')
   const same = value(await worker.request('plan.create', publish(false)))
   assert.deepEqual([same.plan.conflicts, same.plan.actions], [[], []], 'nothing differs, so nothing is published')
   mkdirSync(join(root, 'bots/local/skills/watering'), { recursive: true })
@@ -740,4 +776,45 @@ test('file-only restore keeps the same approval digest when availableAgents chan
   const job = await finish(await start(approved.digest))
   assert.equal(job.status, 'succeeded', JSON.stringify(job))
   assert.equal(readFileSync(soul, 'utf8'), 'Updated file-only soul.\n')
+})
+
+test('refresh after committed deletion waits for approved Save to recreate the index', async t => {
+  const { apply, git, root, bare, preview, worker, start, finish } = await setup(t)
+  await apply(connect)
+  await apply(save)
+  const dir = join(root, 'trial')
+  git(root, 'clone', repoUrl, dir)
+  git(dir, 'rm', '-r', 'bots', 'menagerie.json')
+  git(dir, 'commit', '-m', 'Delete trial data')
+  git(dir, 'push', 'origin', 'main')
+  const deleted = git(dir, 'rev-parse', 'HEAD')
+  assert.deepEqual(value(await worker.request('status.get')).configIssues, [])
+  const { plan, digest } = await preview(save)
+  assert.ok(plan.actions.find(action => action.kind === 'write-config')?.paths.includes('menagerie.json'))
+  assert.equal(git(bare, 'rev-parse', 'main'), deleted)
+  assert.equal((await finish(await start(digest))).status, 'succeeded')
+  assert.deepEqual(JSON.parse(git(bare, 'show', 'main:menagerie.json')), { schemaVersion: 1, kind: 'menagerie' })
+  assert.deepEqual((await preview(save)).plan.actions, [])
+})
+
+test('cannot share a blueprint to the configured private remote under an alias', async t => {
+  const { worker } = await setup(t)
+  const result = await worker.request('plan.create', { kind: 'publish-blueprint', projectRepoUrl: repoUrl.replace('.git', ''),
+    baseRef: 'main', botSlug: 'fern', bot: { orcaBotId: 'bot1', manifest, replaceSettings: false } })
+  assert.ok(!result.ok && result.error.code === 'conflict')
+})
+
+test('committed empty backup preview lists every new file before approval', async t => {
+  const { git, root, bare, apply, preview, start, finish } = await setup(t)
+  git(root, 'clone', repoUrl, 'empty')
+  const dir = join(root, 'empty')
+  git(dir, 'commit', '--allow-empty', '-m', 'Empty')
+  git(dir, 'push', 'origin', 'main')
+  const empty = git(dir, 'rev-parse', 'HEAD')
+  await apply(connect)
+  const { plan, digest } = await preview(save)
+  const paths = plan.actions.find(action => action.kind === 'write-config')!.paths
+  assert.equal(git(bare, 'rev-parse', 'main'), empty)
+  assert.equal((await finish(await start(digest))).status, 'succeeded')
+  assert.deepEqual([...paths].sort(), git(bare, 'diff', '--name-only', empty, 'main').split('\n'))
 })

@@ -32,7 +32,7 @@ const apply = button('Apply changes')
 const repoField = { label: 'Private backup repo URL' }
 const cloneField = { label: 'Folder for cloned projects' }
 
-test('fresh setup saves in Sync, refreshes status and previews before connecting', async () => {
+test('fresh setup shows unconfigured notice on Sync, configures in Settings and previews connection on Sync', async () => {
   let kind = ''
   let reads = 0
   const saves: MenagerieSettings[] = []
@@ -50,17 +50,79 @@ test('fresh setup saves in Sync, refreshes status and previews before connecting
       return ok({ plan: { ...plan, request }, digest })
     }
   })
-  expect(p.find({ text: 'Not connected' }) && p.find(repoField), 'missing setup help')
+  expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')), 'missing unconfigured notice')
+  expect(!p.find(repoField) && !p.find({ label: 'Backup folder location' }) && !p.find(button('Save settings')),
+    'inline backup configuration shown on Sync')
+  expect(!p.find(button('Preview connection')), 'preview connection shown before configuring URL')
   expect(p.find({ text: 'Share a bot in a project' }) && p.find(button('Preview import')), 'sharing hidden')
-  expect(p.find(button('Preview connection'))?.disabled, 'missing URL should block setup')
+  await p.press(button('Open Settings'))
+  expect(p.valueOf(tabs) === 'settings' && p.find(repoField) && p.find({ label: 'Backup folder location' }) &&
+    p.find({ label: 'Orca CLI path' }), 'Settings fields missing after Open Settings')
   await p.type(repoField, ' ' + ready.repo!.url + ' ')
   await p.type({ label: 'Backup folder location' }, '  ')
   await p.press(button('Save settings'))
   expect(reads === 2 && saves.length === 1 && saves[0].privateRepoUrl === ready.repo!.url &&
     saves[0].backupParentDir === null && saves[0].orcaCliPath === null, 'wrong settings or refresh')
   expect(p.find({ text: 'Settings saved.' }), 'missing confirmation')
+  await p.select(tabs, 'sync')
+  expect(!p.find({ text: 'Not configured' }) && !p.find(repoField) && p.find({ text: ready.repo!.url }),
+    'configured Sync state not updated')
   await p.press(button('Preview connection'))
   expect(kind === 'connect' && p.find(apply)?.disabled, 'connection should require review')
+  clean(p)
+})
+
+test('non-Settings screens never show inline backup config and Open Settings navigates from Save and Restore', async () => {
+  const p = await open('fresh')
+  for (const tab of ['sync', 'save', 'restore', 'checklist', 'doctor'] as const) {
+    await p.select(tabs, tab)
+    expect(!p.find(repoField) && !p.find({ label: 'Backup folder location' }) &&
+      !p.find({ label: 'Orca CLI path' }) && !p.find(button('Save settings')),
+      'inline backup configuration shown on ' + tab)
+    if (tab === 'sync' || tab === 'save' || tab === 'restore') {
+      expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')), 'missing notice on ' + tab)
+    }
+  }
+  await p.select(tabs, 'save')
+  await p.press(button('Open Settings'))
+  expect(p.valueOf(tabs) === 'settings' && p.find(repoField), 'Open Settings from Save failed')
+  await p.select(tabs, 'restore')
+  await p.press(button('Open Settings'))
+  expect(p.valueOf(tabs) === 'settings' && p.find(repoField), 'Open Settings from Restore failed')
+  clean(p)
+})
+
+test('clearing the backup repo URL in Settings returns Sync to unconfigured while preserving standalone sharing', async () => {
+  let currentSettings: MenagerieSettings = {
+    privateRepoUrl: ready.repo!.url, backupParentDir: '/home/me/Backups', orcaCliPath: '/usr/local/bin/orca-ide'
+  }
+  const p = await open('settings', {
+    'status.get': () => ok({
+      ...sharer,
+      settings: currentSettings,
+      repo: currentSettings.privateRepoUrl ? ready.repo : null,
+      projects: currentSettings.privateRepoUrl ? ready.projects : [],
+      bots: currentSettings.privateRepoUrl ? ready.bots : []
+    }),
+    'settings.save': input => {
+      currentSettings = input
+      return ok(input)
+    }
+  })
+  expect(p.valueOf(repoField) === ready.repo!.url &&
+    p.valueOf({ label: 'Backup folder location' }) === '/home/me/Backups' &&
+    p.valueOf({ label: 'Orca CLI path' }) === '/usr/local/bin/orca-ide', 'Settings fields not populated')
+  await p.type(repoField, ' ', { replace: true })
+  await p.press(button('Save settings'))
+  expect(currentSettings.privateRepoUrl === null &&
+    currentSettings.backupParentDir === '/home/me/Backups' &&
+    currentSettings.orcaCliPath === '/usr/local/bin/orca-ide', 'other Settings fields not preserved')
+  await p.select(tabs, 'sync')
+  expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')) &&
+    !p.find(button('Preview connection')) && !p.find(repoField), 'Sync did not return to unconfigured notice')
+  await p.select({ label: 'Bot' }, 'b1')
+  await p.select({ label: 'Project' }, 'p2')
+  expect(p.find(button('Preview publish'))?.disabled === false, 'standalone share selectors broken')
   clean(p)
 })
 
@@ -502,11 +564,13 @@ test('a contributor without a private repository can preview and approve a bot b
       return ok({ ...running, kind: 'import-blueprint' as const })
     }
   })
-  expect(p.find(repoField), 'setup help hidden')
+  expect(p.find({ text: 'Not configured' }) && p.find(button('Open Settings')) && !p.find(repoField),
+    'missing unconfigured notice or inline form shown')
   await p.press(button('Preview import'))
   expect(JSON.stringify(requests) === JSON.stringify([{ kind: 'import-blueprint', repoUrl: blueprint.repoUrl,
     baseRef: blueprint.baseRef, botSlug: blueprint.botSlug }]), 'wrong import request')
-  expect(p.find({ type: 'Heading', text: 'Review bot blueprint import' }) && !p.find({ text: 'Set up sync' }), 'wrong review')
+  expect(p.find({ type: 'Heading', text: 'Review bot blueprint import' }) && !p.find({ text: 'Set up sync' }) &&
+    !p.find({ text: 'Not configured' }), 'wrong review')
   const tree = JSON.stringify(p.tree())
   for (const text of [blueprint.repoUrl, 'SOUL.md', 'calendar serve', 'memory stays on this computer']) {
     expect(tree.includes(text), 'missing ' + text)

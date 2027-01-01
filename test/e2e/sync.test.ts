@@ -522,7 +522,7 @@ test('a shared blueprint never holds memory', async t => {
   assert.equal(world.refs(TEAPOT), before)
   const { branch } = (await a.apply(publishBot)).publications[0]
   assert.deepEqual(world.files(TEAPOT, branch),
-    ['.menagerie/bots/fern/SOUL.md', '.menagerie/bots/fern/bot.json', 'README.md'])
+    ['.menagerie/bots/fern/SOUL.md', '.menagerie/bots/fern/bot.json', '.menagerie/menagerie.json', 'README.md'])
   assert.deepEqual(world.files(PRIVATE).filter(path => path.startsWith('bots/')),
     ['bots/fern/MEMORY.md', 'bots/fern/binding.json', 'bots/fern/memory/plants/cactus.md'])
 
@@ -1131,7 +1131,8 @@ test('v0.2.1: standalone publish-blueprint works without privateRepoUrl or proje
     [
       '.menagerie/bots/fern/SOUL.md',
       '.menagerie/bots/fern/bot.json',
-      '.menagerie/bots/fern/skills/watering/SKILL.md'
+      '.menagerie/bots/fern/skills/watering/SKILL.md',
+      '.menagerie/menagerie.json'
     ]
   )
   const publishedManifest = parseBotManifest(JSON.parse(world.show(TEAPOT, '.menagerie/bots/fern/bot.json', branch)))

@@ -109,7 +109,7 @@ export async function status(r: Runtime, job: JobRecord | null, refresh: boolean
       if (project) {
         try {
           const result = await store.readWorkspaceBlueprint({ repoUrl: project.repoUrl,
-            baseRef: project.baseRef, path: source.path }, r.options)
+            baseRef: project.baseRef, path: source.path, readOnly: true }, r.options)
           if (result.blueprint?.ok) blueprint = result.blueprint.value
           else detail = 'No valid blueprint on the target branch. Check the pull request.'
         } catch (error) { detail = failure(error).message }

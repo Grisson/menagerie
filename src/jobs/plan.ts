@@ -3,7 +3,7 @@ import { ManagedRepo } from '../adapters/git/repo.ts'
 import { homedir } from 'node:os'
 import { readProjectBlueprint } from '../adapters/git/project-blueprints.ts'
 import { inspectCheckout } from '../adapters/git/projects.ts'
-import { allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
+import { PROJECT_MANIFEST, SUPPORT_FILES, allowedPaths, blueprintFiles, privateFiles, scanBlueprintTools, scanPrivateAddresses,
   scanRepoFiles, type RepoFile } from '../adapters/git/files.ts'
 import { MenagerieError, planDigest, repoPaths, type BotSource, type PlanRequest, type PrivateBot } from '../core/model.ts'
 import { findPathCollisions, resolveProjectPath, type Platform } from '../core/paths.ts'
@@ -29,7 +29,7 @@ export function matchBot(bot: PrivateBot, bots: readonly OrcaBot[], r: Runtime, 
 // An unborn HEAD has just the empty configuration, even after a cancelled first save.
 export async function configuration(r: Runtime, head: string | null) {
   if (head) return r.store.readAt(head, r.options)
-  return { ok: true as const, value: {
+  return { ok: true as const, manifestMissing: true, missingSupport: SUPPORT_FILES.map(file => file.path), value: {
     manifest: { schemaVersion: 1 as const, kind: 'menagerie' as const }, projects: [], bots: []
   } }
 }
@@ -65,7 +65,9 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
       }
     }
   }
-  const remoteConfig = repoStatus ? valid(await configuration(r, repoStatus.headCommit)) : null
+  const current = repoStatus ? await configuration(r, repoStatus.headCommit) : null
+  const remoteConfig = current ? valid(current) : null
+  const privateManifestMissing = current?.manifestMissing ?? false
   const orcaRepos = request.kind === 'connect' && !settings.backupParentDir ? [] : await cli.listRepos()
   const orcaBots = request.kind === 'connect' ? [] : await cli.listBots()
   const localBotFiles: Record<string, LocalBotFiles | null> = Object.create(null)
@@ -76,14 +78,21 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   const targets = new Map<string, string>()
   const botIds = new Map<string, string>()
 
+  function checkProject(urlToShare: string) {
+    if (url && remotesEqual(url, urlToShare)) {
+      throw new MenagerieError('conflict', 'Choose a project separate from your private backup repository.')
+    }
+  }
+
   async function readWorkspace(source: BotSource): Promise<WorkspaceSourceSnapshot | null> {
     if (source.kind !== 'workspace') return null
     const project = remoteConfig?.projects.find(item => item.slug === source.projectSlug)
     const selected = request.kind === 'save' && request.projects.find(item => item.slug === source.projectSlug)
     const repoUrl = project?.repoUrl ?? (selected && orcaRepos.find(item => item.id === selected.orcaRepoId)?.remoteUrl)
     if (!repoUrl) return null
+    checkProject(repoUrl)
     const snapshot = await store.readWorkspaceBlueprint({ repoUrl, baseRef: project?.baseRef ?? null,
-      path: source.path }, options)
+      path: source.path, readOnly: request.kind === 'restore' }, options)
     return { ...snapshot, shortId, blueprint: snapshot.blueprint && valid(snapshot.blueprint) }
   }
 
@@ -116,6 +125,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
     }
   } else if (request.kind === 'publish-blueprint') {
     const { projectRepoUrl, baseRef, botSlug, bot } = request
+    checkProject(projectRepoUrl)
     const snapshot = await store.readWorkspaceBlueprint({
       repoUrl: projectRepoUrl,
       baseRef,
@@ -188,7 +198,8 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   const input = { projectBlueprint, importBaseProvenance, availableAgents,
     ...(knownBotOwners !== null ? { knownBotOwners } : {}),
     backupFolder: skip ? approvedFolder.snapshot : folder,
-    request, settings, platform, homeDir, repoStatus, remoteConfig, orcaRepos, orcaBots,
+    request, settings, platform, homeDir, repoStatus, remoteConfig, privateManifestMissing, orcaRepos, orcaBots,
+    missingSupport: current?.missingSupport ?? [],
     localBotFiles, localBotTools, workspaceSources, existingWorkspaceSources, existingFolders,
     ...host, baseBotFiles: r.baseBotFiles }
   const { plan, effects } = await createPlan(input)
@@ -217,7 +228,7 @@ export async function prepare(r: Runtime, request: PlanRequest, shortId: string,
   const config = effects.nextPrivateConfig
   if (config) scan(privateFiles(config), { kind: 'private-repo' }, scanPrivateAddresses(config))
   for (const { publication: pub, blueprint } of effects.workspaceBlueprints) {
-    scan(blueprintFiles(pub.path, blueprint), { kind: 'workspace-blueprint', botSlug: pub.botSlug },
+    scan([PROJECT_MANIFEST, ...blueprintFiles(pub.path, blueprint)], { kind: 'workspace-blueprint', botSlug: pub.botSlug },
       scanBlueprintTools(pub.path, blueprint))
   }
   return { plan, effects, folder, digest: await planDigest(plan), input, targets, botIds, confirm, url }

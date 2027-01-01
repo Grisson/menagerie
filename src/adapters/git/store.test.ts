@@ -470,7 +470,8 @@ test('reads and publishes a blueprint without touching a dirty checkout', async 
     `D ${FOLDER}/skills/review/SKILL.md`,
     `A ${FOLDER}/skills/water/SKILL.md`,
     `A ${FOLDER}/skills/water/pump.bin`,
-    `A ${FOLDER}/skills/water/run ☾.sh`
+    `A ${FOLDER}/skills/water/run ☾.sh`,
+    'A .menagerie/menagerie.json'
   ])
   const again = await store.readWorkspaceBlueprint(
     { repoUrl: PROJECT_URL, baseRef: result.branch, path: FOLDER },
@@ -639,3 +640,134 @@ test('looks at an existing folder without changing it', async (t) => {
   git(checkout, 'remote', 'remove', 'origin')
   assert.deepEqual(await inspect(checkout), { kind: 'checkout', originUrl: null, dirty: true })
 })
+
+test('fresh connection accepts committed empty and generated-only backups without pushing', async t => {
+  const { store, git, clone, refs, pushes } = setup(t)
+  const dir = clone(PRIVATE_URL, 'seed')
+  git(dir, 'commit', '--allow-empty', '-m', 'Empty')
+  git(dir, 'push', 'origin', 'HEAD:main')
+  const empty = refs(PRIVATE_URL)
+  await store.connect(PRIVATE_URL, NONE)
+  assert.equal(refs(PRIVATE_URL), empty)
+  const config = value(await store.read())
+  await store.write(config)
+  await store.publish('Initialize', NONE)
+  git(dir, 'pull', '-q')
+  git(dir, 'rm', 'menagerie.json')
+  git(dir, 'commit', '-m', 'Delete index')
+  git(dir, 'push', 'origin', 'HEAD:main')
+  const deleted = refs(PRIVATE_URL)
+  await store.connect(PRIVATE_URL, NONE)
+  assert.equal(refs(PRIVATE_URL), deleted)
+  assert.equal(pushes().length, 1)
+  assert.deepEqual(await store.write(config), { changedPaths: ['menagerie.json'] })
+})
+
+test('missing or bad backup indexes cannot overwrite partial data or custom support files', async t => {
+  const { store, clone, commitFiles, git, pushes } = setup(t)
+  const dir = clone(PRIVATE_URL, 'seed')
+  for (const path of ['.gitignore', 'bots/fern/MEMORY.md', 'menagerie.json', '.menagerie/menagerie.json']) {
+    commitFiles(dir, { [path]: 'unrecognized' })
+    await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
+    git(dir, 'rm', path)
+  }
+  assert.equal(pushes().length, 0)
+})
+
+test('project publication refuses conflicting indexes and private backup roots', async t => {
+  const { store, checkout, commitFiles, publication, git, pushes, commitLink } = setupProject(t)
+  const reject = async (workspaceBaseRevision: string, blockRead = true) => {
+    const read = store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER, readOnly: true }, NONE)
+    if (blockRead) await refuses(read, 'invalid_config')
+    else assert.equal(value((await read).blueprint).soul, 'Reviews changes to the fictional teapot.\n')
+    await refuses(store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }, NONE), 'invalid_config')
+    await refuses(store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision }), blueprint('otto'), NONE), 'invalid_config')
+  }
+  for (const path of ['menagerie.json', 'bots/otto/binding.json', 'bots/otto/MEMORY.md', 'bots/otto/blueprint/bot.json',
+    '.menagerie/Menagerie.json', '.menagerie/menagerie.json', '.menagerie/menagerie.json/x']) {
+    await reject(commitFiles(checkout, { [path]: '{"schemaVersion":1,"kind":"menagerie"}' }))
+    git(checkout, 'rm', path)
+  }
+  for (const invalid of ['{', '{"kind":"menagerie-project","schemaVersion":2}',
+    '{"kind":"menagerie-project","schemaVersion":1,"bots":[]}']) {
+    await reject(commitFiles(checkout, { '.menagerie/menagerie.json': invalid }))
+  }
+  git(checkout, 'rm', '.menagerie/menagerie.json')
+  await reject(commitFiles(checkout, { 'bots/otto/memory/notes.md': 'private' }), false)
+  git(checkout, 'rm', 'bots/otto/memory/notes.md')
+  await reject(commitLink(checkout, 'bots/discord/memory/store.ts', '../other'))
+  git(checkout, 'rm', 'bots/discord/memory/store.ts')
+  await reject(commitLink(checkout, '.menagerie/menagerie.json', '../other'))
+  assert.equal(pushes().length, 0)
+})
+
+test('indexed backups retain customized Git files through refresh, reconnect and save', async t => {
+  const { store, git, clone, commitFiles, bare } = setup(t)
+  await store.connect(PRIVATE_URL, NONE)
+  await store.write(config())
+  await store.publish('First save', NONE)
+  const dir = clone(PRIVATE_URL, 'custom')
+  const edited = commitFiles(dir, { '.gitignore': 'local.tmp\n', '.gitattributes': '*.md text eol=lf\n' })
+  await store.pull(NONE)
+  assert.deepEqual(value(await store.readAt(edited, NONE)), config())
+  await store.connect(PRIVATE_URL, NONE)
+  assert.deepEqual(value(await store.read()), config())
+  assert.deepEqual((await store.write(config('Changed\n'))).changedPaths, ['bots/fern/MEMORY.md'])
+  await store.publish('Next save', NONE)
+  assert.equal(git(bare(PRIVATE_URL), 'diff', '--name-only', edited, 'main'), 'bots/fern/MEMORY.md')
+  git(dir, 'pull', '-q')
+  git(dir, 'rm', '-r', 'bots', 'projects', 'menagerie.json')
+  commitFiles(dir, {})
+  await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
+})
+
+for (const path of ['.menagerie/menagerie.json', 'bots/discord/memory/store.ts']) {
+  test('project sharing preserves ' + path, async t => {
+    const { store, git, checkout, commitFiles, bare, publication } = setupProject(t)
+    const marker = path.startsWith('.')
+    const base = commitFiles(checkout, { [path]: marker
+      ? '{\r\n "kind": "menagerie-project", "schemaVersion": 1\r\n}\r\n' : 'export const store = {}\n' })
+    const snapshot = await store.readWorkspaceBlueprint({ repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }, NONE)
+    assert.equal(snapshot.projectManifestMissing, !marker)
+    const result = await store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision: base }), blueprint('otto'), NONE)
+    assert.equal(git(bare(PROJECT_URL), 'diff', '--name-only', base, result.commit, '--', path), '')
+  })
+}
+
+test('index-only pull request describes the one file it adds', async t => {
+  const { store, publication, state } = setupProject(t)
+  const read = await store.readWorkspaceBlueprint({ repoUrl: GITHUB_URL, baseRef: null, path: FOLDER }, NONE)
+  await store.publishWorkspaceBlueprint(publication({ repoUrl: GITHUB_URL }), value(read.blueprint), NONE)
+  const { args = [] } = state.requests.find(({ command }) => command === 'gh') ?? {}
+  assert.match(args[args.indexOf('--title') + 1], /project index/)
+  assert.match(args[args.indexOf('--body') + 1], /only .menagerie\/menagerie.json.*unchanged/i)
+})
+
+test('a valid backup index never permits a Git support file link', async t => {
+  const { store, clone, commitFiles, commitLink } = setup(t)
+  const dir = clone(PRIVATE_URL, 'seed')
+  commitFiles(dir, { 'menagerie.json': '{"schemaVersion":1,"kind":"menagerie"}' })
+  await store.connect(PRIVATE_URL, NONE)
+  commitLink(dir, '.gitignore', 'menagerie.json')
+  await store.pull(NONE)
+  assert.equal((await store.read()).ok, false)
+  await refuses(store.write(config()), 'invalid_config')
+  await refuses(store.connect(PRIVATE_URL, NONE), 'invalid_config')
+})
+
+for (const name of ['README.md', 'schema.sql', 'data.json']) {
+  test('read-only project lookup ignores unrelated ' + name + ' without loading or publishing it', async t => {
+    const { store, checkout, commitFiles, git, state, publication, pushes } = setupProject(t)
+    const path = 'bots/discord/memory/' + name
+    const base = commitFiles(checkout, { 'bots/discord/memory/store.ts': 'export const store = {}', [path]: 'unrelated' })
+    const oid = git(checkout, 'rev-parse', 'HEAD:' + path)
+    const source = { repoUrl: PROJECT_URL, baseRef: null, path: FOLDER }
+    const snapshot = await store.readWorkspaceBlueprint({ ...source, readOnly: true }, NONE)
+    assert.equal(value(snapshot.blueprint).soul, 'Reviews changes to the fictional teapot.\n')
+    assert.ok(!JSON.stringify(snapshot).includes('unrelated'))
+    assert.ok(!state.requests.some(req => req.args.includes('cat-file') && String(req.input).includes(oid)))
+    await refuses(store.readWorkspaceBlueprint(source, NONE), 'invalid_config')
+    await refuses(store.publishWorkspaceBlueprint(publication({ workspaceBaseRevision: base }), blueprint('otto'), NONE), 'invalid_config')
+    assert.equal(pushes().length, 0)
+  })
+}

@@ -6,15 +6,14 @@ import { hasCredential, type MenagerieSettings, type JobRecord, type PlanAction,
 import type { BackupFolderStatus, DoctorReport, ProjectBlueprintSummary, StatusSnapshot } from '../protocol.ts'
 import { folderLabel, Paged, Problem, safeMessage, short, stateLabel } from './common.tsx'
 
-export function SettingsForm({ fields, advanced, disabled, change, save }: {
-  fields: MenagerieSettings; advanced: boolean; disabled: boolean
+export function SettingsForm({ fields, disabled, change, save }: {
+  fields: MenagerieSettings; disabled: boolean
   change: (patch: Partial<MenagerieSettings>) => void; save: () => void
 }) {
   const url = fields.privateRepoUrl ?? ''
   return <Card>
     <Row wrap justify="between">
       <Heading level={3}>Private backups</Heading>
-      {!advanced && <Badge>Not connected</Badge>}
     </Row>
     <Text>Optional. You can share and import bots without a private backup repo.</Text>
     <Input label="Private backup repo URL" value={url} disabled={disabled}
@@ -23,13 +22,27 @@ export function SettingsForm({ fields, advanced, disabled, change, save }: {
     <Input label="Backup folder location" value={fields.backupParentDir ?? ''} disabled={disabled}
       onChange={backupParentDir => change({ backupParentDir })}/>
     <Text muted>Where to keep a visible copy of your backup repo. Leave blank to use Menagerie's default folder.</Text>
-    {advanced && <Stack gap="xs">
+    <Stack gap="xs">
       <Heading level={3}>Advanced (optional)</Heading>
       <Input label="Orca CLI path" value={fields.orcaCliPath ?? ''} disabled={disabled}
         onChange={orcaCliPath => change({ orcaCliPath })}/>
       <Text muted>Leave blank for automatic detection.</Text>
-    </Stack>}
+    </Stack>
     <Button disabled={disabled} onPress={save}>Save settings</Button>
+  </Card>
+}
+
+export function PrivateBackupNotice({ disabled, openSettings }: {
+  disabled: boolean; openSettings: () => void
+}) {
+  return <Card>
+    <Row wrap justify="between">
+      <Heading level={3}>Private backups</Heading>
+      <Badge>Not configured</Badge>
+    </Row>
+    <Text>Set a private backup repo URL in Settings to back up or restore your bots and projects.</Text>
+    <Text muted>Optional. You can still share and import bots in projects without a private backup repo.</Text>
+    <Button icon="settings" disabled={disabled} onPress={openSettings}>Open Settings</Button>
   </Card>
 }
 

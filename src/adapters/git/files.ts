@@ -86,6 +86,10 @@ CLAUDE.md
   )
 ]
 
+export const PROJECT_MANIFEST = textFile(
+  repoPaths.projectManifest, canonicalJson({ schemaVersion: 1, kind: 'menagerie-project' })
+)
+
 export function blueprintFiles(folder: string, { manifest, soul, skills }: BotBlueprint): RepoFile[] {
   return [
     textFile(`${folder}/bot.json`, canonicalJson(manifest)),

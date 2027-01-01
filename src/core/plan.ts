@@ -67,6 +67,7 @@ export type ExistingFolderInfo = {
 export type WorkspaceSourceSnapshot = {
   baseRef: string
   workspaceBaseRevision: string
+  projectManifestMissing?: boolean
   blueprint: BotBlueprint | null
   /** Optional 6-12 lowercase alphanumeric short id; derived deterministically when null. */
   shortId: string | null
@@ -102,6 +103,8 @@ export type PlanInput = {
   homeDir: string | null
   repoStatus: ConfigRepoStatus | null
   remoteConfig: PrivateConfig | null
+  privateManifestMissing?: boolean
+  missingSupport?: readonly string[]
   localState: LocalState | null
   orcaRepos: readonly OrcaRepo[]
   orcaBots: readonly OrcaBot[]
@@ -278,7 +281,7 @@ function normalizeManifest(manifest: BotManifest): BotManifest {
   }
 }
 
-function normalizeBlueprint(blueprint: BotBlueprint): BotBlueprint {
+export function normalizeBlueprint(blueprint: BotBlueprint): BotBlueprint {
   return {
     manifest: normalizeManifest(blueprint.manifest),
     soul: normalizeLineEndings(blueprint.soul),
@@ -550,6 +553,7 @@ function normalizeWorkspaceSourceForDigest(
 ): {
   baseRef: string
   workspaceBaseRevision: string
+  projectManifestMissing?: boolean
   blueprint: BotBlueprint | null
   shortId: string | null
 } | null {
@@ -557,6 +561,7 @@ function normalizeWorkspaceSourceForDigest(
   return {
     baseRef: snapshot.baseRef,
     workspaceBaseRevision: snapshot.workspaceBaseRevision,
+    ...(snapshot.projectManifestMissing ? { projectManifestMissing: true } : {}),
     blueprint: snapshot.blueprint === null ? null : normalizeBlueprint(snapshot.blueprint),
     shortId: snapshot.shortId
   }
@@ -734,6 +739,11 @@ async function buildConnectPlan(
     warnings
   }
   return { plan, digest: await digestFn(plan), effects }
+}
+
+function publicationSummary(pub: WorkspacePublication, blueprintChanged: boolean) {
+  const change = blueprintChanged ? `Publish bot blueprint for "${pub.botSlug}"` : 'Add only the Menagerie project index'
+  return `${change} to branch "${pub.branch}" targeting "${pub.baseRef}"`
 }
 
 async function buildSavePlan(
@@ -1117,11 +1127,10 @@ async function buildSavePlan(
         }
         botsBySlug.set(selection.slug, nextBot)
 
-        // Plan workspace publication only when blueprint differs from workspaceBaseRevision.
         const blueprintChanged =
           remoteBp === null || canonicalJson(remoteBp) !== canonicalJson(validatedBlueprint.value)
 
-        if (blueprintChanged) {
+        if (blueprintChanged || wsSnapshot.projectManifestMissing) {
           const shortId =
             wsSnapshot.shortId ??
             shortIdFromDigest(
@@ -1161,8 +1170,8 @@ async function buildSavePlan(
             kind: 'publish-workspace-blueprint',
             projectSlug: selection.source.projectSlug,
             botSlug: selection.slug,
-            paths: [selection.source.path],
-            summary: `Publish bot blueprint for "${selection.slug}" to branch "${validatedPub.value.branch}" targeting "${validatedPub.value.baseRef}"`,
+            paths: [...(blueprintChanged ? [selection.source.path] : []), ...(wsSnapshot.projectManifestMissing ? [repoPaths.projectManifest] : [])],
+            summary: publicationSummary(validatedPub.value, blueprintChanged),
             needsUser: false
           })
         }
@@ -1182,8 +1191,9 @@ async function buildSavePlan(
       }
     }
 
-    const changedPaths = diffPrivateConfigPaths(input.remoteConfig, nextPrivateConfig)
-    if (conflicts.length === 0 && changedPaths.length > 0) {
+    const changes = diffPrivateConfigPaths(input.privateManifestMissing ? null : input.remoteConfig, nextPrivateConfig)
+    if (conflicts.length === 0 && changes.length > 0) {
+      const changedPaths = sortStrings([...changes, ...(input.missingSupport ?? [])])
       effects.nextPrivateConfig = nextPrivateConfig
       effects.privateConfigChangedPaths = changedPaths
       actions.push({
@@ -1916,14 +1926,6 @@ async function buildPublishBlueprintPlan(
           path: blueprintPath,
           message: `Project blueprint "${request.botSlug}" already belongs to another bot ("${remoteBp.manifest.name}"). Pick a different short name for "${orcaBot.name}".`
         })
-      } else {
-        warnings.push(
-          `A bot blueprint already exists at ${blueprintPath} on branch "${request.baseRef}". Publishing will open a pull request to update it. ${
-            request.bot.replaceSettings && request.bot.manifest !== null
-              ? 'Its saved settings and tools will be replaced.'
-              : 'Its saved settings and tools stay the same.'
-          }`
-        )
       }
     }
 
@@ -2012,7 +2014,16 @@ async function buildPublishBlueprintPlan(
               remoteBp === null ||
               canonicalJson(remoteBp) !== canonicalJson(validatedBlueprint.value)
 
-            if (blueprintChanged) {
+            if (remoteBp && blueprintChanged) {
+              warnings.push(
+                `A bot blueprint already exists at ${blueprintPath} on branch "${request.baseRef}". ${
+                  request.bot.replaceSettings && request.bot.manifest !== null
+                    ? 'Its saved settings and tools will be replaced.'
+                    : 'Its saved settings and tools stay the same.'
+                }`
+              )
+            }
+            if (blueprintChanged || wsSnapshot.projectManifestMissing) {
               const projectSlug = deriveProjectSlugFromUrl(request.projectRepoUrl)
               const shortId =
                 wsSnapshot.shortId ??
@@ -2055,8 +2066,8 @@ async function buildPublishBlueprintPlan(
                   kind: 'publish-workspace-blueprint',
                   projectSlug,
                   botSlug: request.botSlug,
-                  paths: [blueprintPath],
-                  summary: `Publish bot blueprint for "${request.botSlug}" to branch "${validatedPub.value.branch}" targeting "${validatedPub.value.baseRef}"`,
+                  paths: [...(blueprintChanged ? [blueprintPath] : []), ...(wsSnapshot.projectManifestMissing ? [repoPaths.projectManifest] : [])],
+                  summary: publicationSummary(validatedPub.value, blueprintChanged),
                   needsUser: false
                 })
               }

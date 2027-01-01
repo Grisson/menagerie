@@ -68,14 +68,16 @@ export interface ConfigStore {
   /**
    * Fetches the project into a clone Menagerie manages and reads its blueprint there. Resolves the
    * branch and commit a `WorkspacePublication` must be planned from. Never touches the user's
-   * checkout. `baseRef` null means the remote's default branch.
+   * checkout. `baseRef` null means the remote's default branch. Only Status and Restore
+   * set `readOnly` to omit publication-specific checks on unrelated regular files.
    */
   readWorkspaceBlueprint(
-    source: { repoUrl: string; baseRef: string | null; path: string },
+    source: { repoUrl: string; baseRef: string | null; path: string; readOnly?: boolean },
     options: RunOptions
   ): Promise<{
     baseRef: string
     workspaceBaseRevision: string
+    projectManifestMissing: boolean
     /** null when the folder does not exist at that commit. */
     blueprint: ValidationResult<BotBlueprint> | null
   }>
